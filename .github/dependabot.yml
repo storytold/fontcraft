@@ -12,8 +12,9 @@ updates:
       cargo-dependencies:
         patterns:
           - "*"
-    # The craft-libs git dependencies and the crates `[patch.crates-io]` takes from craft-libs and
-    # the egui and winit forks move together by hand, to one rev (see Cargo.toml).
+    # The craft-libs git dependencies, the crates `[patch.crates-io]` takes from craft-libs and
+    # the egui and winit forks, and crates pinned to match egui (`harfrust`) or craft-platform
+    # (`sysinfo`) move together by hand (see Cargo.toml and apps/fontcraft/Cargo.toml).
     ignore:
       - dependency-name: "craft"
       - dependency-name: "craft-*"
@@ -33,6 +34,8 @@ updates:
       - dependency-name: "egui_glow"
       - dependency-name: "eframe"
       - dependency-name: "winit"
+      - dependency-name: "harfrust"
+      - dependency-name: "sysinfo"
     commit-message:
       prefix: "chore(deps)"
 
