@@ -1,0 +1,52 @@
+name: Release
+
+# A push to the `release` branch builds, signs and drafts a release. A nightly dry run on main
+# builds everything except macOS and signs and releases nothing, to find release-only breakage
+# (craft-common-actions release.yml `dry-run`) before release day. docs/releasing.md has the steps.
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    permissions:
+      # The reusable release workflow tags and uploads the draft release.
+      contents: write
+      packages: write
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@main
+    with:
+      # The scheduled run and a manual run from another branch are dry runs; only the push to
+      # `release` (or a manual run on it) signs and drafts.
+      dry-run: ${{ github.event_name == 'schedule' }}
+      app-name: fontcraft
+      app-title: FontCraft
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      # One binary for the desktop: no web build, no Arch package, no riscv64 build yet.
+      has-web: false
+      has-arch: false
+      has-riscv64: false
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+      LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
