@@ -516,7 +516,9 @@ impl FontsPanel {
     /// it. A host calls it once, after building the panel; the user changes both filters from there.
     pub fn use_default_filters(&mut self, language: &str) {
         let Ok(c) = &self.catalogue else { return };
-        let code = language.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+        let raw = language.split(['-', '_']).next().unwrap_or("");
+        // Normalize legacy ISO 639-1 Hebrew tag `iw` to canonical `he`.
+        let code = if raw.eq_ignore_ascii_case("iw") { "he".to_owned() } else { raw.to_ascii_lowercase() };
         let best = |code: &str| {
             c.index
                 .languages()

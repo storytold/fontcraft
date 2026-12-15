@@ -1,0 +1,156 @@
+# Hebrew (he) rows of the Fonts panel's words, for an app's shared catalog.
+# Format: context<TAB>source<TAB>translation; @id rows name a word by its id, @plural rows list the locale's plural forms.
+# Style and weight names (Regular, Bold, Italic), licence names and product names stay in English.
+# License: MIT OR Apache-2.0. Clean room: every entry was written from the plain meaning of the English text in ordinary computing vocabulary without consulting or copying any other vendor's localization.
+@id	fontsPanel.panel	גופנים
+@id	fontsPanel.sansSerif	סנס-סריף
+@id	fontsPanel.serif	סריף
+@id	fontsPanel.display	ראווה
+@id	fontsPanel.handwriting	כתב יד
+@id	fontsPanel.monospace	רוחב קבוע
+@id	fontsPanel.fontStore	חנות הגופנים
+@id	fontsPanel.system	מערכת
+@id	fontsPanel.settingFailed	לא ניתן היה לשמור את הגדרת ההורדות: {error}
+@id	fontsPanel.craftAppsOnlyFailed	לא ניתן היה להחיל את הגדרת יישומי Craft בלבד: {error}
+@id	fontsPanel.systemFontsFailed	לא ניתן היה לעדכן את תיקיית גופני המערכת: {error}
+@id	fontsPanel.consentTitle	הורדה מ-{source}?
+@id	fontsPanel.consentText	Craft Font Manager מוריד את {family} ({size}) מ-{source} ובודק כל קובץ לפני השימוש בו.
+@id	fontsPanel.consentTextHost	Craft Font Manager מוריד את {family} ({size}) מ-{host}, השרת של {source} (מקור שנוסף ידנית), ובודק כל קובץ לפני השימוש בו.
+@id	fontsPanel.consentNote	ההורדות נשארות מאופשרות עד לכיבויין.
+@id	fontsPanel.consentAllow	הורדה
+@id	fontsBrowse.tabs	גופנים
+@id	fontsBrowse.tabBrowse	עיון
+@id	fontsBrowse.tabInstalled	מותקנים
+@id	fontsBrowse.search	חיפוש
+@id	fontsBrowse.searchCatalogue	חיפוש גופנים לפי שם
+@id	fontsBrowse.searchInstalled	חיפוש גופנים מותקנים
+@id	fontsBrowse.filters	מסננים
+@id	fontsBrowse.downloads	הורדות
+@id	fontsBrowse.allowDownloads	אפשור הורדות
+@id	fontsBrowse.downloadsHint	ממקור הגופן, רק בעת התקנה או תצוגה מקדימה של גופן.
+@id	fontsBrowse.systemFonts	גופני מערכת
+@id	fontsBrowse.craftAppsOnly	שמירת גופנים ליישומי Craft בלבד
+@id	fontsBrowse.craftAppsOnlyHint	כבוי: ההתקנה מעתיקה גופנים גם לתיקיית גופני המערכת, עבור כל היישומים. גופנים שכבר הותקנו שומרים על הגדרתם.
+@id	fontsBrowse.category	קטגוריה
+@id	fontsBrowse.allCategories	כל הקטגוריות
+@id	fontsBrowse.language	שפה
+@id	fontsBrowse.anyLanguage	כל שפה
+@id	fontsBrowse.languagePlaceholder	שם באנגלית או בשפה עצמה
+@id	fontsBrowse.findLanguage	איתור שפה
+@id	fontsBrowse.script	כתב
+@id	fontsBrowse.anyScript	כל כתב
+@id	fontsBrowse.source	מקור
+@id	fontsBrowse.allSources	כל המקורות
+@id	fontsBrowse.show	הצגה
+@id	fontsBrowse.allFonts	כל הגופנים
+@id	fontsBrowse.installed	מותקנים
+@id	fontsBrowse.notInstalled	לא מותקנים
+@id	fontsBrowse.clearFilters	ניקוי מסננים
+@id	fontsBrowse.installedNote	כל יישום Craft משתמש בגופנים שבחנות הגופנים. גופני מערכת מתווספים ומוסרים באמצעות כלי הגופנים של המערכת.
+@id	fontsBrowse.sample	דוגמה
+@id	fontsBrowse.sentence	משפט
+@id	fontsBrowse.alphabet	אלפבית
+@id	fontsBrowse.numerals	ספרות
+@id	fontsBrowse.sampleText	טקסט דוגמה
+@id	fontsBrowse.size	גודל
+@id	fontsBrowse.downloadsOff	ההורדות כבויות
+@id	fontsBrowse.installsOffText	דבר אינו מותקן עד לאפשור הורדות.
+@id	fontsBrowse.previewsUnavailable	תצוגה מקדימה של גופנים אינה זמינה
+@id	fontsBrowse.previewsUnreachable	לא ניתן להתחבר לשרת התצוגה המקדימה {server}: {error}. יש לבדוק את הכתובת בהגדרות ← מתקדם.
+@id	fontsBrowse.downloadsOffText	גופנים שאינם מותקנים מציגים דוגמה לאחר פתיחת תצוגה מקדימה. דבר אינו יורד עד לאפשור ההורדות.
+@id	fontsBrowse.cards	משפחות
+@id	fontsBrowse.noMatch	אין גופנים תואמים
+@id	fontsBrowse.noMatchHint	יש לנסות שם אחר או פחות מסננים.
+@id	fontsBrowse.clearSearch	ניקוי חיפוש ומסננים
+@id	fontsBrowse.indexesUnreadable	לא ניתן לקרוא את אינדקסי הגופנים: {error}
+@id	fontsBrowse.sourceError	{source}: {error}
+@id	fontsBrowse.tryAgain	ניסיון חוזר
+@id	fontsBrowse.looking	חיפוש גופנים מותקנים…
+@id	fontsBrowse.noInstalled	אין גופנים מותקנים תואמים
+@id	fontsBrowse.installedEmpty	גופנים המותקנים מתוך «עיון» מופיעים כאן, עבור כל יישומי Craft.
+@id	fontsBrowse.tryName	יש לנסות שם אחר.
+@id	fontsBrowse.installing	התקנה
+@id	fontsBrowse.removing	הסרה
+@id	fontsBrowse.downloading	הורדה
+@id	fontsBrowse.updatingSystemFonts	עדכון גופני מערכת
+@id	fontsBrowse.progress	{what} {percent}%
+@id	fontsBrowse.working	{what}…
+@id	fontsBrowse.retry	ניסיון חוזר
+@id	fontsBrowse.failedInstall	ההתקנה נכשלה
+@id	fontsBrowse.failedRemove	ההסרה נכשלה
+@id	fontsBrowse.failedDownload	ההורדה נכשלה
+@id	fontsBrowse.failedSystemFonts	עדכון גופני המערכת נכשל
+@id	fontsBrowse.install	התקנה
+@id	fontsBrowse.installFamily	התקנת {family}
+@id	fontsBrowse.installOptions	אפשרויות התקנה נוספות
+@id	fontsBrowse.installAllApps	התקנה לכל היישומים
+@id	fontsBrowse.installCraftApps	התקנה ליישומי Craft בלבד
+@id	fontsBrowse.preview	תצוגה מקדימה
+@id	fontsBrowse.previewFamily	תצוגה מקדימה של {family}
+@id	fontsBrowse.remove	הסרה
+@id	fontsBrowse.removeFamily	הסרת {family}
+@id	fontsBrowse.notCurated	לא נבדק
+@id	fontsBrowse.notCuratedTip	משפחה זו מגיעה ממקור שנוסף ידנית. Craft אינו בודק אותה.
+@id	fontsBrowse.cardSample	דוגמה
+@id	fontDetails.designedBy	עיצוב: {designer}
+@id	fontDetails.installing	התקנה
+@id	fontDetails.removing	הסרה
+@id	fontDetails.downloading	הורדה
+@id	fontDetails.updatingSystemFonts	עדכון גופני מערכת
+@id	fontDetails.installed	מותקן
+@id	fontDetails.installedOnSystem	מותקן במערכת זו
+@id	fontDetails.installAll	התקנת הכול
+@id	fontDetails.installAllOptions	אפשרויות נוספות להתקנת הכול
+@id	fontDetails.installAllApps	התקנה לכל היישומים
+@id	fontDetails.installCraftApps	התקנה ליישומי Craft בלבד
+@id	fontDetails.onlyCraftApps	ביישומי Craft בלבד: {reason}
+@id	fontDetails.availableToAll	זמין לכל היישומים
+@id	fontDetails.keptInCraftApps	זמין ליישומי Craft בלבד
+@id	fontDetails.makeAvailable	הפיכה לזמין לכל היישומים
+@id	fontDetails.keepInCraftApps	שמירה ביישומי Craft בלבד
+@id	fontDetails.copyFailed	לא ניתן היה להעתיק לתיקיית גופני המערכת: {error}
+@id	fontDetails.copyNameTaken	לא הועתק לתיקיית גופני המערכת: לקובץ {file} כבר יש את שם הגופן {name}
+@id	fontDetails.copyInTheWay	לא הועתק לתיקיית גופני המערכת: הקובץ {file} כבר קיים ביעד
+@id	fontDetails.removeAll	הסרת הכול
+@id	fontDetails.preview	תצוגה מקדימה
+@id	fontDetails.install	התקנה
+@id	fontDetails.remove	הסרה
+@id	fontDetails.copyright	זכויות יוצרים
+@id	fontDetails.upstream	מקור ראשי: {url}
+@id	fontDetails.showLicence	הצגת נוסח הרישיון
+@id	fontDetails.showNotice	הצגת הודעה
+@id	fontDetails.licenceText	נוסח הרישיון
+@id	fontDetails.noticeText	הודעה
+@id	fontDetails.loadingText	טעינה…
+@id	fontDetails.defaultStyle	ברירת מחדל
+@id	fontDetails.installStyle	התקנת {style}
+@id	fontDetails.removeStyle	הסרת {style}
+@id	fontDetails.downloadSizeLine	הורדה של {size}
+@id	fontDetails.previewNote	התצוגה המקדימה מורידה גופן זה ({size}) להפעלה זו בלבד, ללא התקנה.
+@id	fontDetails.notCurated	לא נבדק
+@id	fontDetails.notCuratedNote	משפחה זו מגיעה ממקור שנוסף ידנית ({url}). Craft אינו בודק את הגופנים או את הרישיונות שלהם.
+@id	fontDetails.couldntInstall	ההתקנה נכשלה
+@id	fontDetails.couldntRemove	ההסרה נכשלה
+@id	fontDetails.couldntDownload	ההורדה נכשלה
+@id	fontDetails.couldntUpdateSystemFonts	עדכון גופני המערכת נכשל
+@id	fontDetails.retry	ניסיון חוזר
+@id	fontDetails.systemFontsNote	גופני מערכת מוסרים באמצעות כלי הגופנים של המערכת.
+@id	fontDetails.systemFontsRemoval	הסרה באמצעות כלי הגופנים של המערכת
+@id	fontDetails.source	מקור
+@id	fontDetails.designer	מעצב
+@id	fontDetails.licence	רישיון
+@id	fontDetails.stylesFact	סגנונות
+@id	fontDetails.filesFact	קבצים
+@id	fontDetails.downloadSize	גודל הורדה
+@id	fontDetails.scripts	כתבים
+@id	fontDetails.noStyles	אין סגנונות
+@id	fontDetails.languages	שפות · {n}
+@id	fontDetails.languagesMore	{list} ועוד {n}
+@id	fontDetails.progress	{what} {percent}
+@id	fontDetails.progressUnknown	{what}…
+@id	common.cancel	ביטול
+@id	common.close	סגירה
+@plural	{n} style|{n} styles	{n} סגנון|{n} סגנונות|{n} סגנונות
+@plural	{n} family|{n} families	{n} משפחה|{n} משפחות|{n} משפחות
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	לא ניתן היה לטעון {n} מקור גופנים|לא ניתן היה לטעון {n} מקורות גופנים|לא ניתן היה לטעון {n} מקורות גופנים
+@plural	{n} style installed|{n} styles installed	{n} סגנון מותקן|{n} סגנונות מותקנים|{n} סגנונות מותקנים

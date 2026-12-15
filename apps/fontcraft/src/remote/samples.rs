@@ -64,27 +64,30 @@ const BY_SCRIPT: &[(&str, &str)] = &[
 ];
 
 fn language(code: &str) -> Option<&'static str> {
-    BY_LANGUAGE.iter().find(|(c, _)| *c == code).map(|(_, s)| *s)
+    let code = if code.eq_ignore_ascii_case("iw") { "he" } else { code };
+    BY_LANGUAGE.iter().find(|(c, _)| c.eq_ignore_ascii_case(code)).map(|(_, s)| *s)
 }
 
 /// A sentence in the language with gflanguages id `id` (`ja_Jpan`, `zh_Hant`), or in its script.
 pub fn for_language(id: &str) -> Option<&'static str> {
-    let mut parts = id.split('_');
+    let mut parts = id.split(['_', '-']);
     let code = parts.next().unwrap_or(id);
     let script = parts.next().unwrap_or("");
-    if code == "zh" {
-        return Some(if script == "Hant" { TRADITIONAL } else { SIMPLIFIED });
+    if code.eq_ignore_ascii_case("zh") {
+        return Some(if script.eq_ignore_ascii_case("Hant") { TRADITIONAL } else { SIMPLIFIED });
     }
     language(code).or_else(|| for_script(script))
 }
 
 /// A sentence in the ISO 15924 script `script`.
 pub fn for_script(script: &str) -> Option<&'static str> {
-    match script {
-        "Hans" | "Hani" => Some(SIMPLIFIED),
-        "Hant" => Some(TRADITIONAL),
-        _ => BY_SCRIPT.iter().find(|(s, _)| *s == script).and_then(|(_, code)| language(code)),
+    if script.eq_ignore_ascii_case("Hans") || script.eq_ignore_ascii_case("Hani") {
+        return Some(SIMPLIFIED);
     }
+    if script.eq_ignore_ascii_case("Hant") {
+        return Some(TRADITIONAL);
+    }
+    BY_SCRIPT.iter().find(|(s, _)| s.eq_ignore_ascii_case(script)).and_then(|(_, code)| language(code))
 }
 
 /// The sample of the face the list shows for `family`, from the index: the sentence of the face's `sample_script` (else
