@@ -23,7 +23,7 @@ use craft_font_library::traits::script_codes;
 use craft_font_library::{Category, FacetCounts, LookCounts, LookRange, Measure, Property, Source, Standing};
 
 use super::Library;
-use crate::filter_rows::{named_in_room, radio_column};
+use crate::filter_rows::{counted_row, radio_column};
 use crate::prefs::{self, Filters, LibraryView, ShowFonts};
 use crate::words::LibraryWords;
 
@@ -312,11 +312,8 @@ fn look_range(ui: &mut Ui, format: &Format, counts: LookCounts, looks: &mut Vec<
     let name = measure_name(measure, words);
     let shown = format.integer(u64::from(counts.shown(&range)));
     let steps = range_name(&range, words);
-    Row::new().fill_width().gap(Gap::None).show(ui, |ui, _| {
-        named_in_room(ui, |ui| {
-            Text::new(name.clone()).show(ui);
-        });
-        Text::new(shown.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+    counted_row(ui, shown.clone(), |ui| {
+        Text::new(name.clone()).show(ui);
     });
     let top = measure.top();
     let mut ends = (Mixed::Same(f64::from(range.low())), Mixed::Same(f64::from(range.high())));
@@ -380,16 +377,8 @@ fn check_row<T: Clone + PartialEq>(ui: &mut Ui, format: &Format, name: &Label, c
     let was = choice.iter().any(|each| ticked.contains(each));
     let mut on = was;
     let shown = format.integer(u64::from(count));
-    Row::new().fill_width().gap(Gap::None).show(ui, |ui, _| {
-        named_in_room(ui, |ui| {
-            Checkbox::new(Bind::bound(&mut on))
-                .label(name.clone())
-                .description(shown.clone())
-                .tooltip(name.clone())
-                .enabled(was || count > 0)
-                .show(ui);
-        });
-        Text::new(shown.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+    counted_row(ui, shown.clone(), |ui| {
+        Checkbox::new(Bind::bound(&mut on)).label(name.clone()).description(shown.clone()).tooltip(name.clone()).enabled(was || count > 0).show(ui);
     });
     if on && !was {
         ticked.extend(choice.iter().cloned());
