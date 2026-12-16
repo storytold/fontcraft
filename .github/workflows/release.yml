@@ -31,7 +31,7 @@ jobs:
       dry-run: ${{ github.event_name == 'schedule' }}
       app-name: fontcraft
       app-title: FontCraft
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 435d4e174cef1a0f179d177d1e4be03e2889587b
       # One binary for the desktop: no web build, no Arch package, no riscv64 build yet.
       has-web: false
       has-arch: false

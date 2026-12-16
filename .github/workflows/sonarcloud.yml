@@ -19,5 +19,5 @@ jobs:
     # Tracked at @main so org-wide CI improvements propagate without PR churn.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
-      fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      fonts-ref: 435d4e174cef1a0f179d177d1e4be03e2889587b
     secrets: inherit
