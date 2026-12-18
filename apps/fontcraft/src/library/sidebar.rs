@@ -94,6 +94,46 @@ impl SidebarState {
     }
 }
 
+/// The sections Settings › Font List can hide: Collections, Smart Filters and Tags. A hidden
+/// section keeps what is in it; fonts are still added to collections and tags from their menus.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sections {
+    collections: bool,
+    smart_filters: bool,
+    tags: bool,
+}
+
+impl Sections {
+    /// The sections as the settings have them now.
+    pub(super) fn of(library: &Library) -> Sections {
+        let settings = library.settings.lock();
+        let sidebar = &settings.get().sidebar;
+        Sections { collections: sidebar.show_collections, smart_filters: sidebar.show_smart_filters, tags: sidebar.show_tags }
+    }
+
+    /// Whether the sidebar has a row for `view`.
+    pub(super) fn shows(self, view: &View) -> bool {
+        match view {
+            View::Collection(_) => self.collections,
+            View::SmartFilter(_) => self.smart_filters,
+            View::Tag(_) => self.tags,
+            _ => true,
+        }
+    }
+}
+
+/// Shows the section `head` again when the settings hide it, and opens it: a collection, tag or
+/// smart filter just made is named, or shown, in its row there.
+pub(super) fn unhide(library: &mut Library, head: Head) {
+    library.settings.lock().update(|prefs| match head {
+        Head::Collections => prefs.sidebar.show_collections = true,
+        Head::SmartFilters => prefs.sidebar.show_smart_filters = true,
+        Head::Tags => prefs.sidebar.show_tags = true,
+        _ => {}
+    });
+    library.sidebar.reveal(head);
+}
+
 /// One row as the list shows it.
 struct Entry {
     key: Row,
@@ -298,27 +338,35 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         rows.push(Entry { key: Row::Hint(section), label: label.clone(), depth: 1, group: false, count: None, total: None, unavailable: false });
     };
 
+    // Collections, smart filters and tags each show unless Settings › Font List hides them.
+    let sections = Sections::of(library);
     let data = library.marks().data();
-    head(&mut rows, Head::Collections, &words.collections, true);
-    for c in &data.collections {
-        rows.push(view(View::Collection(c.id), Label::from(c.name.clone()), 1));
+    if sections.collections {
+        head(&mut rows, Head::Collections, &words.collections, true);
+        for c in &data.collections {
+            rows.push(view(View::Collection(c.id), Label::from(c.name.clone()), 1));
+        }
+        if data.collections.is_empty() {
+            hint(&mut rows, Head::Collections, &words.hint_collections);
+        }
     }
-    if data.collections.is_empty() {
-        hint(&mut rows, Head::Collections, &words.hint_collections);
+    if sections.smart_filters {
+        head(&mut rows, Head::SmartFilters, &words.smart_filters, true);
+        for f in &data.smart_filters {
+            rows.push(view(View::SmartFilter(f.id), Label::from(f.name.clone()), 1));
+        }
+        if data.smart_filters.is_empty() {
+            hint(&mut rows, Head::SmartFilters, &words.hint_smart_filters);
+        }
     }
-    head(&mut rows, Head::SmartFilters, &words.smart_filters, true);
-    for f in &data.smart_filters {
-        rows.push(view(View::SmartFilter(f.id), Label::from(f.name.clone()), 1));
-    }
-    if data.smart_filters.is_empty() {
-        hint(&mut rows, Head::SmartFilters, &words.hint_smart_filters);
-    }
-    head(&mut rows, Head::Tags, &words.tags, true);
-    for t in &data.tags {
-        rows.push(view(View::Tag(t.id), Label::from(t.name.clone()), 1));
-    }
-    if data.tags.is_empty() {
-        hint(&mut rows, Head::Tags, &words.hint_tags);
+    if sections.tags {
+        head(&mut rows, Head::Tags, &words.tags, true);
+        for t in &data.tags {
+            rows.push(view(View::Tag(t.id), Label::from(t.name.clone()), 1));
+        }
+        if data.tags.is_empty() {
+            hint(&mut rows, Head::Tags, &words.hint_tags);
+        }
     }
 
     let tree = library.folder_tree();
@@ -380,6 +428,13 @@ fn root_id(library: &Library, path: &Path) -> Option<MarkId> {
 /// Fills the sidebar: the tree, then the Add menu under it.
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
+    // A place in a section just hidden goes back to all fonts, so the body shows no place the
+    // sidebar can't show.
+    if let Place::Library(view) = &library.place
+        && !Sections::of(library).shows(view)
+    {
+        library.place = Place::Library(View::All);
+    }
     library.refresh_sources(&words);
     let counts = library.query_counts();
     let env = Env::of(ui);

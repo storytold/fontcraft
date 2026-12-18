@@ -4004,3 +4004,41 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn hiding_collections_smart_filters_and_tags_in_settings_takes_their_sections_out_of_the_sidebar() {
+    let (fonts, ledger) = (temp_folder("hide-sections"), temp_folder("hide-sections-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let id = library.marks.create_collection("Posters", 0).expect("the collection is made");
+        library.place = Place::Library(View::Collection(id));
+    }
+    fx.settle();
+    for section in ["Collections", "Smart Filters", "Tags", "Favourites", "Folders"] {
+        assert!(sidebar_row(&fx, section).is_some(), "{section} shows at first: {:?}", seen(&fx));
+    }
+
+    prefs.lock().update(|prefs| {
+        prefs.sidebar.show_collections = false;
+        prefs.sidebar.show_smart_filters = false;
+        prefs.sidebar.show_tags = false;
+    });
+    fx.settle();
+    for section in ["Collections", "Posters", "Smart Filters", "Tags"] {
+        assert!(sidebar_row(&fx, section).is_none(), "{section} is hidden: {:?}", seen(&fx));
+    }
+    for section in ["All Fonts", "Favourites", "Folders"] {
+        assert!(sidebar_row(&fx, section).is_some(), "{section} still shows: {:?}", seen(&fx));
+    }
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::All), "the hidden collection's place goes back to all fonts");
+
+    // A new collection is named in its sidebar row, so making one shows its section again.
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::NewCollection, FireSource::Menu);
+    fx.settle();
+    assert!(prefs.lock().get().sidebar.show_collections, "the setting shows collections again");
+    assert!(sidebar_row(&fx, "Collections").is_some(), "the section is back: {:?}", seen(&fx));
+    assert!(sidebar_row(&fx, "Tags").is_none(), "the other sections stay hidden");
+}

@@ -1055,6 +1055,11 @@ craft::ui::words! {
         mark_missing: "fontLibrary.markMissing" = "Mark letters a font doesn't have";
         mark_missing_help: "fontLibrary.markMissingHelp" = "When your sample text has letters a font lacks, they show as boxes in the theme's highlight colour, and the font's row says how many are missing. Off draws them in the interface font in the highlight colour, with no count.";
         font_list_system: "fontLibrary.fontListSystem" = "System fonts";
+        font_list_sidebar: "fontLibrary.fontListSidebar" = "Sidebar";
+        sidebar_show_collections: "fontLibrary.sidebarShowCollections" = "Show Collections";
+        sidebar_show_smart_filters: "fontLibrary.sidebarShowSmartFilters" = "Show Smart Filters";
+        sidebar_show_tags: "fontLibrary.sidebarShowTags" = "Show Tags";
+        sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one shows its section again.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";

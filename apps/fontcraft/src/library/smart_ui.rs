@@ -25,6 +25,7 @@ use craft_font_library::traits::{
 use craft_font_library::{ACTIVATION, Category, MarkId, Problem, View, Warning};
 
 use super::filters::{measure_name, step_name};
+use super::sidebar::Head;
 use super::view::tag_word;
 use super::{Library, Place, describe};
 use crate::words::LibraryWords;
@@ -568,7 +569,10 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
                 library.marks.data().smart_filters.iter().find(|f| f.id == id).map(|f| words.smart_copy_name.fill(&[("name", &f.name)]).to_string());
             if let Some(name) = name {
                 match library.marks.duplicate_filter(id, &name) {
-                    Ok(copy) => library.place = Place::Library(View::SmartFilter(copy)),
+                    Ok(copy) => {
+                        super::sidebar::unhide(library, Head::SmartFilters);
+                        library.place = Place::Library(View::SmartFilter(copy));
+                    }
                     Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
                 }
             }
@@ -615,7 +619,10 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
             None => library.marks.create_filter(&saved.name, saved.all, saved.rules),
         };
         match result {
-            Ok(id) => library.place = Place::Library(View::SmartFilter(id)),
+            Ok(id) => {
+                super::sidebar::unhide(library, Head::SmartFilters);
+                library.place = Place::Library(View::SmartFilter(id));
+            }
             Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
         }
     }

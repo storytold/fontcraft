@@ -160,7 +160,7 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
             if let Some(mark) = changed(library, result) {
                 let added = apply(&mut library.marks, &Edit::Add(mark, faces));
                 changed(library, added);
-                library.sidebar.reveal(if collection { Head::Collections } else { Head::Tags });
+                super::sidebar::unhide(library, if collection { Head::Collections } else { Head::Tags });
                 library.marks_ui.rename = Some(Row::View(mark.view()));
                 library.marks_ui.fresh = Some(mark);
             }

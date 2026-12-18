@@ -164,11 +164,17 @@ pub struct SidebarPrefs {
     pub shown: bool,
     /// The width the user dragged the sidebar to, in points; none is the theme's dock column width.
     pub width: Option<f32>,
+    /// Whether the Collections section shows (Settings › Font List).
+    pub show_collections: bool,
+    /// Whether the Smart Filters section shows.
+    pub show_smart_filters: bool,
+    /// Whether the Tags section shows.
+    pub show_tags: bool,
 }
 
 impl Default for SidebarPrefs {
     fn default() -> Self {
-        SidebarPrefs { shown: true, width: None }
+        SidebarPrefs { shown: true, width: None, show_collections: true, show_smart_filters: true, show_tags: true }
     }
 }
 
