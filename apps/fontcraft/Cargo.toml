@@ -74,7 +74,7 @@ trash = "5.4"
 
 # Start at sign-in: the value of the user's Run key.
 [target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 
 [dev-dependencies]
 # The headless window of the flow test, and WOFF2 files made for it.
