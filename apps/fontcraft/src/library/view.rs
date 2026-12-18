@@ -294,6 +294,9 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let pane_closed = !comparing && library.details_family().is_none();
     let dragged = Arc::clone(&snapshot);
     let shape = Shape::of(&StyleCx::of_env(ui.ctx(), &env), view.layout, ui.available_width(), view.size);
+    let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
+    // The selected favourites: the grid holds the selection while it draws the tiles.
+    let selected_favourites: Vec<FamilyKey> = library.selection.items.iter().filter(|key| marks.is_favourite(key)).cloned().collect();
     let unpicked = cards::before_press(ui.ctx(), &library.selection);
     let grid = TileGrid::new(words.families.clone())
         .id(families_id())
@@ -312,7 +315,6 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         Layout::List => grid.picture_edge(PictureEdge::Fill).row_rules(),
     };
     let in_tag = matches!(shown, View::Tag(_));
-    let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
     let activation = Arc::clone(library.activation.index());
     let colours = marks_ui::palette(ui.ctx());
     let user_tags: Vec<(MarkId, String, Option<StyleColor>)> = library
@@ -344,6 +346,8 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         sources: &library.sources,
         compared: &compared,
         spots: &spots,
+        selected_favourites: &selected_favourites,
+        pointer: ui.ctx().pointer_hover_pos(),
     };
     let mut out =
         grid.show_items(ui, &families, &mut |key, _| match families.index_of(key).and_then(|at| Some((families.family(at)?, families.fit(at)))) {

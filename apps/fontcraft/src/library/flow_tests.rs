@@ -4004,3 +4004,50 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+/// The centres of the icons painted in the end corner of the row `tile`, where its star sits.
+fn star_corner_icons(fx: &mut Fixture, tile: craft::egui::Rect) -> Vec<craft::egui::Pos2> {
+    fx.frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match &shape {
+            craft::egui::Shape::Mesh(_) => Some(shape.visual_bounding_rect()),
+            _ => None,
+        })
+        .filter(|bounds| bounds.is_finite() && tile.contains_rect(*bounds) && bounds.left() > tile.right() - 60.0)
+        .map(|bounds| bounds.center())
+        .collect()
+}
+
+#[test]
+fn a_favourite_s_star_shows_once_and_centred_on_its_star_action_when_hovered_or_selected() {
+    let (fonts, ledger) = (temp_folder("favourite-star"), temp_folder("favourite-star-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let select = |fx: &Fixture, name: &str| {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, name));
+        let _ = fx;
+    };
+    select(&fx, "Hack");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ToggleFavourite, FireSource::Key);
+    select(&fx, "Ubuntu");
+    fx.advance(1.0);
+    let away = craft::egui::pos2(1.0, 1.0);
+    fx.frame(vec![pointer::moved(away)]).settle();
+    let tile = family_tile(&fx, "Hack").rect;
+    let rest = star_corner_icons(&mut fx, tile);
+    assert_eq!(rest.len(), 1, "at rest the favourite row shows its star: {rest:?}");
+
+    let once_on_the_action = |fx: &mut Fixture, state: &str| {
+        let action = fx.by_label("Remove Hack from Favourites").unwrap_or_else(|| panic!("{state}, the row shows its star action")).rect;
+        let icons = star_corner_icons(fx, tile);
+        assert_eq!(icons.len(), 1, "{state}, the row shows one star: {icons:?} on {action:?}");
+        assert!(icons[0].distance(action.center()) < 0.5, "{state}, the star is centred on its action: {icons:?} on {action:?}");
+    };
+    fx.frame(vec![pointer::moved(tile.center())]).settle();
+    once_on_the_action(&mut fx, "hovered");
+    fx.frame(vec![pointer::moved(away)]).settle();
+    select(&fx, "Hack");
+    fx.settle();
+    once_on_the_action(&mut fx, "selected");
+}

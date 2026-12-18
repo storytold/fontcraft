@@ -166,6 +166,10 @@ pub(super) struct Card<'a> {
     pub compared: &'a [FamilyKey],
     /// Where the painters put the activation marks a click toggles.
     pub spots: &'a MarkSpots,
+    /// The selected families that are favourites: a selected tile shows its hover actions.
+    pub selected_favourites: &'a [FamilyKey],
+    /// Where the pointer is this pass: a tile under it shows its hover actions.
+    pub pointer: Option<Pos2>,
 }
 
 impl<'a> Card<'a> {
@@ -254,6 +258,8 @@ impl<'a> Card<'a> {
             missing,
             looks,
             favourite,
+            selected: self.selected_favourites.contains(&family.key),
+            pointer: self.pointer,
             compared,
             card,
             copies: if card { None } else { copies },
@@ -411,6 +417,10 @@ struct Caption<'a> {
     /// A row's automatic looks, in muted words.
     looks: Vec<&'a str>,
     favourite: bool,
+    /// The tile shows its hover actions while selected or under the pointer; the star action then
+    /// stands where the favourite star is, so the star isn't painted under it.
+    selected: bool,
+    pointer: Option<Pos2>,
     /// The family's place in the comparison while comparing, as its numbered mark shows it.
     compared: Option<String>,
     card: bool,
@@ -504,7 +514,7 @@ impl Caption<'_> {
                 let layout = draw.layout(&run, f32::INFINITY);
                 let baseline = draw.line_baseline(line.centre, TypeRole::Caption);
                 draw.galley(Pos2::new(centre.x - layout.size().x / 2.0, baseline - layout.first_baseline), &layout);
-            } else if self.favourite {
+            } else if self.favourite && !(self.selected || self.pointer.is_some_and(|at| rect.contains(at))) {
                 let at = Rect::from_center_size(Pos2::new(x, line.centre), Vec2::splat(side));
                 draw.icon(at, &IconSpec::from(IconId::new("star_filled")));
             }
