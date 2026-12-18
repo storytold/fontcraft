@@ -4004,3 +4004,34 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn a_long_file_path_in_the_info_tab_wraps_inside_the_pane_instead_of_being_cut() {
+    let (fonts, ledger) = (temp_folder("info-wrap"), temp_folder("info-wrap-ledger"));
+    let deep = fonts.0.join("A folder with a rather long name").join("And another long folder name inside it").join("Web fonts");
+    std::fs::create_dir_all(&deep).expect("the folders are made");
+    let file = deep.join("egui-icons.ttf");
+    std::fs::write(&file, EGUI_ICONS).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let path = file.display().to_string();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let key = library.snapshot.families.iter().find(|f| !matches!(&*f.name, "Hack" | "Ubuntu")).map(|f| f.key.clone());
+        library.selection = Selection::single(key.expect("the font in the deep folder is listed"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+    }
+    fx.settle();
+    // The path as drawn: wider than one line would fit, it breaks into lines inside its clip.
+    let drawn: Vec<(f32, f32, usize)> = fx
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(clip, shape)| match shape {
+            craft::egui::Shape::Text(shown) if shown.galley.job.text == path => Some((shown.galley.size().x, clip.width(), shown.galley.rows.len())),
+            _ => None,
+        })
+        .collect();
+    assert!(!drawn.is_empty(), "the Info tab shows the file's path: {:?}", seen(&fx));
+    assert!(drawn.iter().all(|(width, room, _)| width <= room), "the path fits its pane: {drawn:?}");
+    assert!(drawn.iter().all(|(_, _, rows)| *rows > 1), "the path wraps onto more lines: {drawn:?}");
+}

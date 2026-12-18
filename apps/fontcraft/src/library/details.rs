@@ -383,11 +383,20 @@ fn family_facts(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Fa
 fn fact_grid(ui: &mut Ui, facts: &[(&Label, Option<String>)]) {
     Grid::new(&FACT_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
         for (caption, value) in facts {
-            let Some(value) = value.as_deref().filter(|value| !value.trim().is_empty()) else { continue };
+            let Some(value) = value.as_deref().and_then(visible) else { continue };
             Text::new((*caption).clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-            SelectableText::new((*caption).clone(), value).show(ui);
+            // A long value, a file path most of all, wraps in a narrow pane instead of being cut.
+            SelectableText::new((*caption).clone(), &value).multiline().show(ui);
         }
     });
+}
+
+/// `value` as it can be shown: without the control characters some fonts put in a name, which
+/// draw nothing; `None` when nothing visible is left, so no row stands empty.
+fn visible(value: &str) -> Option<String> {
+    let shown: String = value.chars().filter(|c| !c.is_control()).collect();
+    let shown = shown.trim();
+    (!shown.is_empty()).then(|| shown.to_owned())
 }
 
 /// A font's version string without the "Version " most fonts start it with: "1.203".
@@ -636,10 +645,10 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
         ];
         Section::new(face.style.to_string()).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
             fact_grid(ui, &facts);
-            if let Some(name) = scanned.postscript_name.as_ref()
+            if let Some(name) = scanned.postscript_name.as_deref().and_then(visible)
                 && Button::new(words.copy_postscript.clone()).variant(Variant::GHOST).show(ui).clicked()
             {
-                copy = Some(name.to_string());
+                copy = Some(name);
             }
             if Button::new(words.reveal_file.clone()).variant(Variant::GHOST).icon(IconId::new("folder_open")).id_salt("reveal").show(ui).clicked() {
                 reveal = Some(file.key.path.clone());
@@ -719,7 +728,7 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
         let own = info.standing != Standing::Installed;
         Stack::new().label(words.copy_in.fill(&[("folder", &folder)])).show(ui, |ui, _| {
             Row::new().wrap(true).gap(Gap::Inline).show(ui, |ui, _| {
-                SelectableText::new(words.copy_in.fill(&[("folder", &folder)]), &folder).show(ui);
+                SelectableText::new(words.copy_in.fill(&[("folder", &folder)]), &folder).multiline().show(ui);
                 Text::new(standing.clone()).role(TypeRole::Caption).show(ui);
             });
             Text::new(Label::from(facts.join(" · "))).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
