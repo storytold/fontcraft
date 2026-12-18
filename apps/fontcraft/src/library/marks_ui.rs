@@ -455,17 +455,19 @@ pub(super) fn family_menu(
 ) {
     let Some(request) = request else { return };
     let keys = if library.selection.contains(&request.key) { library.selection.items.clone() } else { vec![request.key.clone()] };
-    family_menu_over(ui, library, snapshot, Menu::context(words.family_menu.clone(), response), request.key.clone(), keys, words);
+    family_menu_over(ui, library, snapshot, Menu::context(words.family_menu.clone(), response), Some(request.key.clone()), keys, words);
 }
 
-/// The family menu as `menu` shows it, over the families `keys`; Show Details shows `lead`.
+/// The family menu as `menu` shows it, over the families `keys`; Show Details and Show in Folder act
+/// on `lead`. Without a lead (the details pane's own menu, over the one family the pane already
+/// shows) the menu has no Show Details, and Show in Folder acts on that family.
 /// Activate shows while some face of the families isn't wanted, Deactivate while some is.
 pub(super) fn family_menu_over(
     ui: &mut Ui,
     library: &mut Library,
     snapshot: &Snapshot,
     menu: Menu<'_>,
-    lead: FamilyKey,
+    lead: Option<FamilyKey>,
     keys: Vec<FamilyKey>,
     words: &LibraryWords,
 ) {
@@ -485,7 +487,9 @@ pub(super) fn family_menu_over(
     let offer = if activate || deactivate { (activate, deactivate) } else { (true, true) };
     menu.show(ui, |ui, _| {
         super::sidebar::activation_items_offering(ui, library, words, Target::Families(keys.clone()), offer);
-        if MenuItem::command(LibraryCommand::ShowDetails).show(ui).ran {
+        if let Some(lead) = &lead
+            && MenuItem::command(LibraryCommand::ShowDetails).show(ui).ran
+        {
             library.menu_target = Some(Target::Families(vec![lead.clone()]));
         }
         if MenuItem::command(LibraryCommand::CompareFamilies).show(ui).ran {
@@ -514,7 +518,7 @@ pub(super) fn family_menu_over(
         }
         Divider::horizontal().show(ui);
         if MenuItem::command(LibraryCommand::RevealFile).show(ui).ran {
-            library.menu_target = Some(Target::Families(vec![lead.clone()]));
+            library.menu_target = Some(Target::Families(lead.iter().chain(&keys).take(1).cloned().collect()));
         }
         if MenuItem::new(words.copy_name.clone()).icon(IconSpec::from(IconId::new("copy"))).show(ui).ran {
             library.menu_target = Some(Target::Families(keys.clone()));

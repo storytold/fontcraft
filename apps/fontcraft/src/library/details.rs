@@ -511,7 +511,7 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
     });
     if let Some(opener) = menu_opener {
         let menu = Menu::new(words.family_menu.clone()).opened_by(&opener, Trigger::Click);
-        marks_ui::family_menu_over(ui, library, snapshot, menu, family.key.clone(), vec![family.key.clone()], words);
+        marks_ui::family_menu_over(ui, library, snapshot, menu, None, vec![family.key.clone()], words);
     }
     if let Some(on) = change {
         let change = if on { Change::Activate } else { Change::Deactivate };
