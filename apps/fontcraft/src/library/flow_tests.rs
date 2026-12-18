@@ -4004,3 +4004,62 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+/// The cell's filled box and its strokes, each with its width and drawn extent, as painted in the
+/// grid cell labelled `label`.
+fn glyph_cell_shapes(fx: &mut Fixture, label: &str) -> (Option<craft::egui::Rect>, Vec<(f32, craft::egui::Rect)>) {
+    let tile = fx.by_label(label).unwrap_or_else(|| panic!("the grid lists {label}")).rect;
+    let mut boxes = Vec::new();
+    let mut strokes = Vec::new();
+    for shape in fx.frame_shapes() {
+        let bounds = shape.visual_bounding_rect();
+        if !bounds.is_finite() || !tile.contains_rect(bounds.shrink(1.0)) {
+            continue;
+        }
+        match &shape {
+            craft::egui::Shape::Rect(rect) => {
+                if rect.fill.a() > 0 {
+                    boxes.push(rect.rect);
+                }
+                if rect.stroke.width > 0.0 && rect.stroke.color.a() > 0 {
+                    strokes.push((rect.stroke.width, bounds));
+                }
+            }
+            craft::egui::Shape::Path(path) if path.stroke.width > 0.0 => strokes.push((path.stroke.width, bounds)),
+            _ => {}
+        }
+    }
+    let largest = boxes.into_iter().max_by(|a, b| a.area().total_cmp(&b.area()));
+    (largest, strokes)
+}
+
+#[test]
+fn the_selected_glyph_has_a_thick_border_on_its_own_box_and_none_outside_it() {
+    let (fonts, ledger) = (temp_folder("glyph-border"), temp_folder("glyph-border-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
+    let cell = steady_glyph_cell(&mut fx);
+    fx.frame(vec![pointer::moved(cell), pointer::press(cell)]);
+    fx.frame(vec![pointer::release(cell)]);
+    // The pointer leaves, so neither cell shows its hover edge.
+    fx.frame(vec![pointer::moved(craft::egui::pos2(1.0, 1.0))]);
+    fx.settle();
+
+    let (selected_box, selected) = glyph_cell_shapes(&mut fx, "!, U+0021");
+    let (_, other) = glyph_cell_shapes(&mut fx, "#, U+0023");
+    let selected_box = selected_box.expect("the selected cell has its box");
+    let thickest = selected.iter().map(|(width, _)| *width).fold(0.0, f32::max);
+    let other_edge = other.iter().map(|(width, _)| *width).fold(0.0, f32::max);
+    assert!(thickest > other_edge, "the selected cell's border is thicker than another cell's edge: {selected:?} vs {other:?}");
+    let border = selected.iter().filter(|(width, _)| *width == thickest).map(|(_, bounds)| *bounds).collect::<Vec<_>>();
+    assert!(
+        border.iter().all(|bounds| selected_box.expand(0.5).contains_rect(*bounds)),
+        "the border lies on the box itself, not round it: box {selected_box:?}, border {border:?}"
+    );
+}

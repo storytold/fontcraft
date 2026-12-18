@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection};
-use craft::egui::{Context, Rect, StrokeKind, Ui, pos2, vec2};
+use craft::egui::{Context, CornerRadius, Rect, StrokeKind, Ui, pos2, vec2};
 use craft::font_manager::glyphs::{CATEGORIES, GlyphCell, GlyphSource as _, GlyphsWords, ZOOM, glyph_painter};
 use craft::theme::variant::Variant;
 use craft::ui::buttons::Button;
@@ -22,7 +22,7 @@ use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokeWidth};
+use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
 use craft::ui::runtime::env::{Env, UnitKind, with_env};
 use craft::ui::style::{DataColor, ScrollBarRest, StyleCx};
 use craft::ui::text::{NumberField, TextField};
@@ -301,6 +301,8 @@ fn grid(
         return out;
     }
     // The group headers are keyed after the cells, whose keys are their positions.
+    // The cells drawn as selected.
+    let chosen = selection.clone();
     let groups: Vec<TileGroup<usize>> = runs
         .iter()
         .enumerate()
@@ -331,7 +333,10 @@ fn grid(
                         }
                         _ => String::new(),
                     };
-                    let tile = Tile::new(name).thumb(ThumbAspect::SQUARE, glyph_painter(&ctx, shown.source, shown.family, shown.style, cell));
+                    // Drawn flat: the cell paints its own box and edge, so the selection is a border on the
+                    // box, not a ring round it.
+                    let painter = cell_painter(&ctx, shown, cell, chosen.contains(key));
+                    let tile = Tile::new(name).flat_thumbnail().thumb(ThumbAspect::SQUARE, painter);
                     let tip = match cell {
                         GlyphCell::Char(c) => names::name_of(c),
                         _ => info.note,
@@ -354,6 +359,32 @@ fn grid(
         out.menu = Some(grid.response.response.clone());
     }
     out
+}
+
+/// Paints a glyph cell: its box, then the box's own edge, then the glyph. The edge is a thin frame
+/// line at rest, the muted line under the pointer, and a thick accent border while the cell is
+/// selected. Drawn inside the box, the border covers no neighbour and doesn't grow the box, so it
+/// reads at the grid's smallest size too.
+fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected: bool) -> impl Fn(&ContentPainterCx, Rect) + use<'s> {
+    let glyph = glyph_painter(ctx, shown.source, shown.family, shown.style, cell);
+    let ctx = ctx.clone();
+    move |cx: &ContentPainterCx<'_>, rect: Rect| {
+        let style = cx.style_cx();
+        let colors = &style.tokens.color;
+        let well = colors.surface.sunken;
+        let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at));
+        let (width, line) = match (selected, hovered) {
+            (true, _) => (StrokeWidth::Thick, colors.accent.solid),
+            (false, true) => (StrokeWidth::Thin, colors.text.muted),
+            (false, false) => (StrokeWidth::Thin, colors.line.frame),
+        };
+        let shape = PaintShape::Rect(rect, CornerRadius::ZERO);
+        cx.with_draw(|draw| {
+            draw.fill(&shape, style.color(well));
+            draw.stroke_placed(&shape, StrokePlace::Inside, width, style.color(line));
+        });
+        glyph(cx, rect);
+    }
 }
 
 /// A card picture's key: the face and the cell.
