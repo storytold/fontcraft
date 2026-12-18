@@ -20,7 +20,7 @@ use skrifa::outline::{DrawSettings, OutlineGlyphCollection};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
-use crate::prefs::{DEFAULT_GLYPH_SIZE, GLYPH_SIZES};
+use crate::prefs::{DEFAULT_GLYPH_SIZE, GLYPH_SIZES, SheetPrefs};
 use crate::words::LibraryWords;
 
 /// The paper a sheet is laid out on.
@@ -82,6 +82,32 @@ pub enum Content {
     /// Every character of one style in a grid of outlined cells, grouped by Unicode block, with
     /// its code point under it.
     Glyphs(FaceData, GlyphLook),
+    /// One page of one style: its waterfall, sample text, characters and running text, as the Print
+    /// tab chooses them, always on a single page.
+    Page(FaceData, PageLook),
+}
+
+/// How a one-page sheet looks and what it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageLook {
+    /// What the page shows, as the Print tab sets it.
+    pub options: SheetPrefs,
+    /// The sample text the waterfall and the sample line read.
+    pub sample: String,
+    /// How many styles the family has.
+    pub styles: usize,
+    /// The font file's format, such as OTF; empty leaves it out.
+    pub format: String,
+    /// The colour of the headings and rules: see [`paper_accent`].
+    pub accent: Rgb,
+    /// The date in the top corner, written out; none leaves the corner empty.
+    pub date: Option<String>,
+}
+
+impl Default for PageLook {
+    fn default() -> Self {
+        PageLook { options: SheetPrefs::default(), sample: String::new(), styles: 1, format: String::new(), accent: DARK_GRAY, date: None }
+    }
 }
 
 /// How a glyph sheet looks.
@@ -265,6 +291,13 @@ enum Item {
         color: Rgb,
         width: f32,
     },
+    /// A rule down the page, from `y0` to `y1`.
+    Column {
+        x: f32,
+        y0: f32,
+        y1: f32,
+        color: Rgb,
+    },
     /// A rectangle's outline: its top left corner and size.
     Frame {
         x: f32,
@@ -282,6 +315,8 @@ enum Footer {
     Pages,
     /// A rule in this colour, then the title and "1 / 2".
     Ruled(Rgb),
+    /// A rule in this colour, then the title and the app's name: a sheet of one page.
+    Named(Rgb),
 }
 
 /// The pages being laid out, and the faces they draw with: the sheet's styles first, then the label face.
@@ -348,6 +383,24 @@ impl Layout {
         kept.trim_end().to_owned()
     }
 
+    /// `text`, cut after the last whole word that fits in `room`; a first word too long for it is cut
+    /// where it runs out.
+    fn cut_words(&self, face: usize, size: f32, text: &str, room: f32) -> String {
+        let fits = |s: &str| self.faces[face].width(s, size) <= room;
+        if fits(text) {
+            return text.to_owned();
+        }
+        let mut kept = String::new();
+        for word in text.split_inclusive(char::is_whitespace) {
+            let tried = format!("{kept}{word}");
+            if !fits(tried.trim_end()) {
+                break;
+            }
+            kept = tried;
+        }
+        if kept.trim().is_empty() { self.cut(face, size, text, room) } else { kept.trim_end().to_owned() }
+    }
+
     /// `text` broken into lines of at most `room`: at spaces, and inside a word too long for a line.
     fn wrap(&self, face: usize, size: f32, text: &str, room: f32) -> Vec<String> {
         let measure = |s: &str| self.faces[face].width(s, size);
@@ -405,6 +458,10 @@ impl Layout {
                         draw(&mut surface, &faces, &Item::Rule { x0: MARGIN, x1: width - MARGIN, y: y - 12.0, color, width: RULE_WIDTH });
                         words.print_page_short.fill(&numbers)
                     }
+                    Footer::Named(color) => {
+                        draw(&mut surface, &faces, &Item::Rule { x0: MARGIN, x1: width - MARGIN, y: y - 12.0, color, width: RULE_WIDTH });
+                        crate::NAME.to_owned()
+                    }
                 };
                 let items = [
                     Item::Text { face: label, size: 7.0, x: MARGIN, y, text: title.to_owned(), color: MUTED },
@@ -451,6 +508,12 @@ fn draw(surface: &mut Surface<'_>, faces: &[Face], item: &Item) {
             path.move_to(*x0, *y);
             path.line_to(*x1, *y);
             stroke(surface, path, *color, *width);
+        }
+        Item::Column { x, y0, y1, color } => {
+            let mut path = PathBuilder::new();
+            path.move_to(*x, *y0);
+            path.line_to(*x, *y1);
+            stroke(surface, path, *color, RULE_WIDTH);
         }
         Item::Frame { x, y, w, h, color } => {
             let mut path = PathBuilder::new();
@@ -503,23 +566,7 @@ fn characters(face: &Face) -> Vec<(char, u32)> {
 /// The facts line under a specimen's title: the style, designer, foundry and version.
 fn facts(face: &Face, style: &str, words: &LibraryWords) -> String {
     let mut parts = vec![style.to_owned()];
-    if let Some(font) = face.parsed() {
-        let text = |id: StringId| font.localized_strings(id).english_or_first().map(|s| s.to_string().trim().to_owned()).filter(|s| !s.is_empty());
-        if let Some(name) = text(StringId::DESIGNER) {
-            parts.push(words.print_designer.fill(&[("name", &name)]));
-        }
-        if let Some(name) = text(StringId::MANUFACTURER) {
-            parts.push(words.print_foundry.fill(&[("name", &name)]));
-        }
-        if let Some(version) = text(StringId::VERSION_STRING) {
-            // What follows a semicolon is the build's own notes.
-            let version = version.split(';').next().unwrap_or_default();
-            let version = version.strip_prefix("Version ").unwrap_or(version).trim().to_owned();
-            if !version.is_empty() {
-                parts.push(words.print_version.fill(&[("version", &version)]));
-            }
-        }
-    }
+    parts.extend(credits(face, words));
     parts.retain(|part| !part.trim().is_empty());
     parts.join(" \u{b7} ")
 }
@@ -531,6 +578,10 @@ pub fn write(sheet: &Sheet) -> Result<Written, Failure> {
             specimen(sheet, faces, (*shown).min(faces.len().saturating_sub(1)), *every_style, sample, paragraph)
         }
         Content::Glyphs(face, look) => glyph_sheet(sheet, face, look),
+        Content::Page(face, look) => {
+            let out = page_layout(sheet, face, look)?;
+            out.finish(&title(&sheet.family, &face.style), &sheet.words, &sheet.format)
+        }
     }
 }
 
@@ -747,6 +798,213 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Writ
     out.finish(&footer, words, format)
 }
 
+/// The largest size the one-page sheet sets beside its running text; larger ones take the width.
+const SMALL_SIZE: f32 = 24.0;
+/// The room between the small sizes and the running text.
+const COLUMN_GAP: f32 = 18.0;
+/// The room after each section of the one-page sheet.
+const SECTION_GAP: f32 = 14.0;
+/// The most lines the one-page sheet's sample text takes.
+const SAMPLE_LINES: usize = 3;
+/// The characters the one-page sheet shows, a line each: those the font maps.
+const CHARACTER_ROWS: [&str; 3] = [
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+    "0123456789 .,:;!?\u{a1}\u{bf}'\"\u{2018}\u{2019}\u{201c}\u{201d}\u{ab}\u{bb}-\u{2013}\u{2014}()[]{}/&@#%*+=<>$\u{20ac}\u{a3}",
+];
+/// The running text: the printers' placeholder, which reads as text without being read.
+const LOREM: [&str; 5] = [
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.",
+    "Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.",
+    "Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo.",
+    "Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet.",
+    "Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur. Quis autem vel eum iure reprehenderit qui in ea voluptate velit esse quam nihil molestiae consequatur.",
+];
+
+/// The facts of a font's `name` table: its designer, foundry and version, as the sheets write them.
+fn credits(face: &Face, words: &LibraryWords) -> Vec<String> {
+    let Some(font) = face.parsed() else { return Vec::new() };
+    let text = |id: StringId| font.localized_strings(id).english_or_first().map(|s| s.to_string().trim().to_owned()).filter(|s| !s.is_empty());
+    let mut parts = Vec::new();
+    if let Some(name) = text(StringId::DESIGNER) {
+        parts.push(words.print_designer.fill(&[("name", &name)]));
+    }
+    if let Some(name) = text(StringId::MANUFACTURER) {
+        parts.push(words.print_foundry.fill(&[("name", &name)]));
+    }
+    if let Some(version) = text(StringId::VERSION_STRING) {
+        // What follows a semicolon is the build's own notes.
+        let version = version.split(';').next().unwrap_or_default();
+        let version = version.strip_prefix("Version ").unwrap_or(version).trim().to_owned();
+        if !version.is_empty() {
+            parts.push(words.print_version.fill(&[("version", &version)]));
+        }
+    }
+    parts
+}
+
+impl Layout {
+    /// A section's heading at `y`: its name in the accent, then a rule to the right margin. Returns
+    /// where the section's content starts.
+    fn section(&mut self, y: f32, name: &str, accent: Rgb, outline: Rgb) -> f32 {
+        let label = self.label;
+        let baseline = y + self.faces[label].above(HEADING_SIZE);
+        let text = name.to_uppercase();
+        self.line(label, HEADING_SIZE, baseline, MARGIN, &text, accent);
+        let after = MARGIN + self.faces[label].width(&text, HEADING_SIZE) + 8.0;
+        if after < self.right() {
+            self.put(Item::Rule { x0: after, x1: self.right(), y: baseline - HEADING_SIZE * 0.3, color: outline, width: RULE_WIDTH });
+        }
+        y + self.heading_height()
+    }
+
+    fn heading_height(&self) -> f32 {
+        self.faces[self.label].line(HEADING_SIZE) + 4.0
+    }
+}
+
+/// Lays out the one-page sheet of `style`. Whatever `look` asks for, it fits one page: the sample
+/// text and the characters are measured first and cut to the page, the waterfall then takes its
+/// sizes, smallest first, while they fit, and the running text fills the column beside the small
+/// sizes, or the rest of the page when there are none.
+fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layout, Failure> {
+    let mut out = layout_for(sheet, std::slice::from_ref(style))?;
+    let (words, format, label) = (&sheet.words, &sheet.format, out.label);
+    let options = &look.options;
+    let accent = look.accent;
+    let outline = on_paper(accent, 0.3);
+    out.footer = Footer::Named(outline);
+    let name = title(&sheet.family, &style.style);
+    let room = out.room();
+
+    // The heading, as the glyph sheet's: the kind and the date, the name in the font itself when
+    // it can draw it, the facts, and a strong rule.
+    out.new_page();
+    let mut y = MARGIN + out.faces[label].above(HEADING_SIZE);
+    out.line(label, HEADING_SIZE, y, MARGIN, &words.print_sheet_heading.as_str().to_uppercase(), accent);
+    if let Some(date) = &look.date {
+        let x = out.right() - out.faces[label].width(date, HEADING_SIZE);
+        out.put(Item::Text { face: label, size: HEADING_SIZE, x, y, text: date.clone(), color: MUTED });
+    }
+    let title_face = if draws_all(&out.faces[0], &name) { 0 } else { label };
+    y += out.faces[title_face].above(TITLE_SIZE) + 4.0;
+    out.line(title_face, TITLE_SIZE, y, MARGIN, &name, INK);
+    y += out.faces[label].line(9.0) + 8.0;
+    let styles = look.styles.max(1) as u64;
+    let mut facts = vec![style.style.clone(), words.styles.text(styles, &format.integer(styles)).to_string(), look.format.clone()];
+    facts.extend(credits(&out.faces[0], words));
+    facts.retain(|fact| !fact.trim().is_empty());
+    out.line(label, 9.0, y, MARGIN, &facts.join(" \u{b7} "), MUTED);
+    y += 12.0;
+    out.put(Item::Rule { x0: MARGIN, x1: out.right(), y, color: INK, width: TITLE_RULE_WIDTH });
+    y += 18.0;
+    let bottom = out.bottom();
+    let heading = out.heading_height();
+
+    // The sample text and the characters, cut to the page.
+    let size = SheetPrefs::points(options.sample_size, 18.0);
+    let mut sample_lines = if options.sample && !look.sample.trim().is_empty() { out.wrap(0, size, &look.sample, room) } else { Vec::new() };
+    sample_lines.truncate(SAMPLE_LINES);
+    let mut char_lines: Vec<String> = Vec::new();
+    if options.characters
+        && let Some(font) = out.faces[0].parsed()
+    {
+        let charmap = font.charmap();
+        for row in CHARACTER_ROWS {
+            let mapped: String = row.chars().filter(|c| *c == ' ' || charmap.map(*c).is_some()).collect();
+            if !mapped.trim().is_empty() {
+                char_lines.extend(out.wrap(0, size, mapped.trim(), room));
+            }
+        }
+    }
+    let step = out.faces[0].line(size);
+    let samples_height = |lines: usize| if lines == 0 { 0.0 } else { heading + lines as f32 * step + SECTION_GAP };
+    while y + samples_height(sample_lines.len() + char_lines.len()) > bottom {
+        if char_lines.pop().is_none() && sample_lines.pop().is_none() {
+            break;
+        }
+    }
+    let samples = samples_height(sample_lines.len() + char_lines.len());
+
+    // The waterfall: its sizes, smallest first, while they fit above the samples. With running
+    // text, the small sizes take the left column and the text the right one.
+    let running_size = SheetPrefs::points(options.running_size, 9.0);
+    let column = (room - COLUMN_GAP) / 2.0;
+    let sizes = if options.waterfall { options.sizes() } else { Vec::new() };
+    let mut kept = Vec::new();
+    let mut used = heading;
+    for size in sizes {
+        let step = out.faces[0].line(size);
+        if y + used + step + SECTION_GAP + samples > bottom {
+            break;
+        }
+        kept.push(size);
+        used += step;
+    }
+    let beside = options.running && kept.iter().any(|size| *size <= SMALL_SIZE);
+    if !kept.is_empty() {
+        y = out.section(y, words.print_waterfall.as_str(), accent, outline);
+        let top = y;
+        for size in &kept {
+            let width = if beside && *size <= SMALL_SIZE { column } else { room };
+            let baseline = y + out.faces[0].above(*size);
+            let points = words.print_points.fill(&[("size", &format.integer(*size as i64))]);
+            let named = format!("{name} {}", points.replace(' ', ""));
+            if !options.waterfall_sample && out.faces[0].width(&named, *size) <= width {
+                out.line(0, *size, baseline, MARGIN, &named, INK);
+            } else {
+                // The size beside the line, which reads the sample or as much of the name as fits.
+                let text = if options.waterfall_sample { look.sample.as_str() } else { name.as_str() };
+                let text = out.cut_words(0, *size, text, width - SIZE_COLUMN);
+                out.line(label, 7.0, baseline, MARGIN, &format.integer(*size as i64), MUTED);
+                out.put(Item::Text { face: 0, size: *size, x: MARGIN + SIZE_COLUMN, y: baseline, text, color: INK });
+            }
+            y += out.faces[0].line(*size);
+            if beside && *size <= SMALL_SIZE && kept.iter().all(|next| next <= size || *next > SMALL_SIZE) {
+                // The running text beside the small sizes, as much of it as their height holds.
+                let x = MARGIN + column + COLUMN_GAP;
+                out.put(Item::Column { x: x - COLUMN_GAP / 2.0, y0: top, y1: y, color: RULE });
+                running(&mut out, options, running_size, x, top, y, column);
+            }
+        }
+        y += SECTION_GAP;
+    }
+
+    // The sample text and the characters.
+    if !sample_lines.is_empty() || !char_lines.is_empty() {
+        y = out.section(y, words.print_sample_text.as_str(), accent, outline);
+        for line in sample_lines.iter().chain(&char_lines) {
+            out.line(0, size, y + out.faces[0].above(size), MARGIN, line, INK);
+            y += step;
+        }
+        y += SECTION_GAP;
+    }
+
+    // Without small sizes to stand beside, the running text takes the rest of the page.
+    if options.running && !beside && y + heading + out.faces[0].line(running_size) <= bottom {
+        let top = out.section(y, words.print_running_text.as_str(), accent, outline);
+        running(&mut out, options, running_size, MARGIN, top, bottom, room);
+    }
+    Ok(out)
+}
+
+/// The sheet's running text at `size`, `width` wide from `x`, from `top` down to `bottom`: as many
+/// of its paragraphs' lines as fit, a half line between paragraphs.
+fn running(out: &mut Layout, options: &SheetPrefs, size: f32, x: f32, top: f32, bottom: f32, width: f32) {
+    let step = out.faces[0].line(size);
+    let mut y = top;
+    for paragraph in LOREM.iter().take(usize::from(options.paragraph_count())) {
+        for line in out.wrap(0, size, paragraph, width) {
+            if y + step > bottom {
+                return;
+            }
+            out.put(Item::Text { face: 0, size, x, y: y + out.faces[0].above(size), text: line, color: INK });
+            y += step;
+        }
+        y += step / 2.0;
+    }
+}
+
 /// The characters `chars`, in code point order, as sections: each Unicode block's run of them
 /// under its name, then those in no block under `other`. Each section holds the characters'
 /// places in `chars`. Block names are Unicode's own and stay in English, as code point names do.
@@ -875,6 +1133,119 @@ mod tests {
         let (small, large) = (at(8.0), at(36.0));
         assert!(pages(&large) > pages(&small), "bigger cells hold fewer glyphs a page");
         assert_eq!(large.pages, pages(&large), "the footers count the pages the PDF has");
+    }
+
+    /// The one-page sheet of Hack with `options`, laid out.
+    fn page(options: SheetPrefs) -> Layout {
+        let look = PageLook { options, sample: crate::library::samples::PANGRAM.to_owned(), ..PageLook::default() };
+        page_layout(&sheet(Content::Page(face("Regular", HACK_REGULAR), look.clone())), &face("Regular", HACK_REGULAR), &look)
+            .expect("the sheet is laid out")
+    }
+
+    /// The sizes the sheet's own font is set in below the heading, each with what it reads.
+    fn set_in_font(layout: &Layout) -> Vec<(f32, String)> {
+        let below = layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|item| match item {
+                Item::Rule { y, width, .. } if *width == TITLE_RULE_WIDTH => Some(*y),
+                _ => None,
+            })
+            .expect("the heading ends in a rule");
+        layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|item| match item {
+                Item::Text { face: 0, size, text, y, .. } if *y > below => Some((*size, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_one_page_sheet_stays_on_one_page_whatever_it_is_asked_to_hold() {
+        let crowded = SheetPrefs {
+            sizes: (1..=40).map(|at| at as f32 * 5.0).collect(),
+            sample: true,
+            sample_size: 120.0,
+            paragraphs: 5,
+            running_size: 4.0,
+            ..SheetPrefs::default()
+        };
+        let written = write(&sheet(Content::Page(
+            face("Regular", HACK_REGULAR),
+            PageLook { options: crowded.clone(), sample: crate::library::samples::PANGRAM.to_owned(), ..PageLook::default() },
+        )))
+        .expect("the sheet is written");
+        assert_eq!((written.pages, pages(&written)), (1, 1), "a crowded sheet still takes one page");
+        let layout = page(crowded);
+        let bottom = layout.bottom();
+        for item in layout.pages.iter().flatten() {
+            if let Item::Text { y, size, .. } = item {
+                assert!(*y <= bottom + 0.5, "a line at {size} pt runs below the page's text area");
+            }
+        }
+        let shown: Vec<f32> = set_in_font(&layout).iter().map(|(size, _)| *size).collect();
+        assert!(shown.contains(&5.0) && !shown.contains(&200.0), "the waterfall keeps its small sizes and drops the ones that don't fit");
+    }
+
+    #[test]
+    fn the_sheet_shows_what_its_options_ask_for() {
+        let sizes = vec![7.0, 31.0];
+        let on = set_in_font(&page(SheetPrefs {
+            sizes: sizes.clone(),
+            waterfall_sample: false,
+            sample: false,
+            characters: false,
+            running: false,
+            ..SheetPrefs::default()
+        }));
+        for size in &sizes {
+            assert!(on.iter().any(|(at, text)| at == size && text.contains("Hack")), "the waterfall names the font at {size} pt");
+        }
+        let off =
+            set_in_font(&page(SheetPrefs { waterfall: false, sizes, sample: false, characters: false, running: false, ..SheetPrefs::default() }));
+        assert!(off.is_empty(), "with everything off the page has nothing below its heading: {off:?}");
+
+        let running =
+            set_in_font(&page(SheetPrefs { waterfall: false, sample: false, characters: false, running_size: 9.5, ..SheetPrefs::default() }));
+        assert!(running.iter().any(|(size, text)| *size == 9.5 && text.contains("Lorem")), "the running text is set at its size");
+        let more = set_in_font(&page(SheetPrefs {
+            waterfall: false,
+            sample: false,
+            characters: false,
+            paragraphs: 5,
+            running_size: 9.5,
+            ..SheetPrefs::default()
+        }));
+        assert!(more.len() > running.len(), "more paragraphs take more lines");
+
+        let sample = set_in_font(&page(SheetPrefs {
+            waterfall: false,
+            sample: true,
+            sample_size: 21.0,
+            characters: true,
+            running: false,
+            ..SheetPrefs::default()
+        }));
+        assert!(sample.iter().any(|(size, text)| *size == 21.0 && text.contains("quick")), "the sample text is set at its size");
+        assert!(sample.iter().any(|(size, text)| *size == 21.0 && text.contains("ABC")), "the characters are set at the sample's size");
+    }
+
+    #[test]
+    fn small_sizes_share_their_rows_with_the_running_text() {
+        let layout = page(SheetPrefs { sizes: vec![8.0, 10.0], sample: false, characters: false, ..SheetPrefs::default() });
+        let x_of = |wanted: &str| {
+            layout.pages.iter().flatten().find_map(|item| match item {
+                Item::Text { face: 0, x, text, .. } if text.contains(wanted) => Some(*x),
+                _ => None,
+            })
+        };
+        let (line, lorem) = (x_of("quick").expect("a waterfall line"), x_of("Lorem").expect("the running text"));
+        assert!(lorem > line + 100.0, "the running text stands in its own column right of the small sizes");
+        assert!(layout.pages.iter().flatten().any(|item| matches!(item, Item::Column { .. })), "a rule parts the columns");
     }
 
     #[test]

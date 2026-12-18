@@ -196,6 +196,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
             DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
             DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
         }
     });
     library.details.preview = preview;
@@ -224,6 +225,7 @@ fn tabs_for(library: &Library, snapshot: &Snapshot, family: &Family, words: &Lib
                 DetailsTab::Features => &words.details_features_tab,
                 DetailsTab::Glyphs => &words.details_glyphs_tab,
                 DetailsTab::Variable => &words.details_variable_tab,
+                DetailsTab::Print => &words.details_print_tab,
                 DetailsTab::Info => &words.details_info_tab,
             };
             TabEntry { tab, label: label.clone() }
@@ -240,6 +242,7 @@ fn tab_list(library: &Library, snapshot: &Snapshot, family: &Family) -> Vec<Deta
         (DetailsTab::Features, tabs::features::ready(library, snapshot, family)),
         (DetailsTab::Glyphs, tabs::glyphs::ready(snapshot, family)),
         (DetailsTab::Variable, tabs::variable::ready(snapshot, family) && has_variable_face(snapshot, family)),
+        (DetailsTab::Print, tabs::print::ready(snapshot, family)),
         (DetailsTab::Info, true),
     ];
     candidates.into_iter().filter(|(_, ready)| *ready).map(|(tab, _)| tab).collect()

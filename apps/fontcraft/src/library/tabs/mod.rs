@@ -13,6 +13,7 @@ use crate::library::preview::Preview;
 pub mod features;
 pub mod glyphs;
 mod panel;
+pub mod print;
 pub mod test;
 pub mod variable;
 

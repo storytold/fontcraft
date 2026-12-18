@@ -254,6 +254,14 @@ pub enum LibraryCommand {
     /// last printed on, without the Print dialog.
     #[command(label = "Save Glyphs as PDF…", icon = "file")]
     SaveGlyphsPdf,
+    /// Open the Print dialog over the one-page sheet of the style the details pane shows, as the
+    /// Print tab sets it.
+    #[command(label = "Print Sheet…", icon = "file")]
+    PrintSheet,
+    /// Ask where to save the Print tab's one-page sheet as PDF, on the paper last printed on,
+    /// without the Print dialog.
+    #[command(label = "Save Sheet as PDF…", icon = "file")]
+    SaveSheetPdf,
 }
 
 /// What the command states were made from, so they change only when it does.
@@ -499,7 +507,13 @@ impl Commands {
             };
             states.set(LibraryCommand::DeleteDuplicateCopies, delete);
             states.set(LibraryCommand::UndoTrash, CommandState::new().enabled(key.undo_trash));
-            for command in [LibraryCommand::PrintSpecimen, LibraryCommand::PrintGlyphs, LibraryCommand::SaveGlyphsPdf] {
+            for command in [
+                LibraryCommand::PrintSpecimen,
+                LibraryCommand::PrintGlyphs,
+                LibraryCommand::SaveGlyphsPdf,
+                LibraryCommand::PrintSheet,
+                LibraryCommand::SaveSheetPdf,
+            ] {
                 states.set(command, CommandState::new().enabled(key.printable && !key.printing));
             }
         });
@@ -690,17 +704,22 @@ impl Library {
             LibraryCommand::ImportFonts => self.ask(Action::PickImport),
             LibraryCommand::CleanFontCaches => self.ask(Action::CleanCaches),
             LibraryCommand::UndoTrash => self.ask(Action::UndoTrash),
-            LibraryCommand::PrintSpecimen | LibraryCommand::PrintGlyphs => {
+            LibraryCommand::PrintSpecimen | LibraryCommand::PrintGlyphs | LibraryCommand::PrintSheet => {
                 if let Some(family) = self.shown_lead() {
-                    let kind = if command == LibraryCommand::PrintSpecimen { super::print::Kind::Specimen } else { super::print::Kind::Glyphs };
+                    let kind = match command {
+                        LibraryCommand::PrintSpecimen => super::print::Kind::Specimen,
+                        LibraryCommand::PrintGlyphs => super::print::Kind::Glyphs,
+                        _ => super::print::Kind::Sheet,
+                    };
                     let face = self.details.preview.face;
                     self.ask(Action::Print(super::print::Ask::Open { kind, family, face }));
                 }
             }
-            LibraryCommand::SaveGlyphsPdf => {
+            LibraryCommand::SaveGlyphsPdf | LibraryCommand::SaveSheetPdf => {
                 if let Some(family) = self.shown_lead() {
+                    let kind = if command == LibraryCommand::SaveGlyphsPdf { super::print::Kind::Glyphs } else { super::print::Kind::Sheet };
                     let face = self.details.preview.face;
-                    self.ask(Action::Print(super::print::Ask::SaveAs { kind: super::print::Kind::Glyphs, family, face }));
+                    self.ask(Action::Print(super::print::Ask::SaveAs { kind, family, face }));
                 }
             }
         }

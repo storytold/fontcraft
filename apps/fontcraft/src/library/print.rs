@@ -1,8 +1,8 @@
-//! Printing: File › Print Specimen…, the Info tab's Print… and the Glyphs tab's Print… open the
-//! Print dialog over a family's specimen or a style's glyphs. The dialog previews the pages; Print
-//! sends them to the printer chosen, and Save as PDF asks where to save them. The Glyphs tab's
-//! Save as PDF… asks where to save its sheet without the dialog. Each sheet is laid out and
-//! written as PDF off the UI thread.
+//! Printing: File › Print Specimen…, the Info tab's Print…, the Glyphs tab's Print… and the Print
+//! tab's Print… open the Print dialog over a family's specimen, a style's glyphs or a style's one-page
+//! sheet. The dialog previews the pages; Print sends them to the printer chosen, and Save as PDF
+//! asks where to save them. The Glyphs and Print tabs' Save as PDF… ask where to save their sheet
+//! without the dialog. Each sheet is laid out and written as PDF off the UI thread.
 
 pub mod sheets;
 
@@ -27,7 +27,7 @@ use craft_font_library::{FaceId, FamilyKey};
 
 use super::{Action, Library, samples};
 use crate::words::LibraryWords;
-use sheets::{Content, FaceData, Failure, GlyphLook, Paper, Sheet, Written};
+use sheets::{Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
 
 /// The purpose the save picker remembers its last folder under.
 const SAVE_PURPOSE: &str = "print-pdf";
@@ -44,6 +44,8 @@ pub enum Kind {
     Specimen,
     /// Every character of one style.
     Glyphs,
+    /// One page of one style, as the Print tab sets it.
+    Sheet,
 }
 
 /// A print asked for.
@@ -80,6 +82,8 @@ pub struct Request {
     pub paragraph: String,
     /// How a glyph sheet looks.
     pub look: GlyphLook,
+    /// How a one-page sheet looks and what it shows.
+    pub page: Box<PageLook>,
 }
 
 impl Request {
@@ -179,7 +183,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         let Some((file, scanned)) = snapshot.preferred(face) else { continue };
         if face.id == shown_id {
             shown = styles.len();
-        } else if kind == Kind::Glyphs {
+        } else if kind != Kind::Specimen {
             continue;
         }
         styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index });
@@ -193,7 +197,15 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let paragraph =
         if view.sample.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };
     let look = glyph_look(library, styles.get(shown).map(|style| style.path.as_path()));
-    Some(Request { kind, family: family.name.to_string(), styles, shown, sample, paragraph, look })
+    let page = Box::new(PageLook {
+        options: library.settings.lock().get().print.sheet.clone(),
+        sample: sample.clone(),
+        styles: faces.len(),
+        format: look.format.clone(),
+        accent: look.accent,
+        date: look.date.clone(),
+    });
+    Some(Request { kind, family: family.name.to_string(), styles, shown, sample, paragraph, look, page })
 }
 
 /// How a glyph sheet of the file at `path` looks: the size last chosen, the file's format, the
@@ -228,6 +240,7 @@ fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: Lib
     };
     let content = match request.kind {
         Kind::Glyphs => Content::Glyphs(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, request.look.clone()),
+        Kind::Sheet => Content::Page(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, (*request.page).clone()),
         Kind::Specimen if choices.every_style && request.styles.len() > 1 => Content::Specimen {
             faces: request.styles.iter().map(read).collect::<Result<_, _>>()?,
             shown: request.shown,
@@ -308,6 +321,7 @@ fn open(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &Li
     let title = match kind {
         Kind::Specimen => words.print_specimen_title.clone(),
         Kind::Glyphs => words.print_glyphs_title.clone(),
+        Kind::Sheet => words.print_sheet_title.clone(),
     };
     let dialog = HostedPrint::new(State::default(), fields, vec![PrintSection::new(words.print_section.clone(), params)])
         .layout(PrintLayout::Document)

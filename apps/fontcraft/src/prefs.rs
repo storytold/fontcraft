@@ -98,6 +98,8 @@ pub struct PrintPrefs {
     /// The size the glyph sheet prints its glyphs at, in points, as the Glyphs tab sets it; read it
     /// through [`PrintPrefs::glyph_points`].
     pub glyph_size: f32,
+    /// What the Print tab's one-page sheet shows.
+    pub sheet: SheetPrefs,
 }
 
 impl PrintPrefs {
@@ -110,7 +112,71 @@ impl PrintPrefs {
 
 impl Default for PrintPrefs {
     fn default() -> Self {
-        PrintPrefs { paper: String::new(), every_style: false, glyph_size: DEFAULT_GLYPH_SIZE }
+        PrintPrefs { paper: String::new(), every_style: false, glyph_size: DEFAULT_GLYPH_SIZE, sheet: SheetPrefs::default() }
+    }
+}
+
+/// The sizes the print sheet's waterfall shows until the user lists others, in points.
+pub const SHEET_SIZES: [f32; 15] = [6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 32.0, 36.0, 42.0, 48.0, 60.0, 72.0];
+/// The sizes the print sheet's text can be set in, in points.
+pub const SHEET_POINTS: std::ops::RangeInclusive<f64> = 4.0..=200.0;
+/// The most paragraphs of running text the sheet takes.
+pub const SHEET_PARAGRAPHS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// What the Print tab's one-page sheet shows: `[print.sheet]`. Every size is in points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SheetPrefs {
+    /// The waterfall: a line at each of `sizes`.
+    pub waterfall: bool,
+    /// The waterfall's lines read the sample text; else the font's name and the line's size.
+    pub waterfall_sample: bool,
+    pub sizes: Vec<f32>,
+    /// The sample text at `sample_size`.
+    pub sample: bool,
+    pub sample_size: f32,
+    /// The characters A to Z, a to z, 0 to 9 and punctuation, at `sample_size`.
+    pub characters: bool,
+    /// `paragraphs` of running text at `running_size`, beside the waterfall's small sizes.
+    pub running: bool,
+    pub paragraphs: u8,
+    pub running_size: f32,
+}
+
+impl Default for SheetPrefs {
+    fn default() -> Self {
+        SheetPrefs {
+            waterfall: true,
+            waterfall_sample: true,
+            sizes: SHEET_SIZES.to_vec(),
+            sample: false,
+            sample_size: 18.0,
+            characters: true,
+            running: true,
+            paragraphs: 3,
+            running_size: 9.0,
+        }
+    }
+}
+
+impl SheetPrefs {
+    /// The waterfall's sizes, smallest first: the saved ones within [`SHEET_POINTS`], each once.
+    pub fn sizes(&self) -> Vec<f32> {
+        let (low, high) = (*SHEET_POINTS.start() as f32, *SHEET_POINTS.end() as f32);
+        let mut sizes: Vec<f32> = self.sizes.iter().copied().filter(|size| size.is_finite()).map(|size| size.clamp(low, high)).collect();
+        sizes.sort_by(f32::total_cmp);
+        sizes.dedup();
+        sizes
+    }
+
+    /// `points` within [`SHEET_POINTS`], or `fallback` when it is no number.
+    pub fn points(points: f32, fallback: f32) -> f32 {
+        if points.is_finite() { points.clamp(*SHEET_POINTS.start() as f32, *SHEET_POINTS.end() as f32) } else { fallback }
+    }
+
+    /// The paragraphs of running text, within [`SHEET_PARAGRAPHS`].
+    pub fn paragraph_count(&self) -> u8 {
+        self.paragraphs.clamp(*SHEET_PARAGRAPHS.start(), *SHEET_PARAGRAPHS.end())
     }
 }
 
@@ -199,6 +265,8 @@ pub enum DetailsTab {
     Glyphs,
     /// A variable family's axes.
     Variable,
+    /// One page of a style to print.
+    Print,
     /// What the files say about the family and its faces.
     Info,
 }

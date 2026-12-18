@@ -1190,6 +1190,31 @@ craft::ui::words! {
         print_page_short: template "fontLibrary.printPageShort" = "{n} / {count}";
         /// The heading of the characters outside the blocks the glyph sheet names.
         print_other_block: "fontLibrary.printOtherBlock" = "Other";
+        // The Print tab: a one-page sheet of a style, its choices, and the sheet's own words.
+        details_print_tab: "fontLibrary.detailsPrintTab" = "Print";
+        print_sheet_intro: "fontLibrary.printSheetIntro" = "One page of this style, black on white. Every size is printed at exactly that size.";
+        print_sheet_heading: "fontLibrary.printSheetHeading" = "Font specimen";
+        print_sheet_title: "fontLibrary.printSheetTitle" = "Print Sheet";
+        print_waterfall: "fontLibrary.printWaterfall" = "Waterfall";
+        print_waterfall_on: "fontLibrary.printWaterfallOn" = "Waterfall of sizes";
+        print_waterfall_lines: "fontLibrary.printWaterfallLines" = "Waterfall lines";
+        print_waterfall_name: "fontLibrary.printWaterfallName" = "Font name and size";
+        print_waterfall_sample: "fontLibrary.printWaterfallSample" = "Sample text";
+        print_sizes: "fontLibrary.printSizes" = "Sizes (pt)";
+        print_sizes_reset: "fontLibrary.printSizesReset" = "Reset";
+        print_sample_text: "fontLibrary.printSampleText" = "Sample text";
+        print_sample_at: "fontLibrary.printSampleAt" = "The sample text at";
+        print_characters_on: "fontLibrary.printCharactersOn" = "Characters: A–Z, a–z, 0–9 and punctuation";
+        print_running_text: "fontLibrary.printRunningText" = "Running text";
+        print_running_on: "fontLibrary.printRunningOn" = "Lorem ipsum";
+        print_running_paragraphs: "fontLibrary.printRunningParagraphs" = "Paragraphs";
+        /// `{n}` how many paragraphs of running text.
+        print_paragraphs: count "fontLibrary.printParagraphs" = "{n} paragraph" | "{n} paragraphs";
+        print_running_at: "fontLibrary.printRunningAt" = "at";
+        print_running_size: "fontLibrary.printRunningSize" = "Running text size";
+        print_running_note: "fontLibrary.printRunningNote" = "Next to the small sizes, as much as the page holds.";
+        print_sheet_save_pdf: "fontLibrary.printSheetSavePdf" = "Save as PDF…";
+        print_sheet_defaults: "fontLibrary.printSheetDefaults" = "Defaults";
         // sidedots: the activation dot of a sidebar row that stands for a group of fonts.
         sidebar_activate_all: "fontLibrary.sidebarActivateAll" = "Activate All";
         sidebar_deactivate_all: "fontLibrary.sidebarDeactivateAll" = "Deactivate All";
