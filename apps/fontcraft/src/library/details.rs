@@ -55,6 +55,12 @@ pub struct State {
     pub(crate) held: Option<(FamilyKey, f64)>,
     /// Show Details asked for the keys: the activation line takes the focus when the pane shows.
     pub(crate) focus: bool,
+    /// The settings keep the pane closed on selecting a family: only Show Details and a family's
+    /// menu open it. Read from the settings each frame.
+    pub(crate) asked_only: bool,
+    /// Show Details opened the pane, which then follows the selection until it is closed or the
+    /// selection is emptied; what keeps it open while `asked_only`.
+    pub(crate) opened: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
 }
@@ -83,6 +89,25 @@ impl Library {
         self.details.closed_on = None;
         self.details.held = None;
         self.details.focus = true;
+        self.details.opened = true;
+    }
+
+    /// Show Details: shows the pane, widened when there is no room for it beside the families.
+    pub(crate) fn open_details(&mut self, from_menu: bool) {
+        self.show_details(from_menu);
+        if !self.details_fit() {
+            self.widen(true);
+        }
+    }
+
+    /// Show Details' key on a shown pane: closes it, and takes the keys back to the families when
+    /// they were in the pane, so the one key shows and hides the pane.
+    pub(crate) fn hide_details(&mut self, ctx: &Context) {
+        if focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) {
+            focus::request(ctx, FocusTarget::Id(super::view::families_id()));
+        }
+        self.details.closed_on = self.shown_lead();
+        self.details.opened = false;
     }
 
     /// Keeps the closed pane closed on `key`, which a click just picked, for the double-click
@@ -92,9 +117,14 @@ impl Library {
         ctx.request_repaint_after(Duration::from_secs_f64(MULTI_CLICK_TIME));
     }
 
-    /// Lets the pane show once the double-click time after the click has passed. Call each frame
-    /// before the panes are laid out.
+    /// Lets the pane show once the double-click time after the click has passed, and reads whether
+    /// selecting a family opens it. Call each frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
+        self.details.asked_only = !self.settings.lock().get().details.auto_open;
+        // An emptied selection ends what Show Details opened: the next family waits to be asked.
+        if self.shown_lead().is_none() {
+            self.details.opened = false;
+        }
         let Some((_, until)) = &self.details.held else { return };
         let left = until - frame::clock(ctx);
         if left <= 0.0 {
@@ -120,6 +150,7 @@ impl Library {
             return;
         }
         self.details.closed_on = self.shown_lead();
+        self.details.opened = false;
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on

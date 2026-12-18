@@ -173,13 +173,21 @@ impl Default for SidebarPrefs {
 }
 
 /// The details pane beside the families: `[details]`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetailsPrefs {
     /// The width the user dragged the pane to, in points; none is the pane's default width.
     pub width: Option<f32>,
     /// The tab the pane shows, kept across families.
     pub tab: DetailsTab,
+    /// Selecting a family opens the pane; off, only Show Details and a family's menu open it.
+    pub auto_open: bool,
+}
+
+impl Default for DetailsPrefs {
+    fn default() -> Self {
+        DetailsPrefs { width: None, tab: DetailsTab::default(), auto_open: true }
+    }
 }
 
 /// The tabs of the details pane, in the pane's order.

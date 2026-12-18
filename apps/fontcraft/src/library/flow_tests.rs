@@ -1341,7 +1341,8 @@ fn ctrl_tab_in_the_details_pane_shows_the_next_tab_and_ctrl_shift_tab_the_previo
         library.selection = Selection::single(family(library, "Hack"));
     }
     fx.settle();
-    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ShowDetails, FireSource::Key);
+    // View › Show Details puts the keys in the pane; its key would hide the pane that shows.
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ShowDetails, FireSource::Menu);
     fx.settle();
     let tab = |shared: &Shared| shared.borrow().as_ref().expect("open").settings.lock().get().details.tab;
     assert_eq!(tab(&shared), DetailsTab::Styles);
@@ -4003,4 +4004,59 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     assert!(!hack_listed(&shared), "the deleted font has left the list once the rescan ends");
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
+}
+
+#[test]
+fn with_auto_open_off_selecting_a_family_leaves_the_details_pane_closed_until_ctrl_i_which_also_closes_it() {
+    let (fonts, ledger) = (temp_folder("details-asked"), temp_folder("details-asked-ledger"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.details.auto_open = false);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    let pane = |fx: &Fixture| fx.by_label("Details").is_some();
+    let lead = |shared: &Shared| shared.borrow().as_ref().expect("open").selection_lead();
+    let ctrl_i = |fx: &mut Fixture| {
+        fx.key(Key::I, Modifiers::COMMAND).settle();
+        run_fired(fx, &shared);
+        fx.settle();
+    };
+
+    let hack = family_tile(&fx, "Hack");
+    fx.click(&hack).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(lead(&shared).is_some(), "the click selects the family");
+    assert!(!pane(&fx), "selecting a family leaves the pane closed");
+
+    ctrl_i(&mut fx);
+    assert!(pane(&fx), "Ctrl+I opens the pane: {:?}", seen(&fx));
+    let ubuntu = family_tile(&fx, "Ubuntu");
+    fx.click(&ubuntu).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(pane(&fx), "the opened pane follows the selection");
+
+    ctrl_i(&mut fx);
+    assert!(!pane(&fx), "Ctrl+I closes the pane it opened");
+    let hack = family_tile(&fx, "Hack");
+    fx.click(&hack).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(!pane(&fx), "the closed pane stays closed on the next family");
+}
+
+#[test]
+fn by_default_selecting_a_family_opens_the_details_pane_and_ctrl_i_closes_and_reopens_it() {
+    let (fonts, ledger) = (temp_folder("details-auto"), temp_folder("details-auto-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let pane = |fx: &Fixture| fx.by_label("Details").is_some();
+    let ctrl_i = |fx: &mut Fixture| {
+        fx.key(Key::I, Modifiers::COMMAND).settle();
+        run_fired(fx, &shared);
+        fx.settle();
+    };
+    let hack = family_tile(&fx, "Hack");
+    fx.click(&hack).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(pane(&fx), "selecting a family opens the pane");
+    ctrl_i(&mut fx);
+    assert!(!pane(&fx), "Ctrl+I closes the shown pane");
+    ctrl_i(&mut fx);
+    assert!(pane(&fx), "Ctrl+I opens it again");
 }

@@ -89,7 +89,7 @@ pub enum LibraryCommand {
     #[command(label = "Show Filters", icon = "funnel", default = "Cmd+Alt+F")]
     ToggleFilters,
     /// Show the details pane of the selected family again after it was closed, or of the family
-    /// a context menu was opened on.
+    /// a context menu was opened on. Its key hides the pane while it shows.
     #[command(label = "Show Details", icon = "info", default = "Cmd+I")]
     ShowDetails,
     /// Fold the filter column and the families away so the details pane fills the window beside
@@ -550,13 +550,17 @@ impl Library {
             LibraryCommand::ToggleSidebar => self.toggle_sidebar(),
             LibraryCommand::ToggleFilters => self.toggle_filters(),
             LibraryCommand::CloseRegionOver => self.close_region_over(ctx),
-            LibraryCommand::ShowDetails => {
-                self.show_details(source == FireSource::Menu);
-                // With no room for the pane beside the families, it shows widened.
-                if !self.details_fit() {
-                    self.widen(true);
-                }
+            // Its key hides the pane it shows; a menu always shows it, and so does the key while the
+            // pane gives way in a window with no room for it.
+            LibraryCommand::ShowDetails
+                if source == FireSource::Key
+                    && matches!(self.place, Place::Library(_))
+                    && self.details_family().is_some()
+                    && (self.details_fit() || self.widened()) =>
+            {
+                self.hide_details(ctx);
             }
+            LibraryCommand::ShowDetails => self.open_details(source == FireSource::Menu),
             LibraryCommand::WidenDetails => self.toggle_widened(ctx, source),
             LibraryCommand::PreviousFamily | LibraryCommand::NextFamily => self.step_family(command == LibraryCommand::NextFamily),
             LibraryCommand::SaveSearch => self.ask(Action::Smart(Ask::FromSearch(self.search.clone()))),
