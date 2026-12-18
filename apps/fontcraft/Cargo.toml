@@ -44,8 +44,9 @@ craft = { workspace = true, features = [
     "theme-store",
     "window",
 ] }
-# Screen reader support in the window.
-eframe = { workspace = true, features = ["accesskit"] }
+# Screen reader support in the window, and copies that reach the system clipboard: without
+# `clipboard`, egui keeps a copied text in the window and nothing else can paste it.
+eframe = { workspace = true, features = ["accesskit", "clipboard"] }
 env_logger = { workspace = true }
 craft-font-activation = { path = "../../crates/activation" }
 craft-font-library = { path = "../../crates/library" }
