@@ -14,6 +14,7 @@ pub mod id;
 pub mod scan;
 pub mod service;
 pub mod snapshot;
+pub mod style_names;
 pub mod traits;
 pub mod watch;
 pub mod webfont;

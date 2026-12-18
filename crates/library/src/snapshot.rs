@@ -259,7 +259,8 @@ impl Snapshot {
             snapshot.faces.push(FaceRecord {
                 id: draft.id,
                 scripts: draft.traits.as_ref().map_or(0, |t| t.scripts),
-                style: intern(&draft.face.style),
+                // Short style names, such as "R" or "BdIt", read spelled out wherever the style shows.
+                style: intern(&crate::style_names::spelled_out(&draft.face.style)),
                 family,
                 copies_start: u32::try_from(snapshot.copies.len()).unwrap_or(u32::MAX),
                 copies_len: u32::try_from(draft.copies.len()).unwrap_or(u32::MAX),
