@@ -22,10 +22,10 @@ use craft::ui::fonts::FontRef;
 use craft::ui::layout::GridFit;
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::list::ThumbAspect;
-use craft::ui::primitives::{ContentPainterCx, FaceRun, PaintShape};
+use craft::ui::primitives::{ContentPainterCx, FaceRun};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::focus::{self, FocusTarget};
-use craft::ui::style::{DataColor, Span, TypeRole, UiTokens};
+use craft::ui::style::{DataColor, Span, TypeRole};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::Slider;
 use craft_font_library::{Coverage, FaceRecord, Family, FamilyKey, Snapshot};
@@ -131,7 +131,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
 fn waterfall(ui: &mut Ui, library: &Library, words: &LibraryWords, family: &Family, face: &FaceRecord, preview: &Preview, show_default: bool) {
     let snapshot = Arc::clone(&library.snapshot);
     let view = &library.view;
-    let (inverted, text) = (view.inverted, samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view)));
+    // Swap Colours is the font list's own: the ladder keeps the pane's ink on its surface.
+    let text = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view));
     // A feature turned on shows in the ladder even where the text has none of its characters.
     let text = match library.facts.get(&snapshot, face) {
         Facts::Ready(facts) => features_ui::with_samples(text, &preview.features, &facts),
@@ -155,22 +156,13 @@ fn waterfall(ui: &mut Ui, library: &Library, words: &LibraryWords, family: &Fami
             Picture::painter(name, ThumbAspect::from_ratio(aspect), |cx, rect| {
                 let style = cx.style_cx();
                 let tokens = style.tokens;
-                let (ink, muted) = if inverted {
-                    cx.with_draw(|draw| {
-                        draw.fill(&PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm)), style.color(tokens.color.surface.inverse))
-                    });
-                    let ink = style.color(tokens.color.text.on_inverse);
-                    (ink, ink)
-                } else {
-                    (style.color(tokens.color.text.normal), style.color(tokens.color.text.muted))
-                };
+                let (ink, muted) = (style.color(tokens.color.text.normal), style.color(tokens.color.text.muted));
                 let Shown::Ready(font) = loader.shown(cx, &snapshot, face, text) else { return };
                 let line = Rect::from_min_size(rect.min, craft::egui::vec2(rect.width(), rect.height() / bands));
-                let sample =
-                    Sample { features: &features, coords: &coords, covers, inverted, ..Sample::new(text, &font, size, DataColor::new(ink.egui())) };
+                let sample = Sample { features: &features, coords: &coords, covers, ..Sample::new(text, &font, size, DataColor::new(ink.egui())) };
                 paint_exact(cx, line, sample, SampleAlign::Start);
                 if show_default {
-                    let plain = Sample { covers, inverted, ..Sample::new(text, &font, size, DataColor::new(muted.egui())) };
+                    let plain = Sample { covers, ..Sample::new(text, &font, size, DataColor::new(muted.egui())) };
                     paint_exact(cx, line.translate(craft::egui::vec2(0.0, line.height())), plain, SampleAlign::Start);
                 }
             })

@@ -4004,3 +4004,51 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+/// The colours the text `text` is painted in, left and right of `edge`: the font list's rows,
+/// then the details pane's lines.
+fn sample_colours(fx: &mut Fixture, text: &str, edge: f32) -> (Vec<craft::egui::Color32>, Vec<craft::egui::Color32>) {
+    let (mut list, mut pane) = (Vec::new(), Vec::new());
+    for shape in fx.frame_shapes() {
+        let craft::egui::Shape::Text(shown) = shape else { continue };
+        if shown.galley.job.text != text {
+            continue;
+        }
+        let colour = shown.galley.job.sections.first().map_or(shown.fallback_color, |section| section.format.color);
+        let colour = if colour == craft::egui::Color32::PLACEHOLDER { shown.fallback_color } else { colour };
+        if shown.pos.x < edge { list.push(colour) } else { pane.push(colour) }
+    }
+    (list, pane)
+}
+
+#[test]
+fn swap_colours_changes_the_font_list_s_samples_but_not_the_test_tab_s_waterfall() {
+    let (fonts, ledger) = (temp_folder("swap-test-tab"), temp_folder("swap-test-tab-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let text = "Hamburgefonstiv";
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Ubuntu"));
+        library.view.sample = text.to_owned();
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Test);
+    }
+    let edge = |fx: &Fixture| fx.by_label("Styles").map(|tabs| tabs.rect.left());
+    settle_until(&mut fx, |fx| edge(fx).is_some());
+    let edge = edge(&fx).expect("the details pane shows its tabs");
+    let started = Instant::now();
+    let mut before = sample_colours(&mut fx, text, edge);
+    while (before.0.is_empty() || before.1.is_empty()) && started.elapsed() < READ_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+        fx.settle();
+        before = sample_colours(&mut fx, text, edge);
+    }
+    assert!(!before.0.is_empty() && !before.1.is_empty(), "the list and the Waterfall draw the sample: {before:?}");
+
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::SwapColours, FireSource::Key);
+    fx.settle();
+    let after = sample_colours(&mut fx, text, edge);
+    assert!(!after.0.is_empty() && !after.1.is_empty(), "both still draw the sample: {after:?}");
+    assert_ne!(before.0[0], after.0[0], "Swap Colours changes the font list's ink");
+    assert!(after.1.iter().all(|colour| before.1.contains(colour)), "the Waterfall keeps its ink: {:?} then {:?}", before.1, after.1);
+}
