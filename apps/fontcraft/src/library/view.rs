@@ -315,16 +315,17 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
     let activation = Arc::clone(library.activation.index());
     let colours = marks_ui::palette(ui.ctx());
-    let user_tags: Vec<(MarkId, String, Option<StyleColor>)> = library
-        .marks
-        .data()
-        .tags
+    // The collections, then the tags, in the sidebar's order, each in its colour.
+    let data = library.marks.data();
+    let marked = data
+        .collections
         .iter()
-        .map(|tag| {
-            let colour = marks_ui::mark_colour(&library.marks, marks_ui::Mark::Tag(tag.id))
-                .and_then(|at| marks_ui::swatch(&colours, at))
-                .map(|(_, colour)| colour);
-            (tag.id, tag.name.clone(), colour)
+        .map(|c| (marks_ui::Mark::Collection(c.id), c.id, &c.name))
+        .chain(data.tags.iter().map(|t| (marks_ui::Mark::Tag(t.id), t.id, &t.name)));
+    let user_marks: Vec<(MarkId, String, Option<StyleColor>)> = marked
+        .map(|(mark, id, name)| {
+            let colour = marks_ui::mark_colour(&library.marks, mark).and_then(|at| marks_ui::swatch(&colours, at)).map(|(_, colour)| colour);
+            (id, name.clone(), colour)
         })
         .collect();
     let index = library.marks.index();
@@ -339,7 +340,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         marks: &marks,
         in_tag,
         activation: &activation,
-        user_tags: &user_tags,
+        user_marks: &user_marks,
         index,
         sources: &library.sources,
         compared: &compared,

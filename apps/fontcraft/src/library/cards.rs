@@ -5,11 +5,11 @@
 //! badge, whose plate would dim it; the favourite star, or while comparing the family's number in
 //! the comparison, takes the line's end, where the hover actions show.
 //!
-//! A row's line reads: the name, the number of styles and the source in muted words, the user's
-//! tags as chips, and the automatic looks in muted words; where the line runs out of room the
-//! looks go first, then the tags, the source and the styles. Rows are plain bands of the list,
-//! each closed by a divider. A card's top line reads the name; its styles and source take a line
-//! under the sample.
+//! A row's line reads: the name, the number of styles and the source in muted words, the
+//! collections and user tags it is in as chips, and the automatic looks in muted words; where the
+//! line runs out of room the looks go first, then the chips, the source and the styles. Rows are
+//! plain bands of the list, each closed by a divider. A card's top line reads the name; its styles
+//! and source take a line under the sample.
 //!
 //! A click on the mark toggles the family's activation and leaves the selection alone. Tiles have
 //! no clickable badge, so the painter records where each mark lies ([`MarkSpots`]) and
@@ -23,7 +23,7 @@ use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::Opacity;
 use craft::theme::variant::Tone;
-use craft::ui::contract::CollectionResponse;
+use craft::ui::contract::{CollectionResponse, Props as _};
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{ContentPainterCx, Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
@@ -156,8 +156,8 @@ pub(super) struct Card<'a> {
     pub in_tag: bool,
     /// Each family's activation.
     pub activation: &'a ActivationIndex,
-    /// The user's tags, in the sidebar's order, each with its colour.
-    pub user_tags: &'a [(MarkId, String, Option<StyleColor>)],
+    /// The user's collections, then tags, in the sidebar's order, each with its colour.
+    pub user_marks: &'a [(MarkId, String, Option<StyleColor>)],
     /// Which faces the user's tags hold.
     pub index: &'a MarksIndex,
     /// Where each family comes from.
@@ -182,7 +182,7 @@ impl<'a> Card<'a> {
         let styles = words.styles.text(count, &self.format.integer(count)).to_string();
         let holds = |id: &MarkId| self.index.members(*id).is_some_and(|members| faces.iter().any(|face| members.contains(&face.id)));
         let chips: Vec<(String, Option<StyleColor>)> =
-            self.user_tags.iter().filter(|(id, ..)| holds(id)).map(|(_, name, colour)| (name.clone(), *colour)).collect();
+            self.user_marks.iter().filter(|(id, ..)| holds(id)).map(|(_, name, colour)| (name.clone(), *colour)).collect();
         let auto: Vec<&str> = tag_words(family.auto_tags, words).map(Label::as_str).collect();
         let partly = self.marks.is_partial(&family.key).then(|| if self.in_tag { &words.partly_tag } else { &words.partly_collection }.as_str());
         let favourite = self.marks.is_favourite(&family.key);
@@ -228,6 +228,10 @@ impl<'a> Card<'a> {
         // The sample lies on the tile itself, with no well of its own: a row is one band of the
         // list and a card one surface, each marked whole when selected.
         let mut tile = Tile::new(family.name.to_string()).detail(detail.join(join)).flat_thumbnail();
+        // The caption paints the name, so the tile shows no tooltip of it: a tile with no caption
+        // place would otherwise show its name as one wherever the pointer rests. Its parts keep
+        // their own tooltips.
+        tile = tile.tooltip("");
 
         // A compared family's number takes the star's place, so its row has no star action over
         // the number; the family menu still marks it a favourite.
@@ -403,7 +407,7 @@ struct Caption<'a> {
     source: Option<&'a str>,
     /// What joins muted words.
     join: &'a str,
-    /// A row's user tags, as chips, each in its tag's colour.
+    /// A row's collections and user tags, as chips, each in its own colour.
     chips: Vec<(String, Option<StyleColor>)>,
     partly: Option<&'a str>,
     /// How many characters of the sample text the family can't draw, in words.

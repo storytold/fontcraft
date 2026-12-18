@@ -3923,6 +3923,49 @@ fn a_tag_s_colour_menu_recolours_it_and_its_dot_and_its_chip_on_the_family_s_row
     assert!(!after.is_empty() && after != chip, "the chip takes its new colour: {chip:?} → {after:?}");
 }
 
+#[test]
+fn resting_on_a_family_s_row_shows_no_tooltip_of_the_name_its_caption_shows() {
+    let (fonts, ledger) = (temp_folder("row-tip"), temp_folder("row-tip-ledger"));
+    let (mut fx, _shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.advance(1.0);
+    let rect = family_tile(&fx, "Hack").rect;
+    // On the sample and on the caption line, past the tooltip's delay.
+    for at in [rect.center(), craft::egui::pos2(rect.left() + 40.0, rect.top() + 10.0)] {
+        for _ in 0..20 {
+            fx.frame(vec![pointer::moved(at)]);
+            fx.advance(0.1);
+        }
+        fx.settle();
+        let tree = fx.tree();
+        let tips: Vec<Option<String>> = tree
+            .keys()
+            .into_iter()
+            .filter(|node| tree.role_of(*node).is_some_and(|role| format!("{role:?}").contains("Tooltip")))
+            .map(|node| tree.name_of(node).map(str::to_owned))
+            .collect();
+        assert!(tips.is_empty(), "the row shows no tooltip at {at:?}: {tips:?}");
+    }
+}
+#[test]
+fn a_family_s_row_shows_the_collections_it_is_in_as_chips_in_their_colour() {
+    let (fonts, ledger) = (temp_folder("collection-chip"), temp_folder("collection-chip-ledger"));
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let faces = super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        let id = library.marks.create_collection("Brand", 2).expect("the collection is made");
+        library.marks.add_to_collection(id, &faces).expect("the font is collected");
+    }
+    fx.settle();
+    let list = fx.by_label("Font families").unwrap_or_else(|| panic!("the families show: {:?}", seen(&fx))).rect;
+    let chips: Vec<craft::egui::Rect> =
+        fx.texts().iter().filter(|painted| painted.text == "Brand" && list.contains(painted.rect.center())).map(|painted| painted.rect).collect();
+    assert_eq!(chips.len(), 1, "one row names the collection: {:?}", seen(&fx));
+    assert!(family_tile(&fx, "Hack").rect.contains(chips[0].center()), "the chip is on the row of the family in the collection");
+    assert!(!chip_fills(&mut fx, "Brand").is_empty(), "the chip is tinted in the collection's colour");
+}
+
 /// Hack with its `n`th glyph byte set to `n`: a face of its own, which the library tells apart
 /// from Hack and from the other variants by its tables' checksums.
 fn variant(n: u8) -> Vec<u8> {
