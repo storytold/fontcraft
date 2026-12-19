@@ -47,7 +47,8 @@ use crate::words::LibraryWords;
 /// What the details pane keeps between frames.
 #[derive(Debug, Default)]
 pub struct State {
-    /// The family the user closed the pane on; selecting another one shows it again.
+    /// The family the user closed the pane on, while it leads; selecting another one shows the pane
+    /// again, and forgets it.
     pub(crate) closed_on: Option<FamilyKey>,
     /// The family a click picked while the pane was closed, and the clock time the pane may show
     /// it: until then the pane stays closed, so a double click's second click lands where the first
@@ -92,9 +93,15 @@ impl Library {
         ctx.request_repaint_after(Duration::from_secs_f64(MULTI_CLICK_TIME));
     }
 
-    /// Lets the pane show once the double-click time after the click has passed. Call each frame
-    /// before the panes are laid out.
+    /// Lets the pane show once the double-click time after the click has passed, and forgets the
+    /// family the pane was closed on once another family leads, so coming back to it shows the pane
+    /// again. Call each frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
+        if let (Some(closed), Some(lead)) = (&self.details.closed_on, self.shown_lead())
+            && *closed != lead
+        {
+            self.details.closed_on = None;
+        }
         let Some((_, until)) = &self.details.held else { return };
         let left = until - frame::clock(ctx);
         if left <= 0.0 {

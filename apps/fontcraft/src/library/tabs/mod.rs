@@ -3,7 +3,8 @@
 //! a style picked in one tab is the one the others show.
 
 use craft::egui::Ui;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::contract::{Bind, Entry, Show as _};
+use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft_font_library::{FaceId, FaceRecord};
@@ -22,12 +23,18 @@ fn shown_face<'a>(faces: &[&'a FaceRecord], default: &'a FaceRecord, preview: &P
 }
 
 /// The preview tabs' style picker: a select named `label` over `faces`, bound to the preview's
-/// style, disabled when there is only one. Returns the face to show.
+/// style. A family of one style has nothing to pick: its style shows as muted text in the select's
+/// place, with no list to open. Returns the face to show.
 fn style_select<'a>(ui: &mut Ui, label: Label, faces: &[&'a FaceRecord], default: &'a FaceRecord, preview: &mut Preview) -> &'a FaceRecord {
     let shown = shown_face(faces, default, preview);
     let mut pick: FaceId = shown.id;
     let entries: Vec<Entry<FaceId>> = faces.iter().map(|face| Entry::new(face.id, Label::from(face.style.to_string()))).collect();
-    Select::new(label, Bind::bound(&mut pick), &entries).enabled(faces.len() > 1).show(ui);
+    if faces.len() < 2 {
+        // Not a disabled select: CraftLibs' select opens its list on a press even while disabled.
+        Text::new(Label::from(shown.style.to_string())).shade(Shade::Muted).show(ui);
+        return shown;
+    }
+    Select::new(label, Bind::bound(&mut pick), &entries).show(ui);
     if pick == shown.id {
         return shown;
     }

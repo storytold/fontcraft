@@ -4004,3 +4004,54 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn a_family_of_one_style_shows_its_style_with_no_list_to_open_in_the_features_tab() {
+    let (fonts, ledger) = (temp_folder("one-style"), temp_folder("one-style-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Features);
+    let pane = |fx: &Fixture| fx.by_label("Details").map(|pane| pane.rect);
+    settle_until(&mut fx, |fx| pane(fx).is_some_and(|pane| fx.texts().iter().any(|p| p.text == "Regular" && pane.contains(p.rect.center()))));
+    let pane = pane(&fx).expect("the pane shows");
+    let style = fx.texts().iter().find(|p| p.text == "Regular" && pane.contains(p.rect.center())).map(|p| p.rect).expect("the style shows");
+    let combos = fx.by_role(Role::COMBO_BOX).into_iter().filter(|c| fx.tree().name_of(c.node) == Some("Style")).count();
+    assert_eq!(combos, 0, "there is no style select to open");
+    // Frame by frame, as the list flashed open for one frame and faded.
+    let at = style.center();
+    for events in [vec![pointer::moved(at)], vec![pointer::press(at)], vec![], vec![pointer::release(at)], vec![]] {
+        fx.frame(events);
+        let listed = fx.texts().iter().filter(|p| p.text == "Regular" && pane.contains(p.rect.center())).count();
+        assert_eq!(listed, 1, "a press on the style opens no list of styles: {:?}", seen(&fx));
+    }
+}
+
+#[test]
+fn a_family_the_pane_was_closed_on_opens_it_again_once_another_family_was_selected() {
+    let (fonts, ledger) = (temp_folder("closed-on"), temp_folder("closed-on-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.room(vec2(1280.0, 720.0)).settle();
+    let select = |fx: &mut Fixture, name: &str| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, name));
+        }
+        fx.settle();
+        fx.settle();
+    };
+    select(&mut fx, "Hack");
+    assert!(fx.by_label("Details").is_some(), "the pane shows the family");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::CloseDetails, FireSource::Menu);
+    fx.settle();
+    assert!(fx.by_label("Details").is_none(), "Close Details closes the pane");
+    select(&mut fx, "Ubuntu");
+    assert!(fx.by_label("Details").is_some(), "another family opens it again");
+    select(&mut fx, "Hack");
+    assert!(fx.by_label("Details").is_some(), "and so does the family it was closed on, once another one was selected");
+}
