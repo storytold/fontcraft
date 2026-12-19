@@ -14,7 +14,7 @@ use craft::pdf::write::backend::paint::{Fill, Stroke};
 use craft::pdf::write::backend::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 use craft::pdf::write::backend::{SerializeSettings, surface::Surface};
 use craft::pdf::write::{self, Metadata, WriteError, Writer};
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::outline::pen::ControlBoundsPen;
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection};
 use skrifa::string::StringId;
@@ -72,6 +72,8 @@ pub struct FaceData {
     pub style: String,
     pub data: Arc<[u8]>,
     pub index: u32,
+    /// The variation coordinates it is drawn at; none draws its default instance.
+    pub coords: Vec<([u8; 4], f32)>,
 }
 
 /// What a sheet shows.
@@ -85,6 +87,17 @@ pub enum Content {
     /// One page of one style: its waterfall, sample text, characters and running text, as the Print
     /// tab chooses them, always on a single page.
     Page(FaceData, PageLook),
+    /// The comparison: each member in a tile of a fixed grid of two columns and three rows, its
+    /// text at [`COMPARE_SIZE`], on a single page.
+    Compare(Vec<Compared>, GlyphLook),
+}
+
+/// A member of a printed comparison.
+pub struct Compared {
+    pub family: String,
+    pub face: FaceData,
+    /// What its tile reads: the sample text or the preview sentence the comparison shows.
+    pub text: String,
 }
 
 /// How a one-page sheet looks and what it shows.
@@ -220,6 +233,8 @@ const RULE: Rgb = [180, 180, 180];
 struct Face {
     data: Arc<[u8]>,
     index: u32,
+    /// The instance it is measured at.
+    location: Location,
     font: Font,
     upem: f32,
     ascent: f32,
@@ -230,11 +245,14 @@ impl Face {
     fn load(face: &FaceData) -> Result<Face, Failure> {
         let unreadable = || Failure::Font(face.style.clone());
         let parsed = FontRef::from_index(&face.data, face.index).map_err(|_| unreadable())?;
-        let metrics = parsed.metrics(Size::unscaled(), LocationRef::default());
-        let font = write::font(&face.data, face.index, None).map_err(|_| unreadable())?;
+        let location = parsed.axes().location(face.coords.iter().map(|(tag, value)| (skrifa::Tag::new(tag), *value)));
+        let metrics = parsed.metrics(Size::unscaled(), LocationRef::from(&location));
+        let variations = (!face.coords.is_empty()).then_some(face.coords.as_slice());
+        let font = write::font(&face.data, face.index, variations).map_err(|_| unreadable())?;
         Ok(Face {
             data: Arc::clone(&face.data),
             index: face.index,
+            location,
             font,
             upem: f32::from(metrics.units_per_em.max(1)),
             ascent: metrics.ascent,
@@ -249,7 +267,7 @@ impl Face {
     /// The width of `text` at `size`, from the advances of the characters' glyphs.
     fn width(&self, text: &str, size: f32) -> f32 {
         let Some(font) = self.parsed() else { return 0.0 };
-        let (charmap, metrics) = (font.charmap(), font.glyph_metrics(Size::unscaled(), LocationRef::default()));
+        let (charmap, metrics) = (font.charmap(), font.glyph_metrics(Size::unscaled(), LocationRef::from(&self.location)));
         let units: f32 = text.chars().filter_map(|c| charmap.map(c)).filter_map(|gid| metrics.advance_width(gid)).sum();
         units * size / self.upem
     }
@@ -582,6 +600,7 @@ pub fn write(sheet: &Sheet) -> Result<Written, Failure> {
             let out = page_layout(sheet, face, look)?;
             out.finish(&title(&sheet.family, &face.style), &sheet.words, &sheet.format)
         }
+        Content::Compare(members, look) => compare_layout(sheet, members, look)?.finish(&sheet.family, &sheet.words, &sheet.format),
     }
 }
 
@@ -988,6 +1007,106 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
     Ok(out)
 }
 
+/// The size every member of a printed comparison is set in, in points: the same on paper for each,
+/// so the faces compare at a reading size.
+pub const COMPARE_SIZE: f32 = 12.0;
+/// The columns and rows of a printed comparison's grid: room for the comparison's most members.
+const COMPARE_COLUMNS: usize = 2;
+const COMPARE_ROWS: usize = 3;
+/// The most members a printed comparison holds: its grid's tiles.
+const MOST_COMPARED: usize = COMPARE_COLUMNS * COMPARE_ROWS;
+/// The room inside a comparison tile's outline.
+const TILE_PAD: f32 = 10.0;
+/// The most times a tile repeats its text to fill itself.
+const MOST_REPEATS: usize = 64;
+
+impl Layout {
+    /// Draws `text` in `face` with its baseline at `y`, in the `span` of a start and a width: from its
+    /// start, or ending at its end when it reads right to left; cut to the width.
+    fn line_in(&mut self, face: usize, size: f32, y: f32, span: (f32, f32), text: &str, color: Rgb) {
+        let (x, room) = span;
+        let text = self.cut(face, size, text, room);
+        let rtl = base_direction(&text) == Some(Direction::Rtl);
+        let x = if rtl { x + room - self.faces[face].width(&text, size) } else { x };
+        self.put(Item::Text { face, size, x, y, text, color });
+    }
+}
+
+/// Lays out the comparison: the heading as the one-page sheet's, then a grid of two columns and
+/// three rows filling the rest of the page. The members take its tiles in order, left to right and
+/// top to bottom, and the tiles past the last member stay empty. Each tile names its member and
+/// reads its text at [`COMPARE_SIZE`], repeated until the tile is full.
+fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Result<Layout, Failure> {
+    let faces: Vec<FaceData> = members.iter().take(MOST_COMPARED).map(|member| member.face.clone()).collect();
+    let mut out = layout_for(sheet, &faces)?;
+    let (words, format, label) = (&sheet.words, &sheet.format, out.label);
+    let accent = look.accent;
+    let outline = on_paper(accent, 0.3);
+    out.footer = Footer::Named(outline);
+
+    out.new_page();
+    let mut y = MARGIN + out.faces[label].above(HEADING_SIZE);
+    out.line(label, HEADING_SIZE, y, MARGIN, &words.print_compare_heading.as_str().to_uppercase(), accent);
+    if let Some(date) = &look.date {
+        let x = out.right() - out.faces[label].width(date, HEADING_SIZE);
+        out.put(Item::Text { face: label, size: HEADING_SIZE, x, y, text: date.clone(), color: MUTED });
+    }
+    y += out.faces[label].above(TITLE_SIZE) + 4.0;
+    // The members are named on the line under the title, which a long list of names would overrun.
+    out.line(label, TITLE_SIZE, y, MARGIN, words.comparison.as_str(), INK);
+    y += out.faces[label].line(9.0) + 8.0;
+    let mut facts: Vec<String> = members.iter().take(faces.len()).map(|member| member.family.clone()).collect();
+    facts.push(words.print_points.fill(&[("size", &format.integer(COMPARE_SIZE as i64))]));
+    out.line(label, 9.0, y, MARGIN, &facts.join(" \u{b7} "), MUTED);
+    y += 12.0;
+    out.put(Item::Rule { x0: MARGIN, x1: out.right(), y, color: INK, width: TITLE_RULE_WIDTH });
+    y += 18.0;
+
+    let (columns, rows) = (COMPARE_COLUMNS as f32, COMPARE_ROWS as f32);
+    let width = (out.room() - (columns - 1.0) * COLUMN_GAP) / columns;
+    let height = ((out.bottom() - y) - (rows - 1.0) * COLUMN_GAP) / rows;
+    for (at, member) in members.iter().take(faces.len()).enumerate() {
+        let left = MARGIN + (at % COMPARE_COLUMNS) as f32 * (width + COLUMN_GAP);
+        let top = y + (at / COMPARE_COLUMNS) as f32 * (height + COLUMN_GAP);
+        out.put(Item::Frame { x: left, y: top, w: width, h: height, color: outline });
+        let (x, room, bottom) = (left + TILE_PAD, width - 2.0 * TILE_PAD, top + height - TILE_PAD);
+
+        // The member's name, and its style and credits under it.
+        let mut baseline = top + TILE_PAD + out.faces[label].above(9.0);
+        out.line_in(label, 9.0, baseline, (x, room), &member.family, INK);
+        baseline += out.faces[label].line(7.0) + 2.0;
+        let mut about = vec![member.face.style.clone()];
+        about.extend(credits(&out.faces[at], words));
+        about.retain(|part| !part.trim().is_empty());
+        out.line_in(label, 7.0, baseline, (x, room), &about.join(" \u{b7} "), MUTED);
+        baseline += 6.0;
+        out.put(Item::Rule { x0: x, x1: x + room, y: baseline, color: outline, width: RULE_WIDTH });
+
+        // The text, as many whole lines as the tile holds.
+        let step = out.faces[at].line(COMPARE_SIZE);
+        let start = baseline + 6.0;
+        let fits = ((bottom - start) / step).floor().max(0.0) as usize;
+        let text = member.text.trim();
+        if fits == 0 || text.is_empty() {
+            continue;
+        }
+        let mut filled = text.to_owned();
+        let mut lines = out.wrap(at, COMPARE_SIZE, &filled, room);
+        for _ in 1..MOST_REPEATS {
+            if lines.len() > fits {
+                break;
+            }
+            filled = format!("{filled} {text}");
+            lines = out.wrap(at, COMPARE_SIZE, &filled, room);
+        }
+        for (row, line) in lines.iter().take(fits).enumerate() {
+            let baseline = start + row as f32 * step + out.faces[at].above(COMPARE_SIZE);
+            out.line_in(at, COMPARE_SIZE, baseline, (x, room), line, INK);
+        }
+    }
+    Ok(out)
+}
+
 /// The sheet's running text at `size`, `width` wide from `x`, from `top` down to `bottom`: as many
 /// of its paragraphs' lines as fit, a half line between paragraphs.
 fn running(out: &mut Layout, options: &SheetPrefs, size: f32, x: f32, top: f32, bottom: f32, width: f32) {
@@ -1090,7 +1209,7 @@ mod tests {
     const SLIDER: &[u8] = include_bytes!("../testdata/SliderTest-Variable.ttf");
 
     fn face(style: &str, data: &[u8]) -> FaceData {
-        FaceData { style: style.to_owned(), data: Arc::from(data), index: 0 }
+        FaceData { style: style.to_owned(), data: Arc::from(data), index: 0, coords: Vec::new() }
     }
 
     fn sheet(content: Content) -> Sheet {
@@ -1287,5 +1406,65 @@ mod tests {
         assert!(inside([0.0, 0.0, 2.6, 0.7]).size < size, "a glyph wider than its box is drawn smaller");
         inside([0.0, -0.6, 0.5, 0.5]);
         inside([-0.3, 0.6, -0.05, 0.8]);
+    }
+
+    /// The comparison of `count` members of Hack, laid out.
+    fn comparison(count: usize) -> Layout {
+        let members: Vec<Compared> = (0..count)
+            .map(|at| Compared {
+                family: format!("Family {at}"),
+                face: face("Regular", HACK_REGULAR),
+                text: crate::library::samples::PANGRAM.to_owned(),
+            })
+            .collect();
+        let look = GlyphLook::default();
+        let mut sheet = sheet(Content::Compare(Vec::new(), look.clone()));
+        sheet.label = Some(face("", HACK_REGULAR));
+        compare_layout(&sheet, &members, &look).expect("the comparison is laid out")
+    }
+
+    #[test]
+    fn a_comparison_is_one_page_of_a_tile_per_member_each_filled_with_its_text_at_one_size() {
+        for count in 1..=MOST_COMPARED + 2 {
+            let layout = comparison(count);
+            assert_eq!(layout.pages.len(), 1, "{count} members fit on one page");
+            let tiles: Vec<(f32, f32, f32, f32)> = layout
+                .pages
+                .iter()
+                .flatten()
+                .filter_map(|item| match item {
+                    Item::Frame { x, y, w, h, .. } => Some((*x, *y, *w, *h)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tiles.len(), count.min(MOST_COMPARED), "a tile for each member, and no more than the grid holds");
+            assert!(tiles.windows(2).all(|pair| pair[0].2 == pair[1].2 && pair[0].3 == pair[1].3), "the tiles are equal");
+            let set: Vec<(usize, f32, f32, f32)> = layout
+                .pages
+                .iter()
+                .flatten()
+                .filter_map(|item| match item {
+                    Item::Text { face, size, x, y, .. } if *face < tiles.len() => Some((*face, *size, *x, *y)),
+                    _ => None,
+                })
+                .collect();
+            for (at, tile) in tiles.iter().enumerate() {
+                let lines: Vec<_> = set.iter().filter(|(face, ..)| *face == at).collect();
+                assert!(lines.len() > 2, "member {at}'s text is repeated to fill its tile");
+                assert!(lines.iter().all(|(_, size, ..)| *size == COMPARE_SIZE), "every member is set at the one size");
+                assert!(
+                    lines.iter().all(|(_, _, x, y)| *x >= tile.0 && *x < tile.0 + tile.2 && *y > tile.1 && *y < tile.1 + tile.3),
+                    "member {at}'s text stays in its own tile"
+                );
+            }
+        }
+        let (one, six) = (comparison(1), comparison(MOST_COMPARED));
+        let frame = |layout: &Layout| {
+            layout.pages.iter().flatten().find_map(|item| match item {
+                Item::Frame { w, h, .. } => Some((*w, *h)),
+                _ => None,
+            })
+        };
+        assert_eq!(frame(&one), frame(&six), "the grid is fixed: one member takes the first tile, not the page");
     }
 }

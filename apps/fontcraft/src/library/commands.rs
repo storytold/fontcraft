@@ -262,6 +262,9 @@ pub enum LibraryCommand {
     /// without the Print dialog.
     #[command(label = "Save Sheet as PDF…", icon = "file")]
     SaveSheetPdf,
+    /// Open the Print dialog over the comparison: its members on one page, each at 12 pt.
+    #[command(label = "Print Comparison…", icon = "file")]
+    PrintComparison,
 }
 
 /// What the command states were made from, so they change only when it does.
@@ -476,6 +479,7 @@ impl Commands {
             states.set(LibraryCommand::MoveEarlierInComparison, CommandState::new().enabled(sheet && compare.earlier));
             states.set(LibraryCommand::MoveLaterInComparison, CommandState::new().enabled(sheet && compare.later));
             states.set(LibraryCommand::ClearComparison, CommandState::new().enabled(compare.members > 0));
+            states.set(LibraryCommand::PrintComparison, CommandState::new().enabled(compare.members > 0 && !key.printing));
             states.set(LibraryCommand::CloseComparison, CommandState::new().enabled(sheet && !key.region_over));
             let copy = match key.glyph {
                 Some(true) => CommandState::new(),
@@ -645,6 +649,7 @@ impl Library {
                 self.step_lead_member(command == LibraryCommand::MoveLaterInComparison);
             }
             LibraryCommand::ClearComparison => self.clear_comparison(),
+            LibraryCommand::PrintComparison => self.ask(Action::Print(super::print::Ask::OpenComparison)),
             LibraryCommand::CloseComparison if self.comparing() => {
                 let in_pane = source == FireSource::Key && focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true);
                 if !(in_pane && focus::request(ctx, FocusTarget::Id(super::view::families_id()))) {

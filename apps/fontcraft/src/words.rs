@@ -1195,6 +1195,11 @@ craft::ui::words! {
         print_sheet_intro: "fontLibrary.printSheetIntro" = "One page of this style, black on white. Every size is printed at exactly that size.";
         print_sheet_heading: "fontLibrary.printSheetHeading" = "Font specimen";
         print_sheet_title: "fontLibrary.printSheetTitle" = "Print Sheet";
+        // The printed comparison: every member on one page.
+        print_compare_heading: "fontLibrary.printCompareHeading" = "Font comparison";
+        print_compare_title: "fontLibrary.printCompareTitle" = "Print Comparison";
+        /// `{families}` the members' family names, joined.
+        print_compare_name: template "fontLibrary.printCompareName" = "Comparison of {families}";
         print_waterfall: "fontLibrary.printWaterfall" = "Waterfall";
         print_waterfall_on: "fontLibrary.printWaterfallOn" = "Waterfall of sizes";
         print_waterfall_lines: "fontLibrary.printWaterfallLines" = "Waterfall lines";

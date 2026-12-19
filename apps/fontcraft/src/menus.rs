@@ -156,6 +156,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         library(LibraryCommand::ExportCollection),
         Node::Separator,
         library(LibraryCommand::PrintSpecimen),
+        library(LibraryCommand::PrintComparison),
         Node::Separator,
     ];
     if !mac {

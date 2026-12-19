@@ -27,7 +27,7 @@ use craft_font_library::{FaceId, FamilyKey};
 
 use super::{Action, Library, samples};
 use crate::words::LibraryWords;
-use sheets::{Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
+use sheets::{Compared, Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
 
 /// The purpose the save picker remembers its last folder under.
 const SAVE_PURPOSE: &str = "print-pdf";
@@ -46,6 +46,8 @@ pub enum Kind {
     Glyphs,
     /// One page of one style, as the Print tab sets it.
     Sheet,
+    /// The comparison's members on one page.
+    Comparison,
 }
 
 /// A print asked for.
@@ -57,16 +59,20 @@ pub enum Ask {
     /// Ask where to save the `kind` sheet of `family` in the style `face` as PDF, on the paper
     /// last printed on, and save it there, without the Print dialog.
     SaveAs { kind: Kind, family: FamilyKey, face: Option<FaceId> },
+    /// Open the Print dialog over the comparison.
+    OpenComparison,
     /// Write the sheet of `request` with `choices` as PDF to `into`.
     Save { request: Request, choices: Choices, into: PathBuf },
 }
 
 /// One style of a sheet: its name, file and index in the file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
+    /// The variation coordinates it is printed at; none prints its default instance.
+    pub coords: Vec<([u8; 4], f32)>,
 }
 
 /// Everything a sheet is made from, read from the library on the UI thread.
@@ -84,11 +90,16 @@ pub struct Request {
     pub look: GlyphLook,
     /// How a one-page sheet looks and what it shows.
     pub page: Box<PageLook>,
+    /// A comparison's members, with `styles`: each one's family name and the text it reads.
+    pub compared: Vec<(String, String)>,
 }
 
 impl Request {
     /// The sheet's name, for its file and its job in the print queue.
     fn name(&self) -> String {
+        if self.kind == Kind::Comparison {
+            return self.family.clone();
+        }
         match self.styles.get(self.shown) {
             Some(style) if !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
             _ => self.family.clone(),
@@ -186,7 +197,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         } else if kind != Kind::Specimen {
             continue;
         }
-        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index });
+        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords: Vec::new() });
     }
     if styles.is_empty() {
         return None;
@@ -205,13 +216,13 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         accent: look.accent,
         date: look.date.clone(),
     });
-    Some(Request { kind, family: family.name.to_string(), styles, shown, sample, paragraph, look, page })
+    Some(Request { kind, family: family.name.to_string(), styles, shown, sample, paragraph, look, page, compared: Vec::new() })
 }
 
 /// How a glyph sheet of the file at `path` looks: the size last chosen, the file's format, the
 /// theme's accent as paper shows it, and today's date on the system's clock, as the user's region
 /// writes dates.
-fn glyph_look(library: &Library, path: Option<&std::path::Path>) -> GlyphLook {
+pub(super) fn glyph_look(library: &Library, path: Option<&std::path::Path>) -> GlyphLook {
     let size = library.settings.lock().get().print.glyph_points();
     let format = path.and_then(|path| path.extension()).map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
     let ctx = &library.repaint;
@@ -228,19 +239,24 @@ fn label_face(ctx: &Context) -> Option<FaceData> {
         let name = definitions.families.get(&FontFamily::Proportional)?.first()?;
         let data = definitions.font_data.get(name)?;
         let bytes: &[u8] = (*data.font).as_ref();
-        Some(FaceData { style: String::new(), data: Arc::from(bytes), index: data.index })
+        Some(FaceData { style: String::new(), data: Arc::from(bytes), index: data.index, coords: Vec::new() })
     })
 }
 
 /// Reads the fonts of `request` and writes its sheet with `choices`.
 fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: LibraryWords, language: &str) -> Result<Written, Failure> {
     let read = |style: &Style| match craft_font_library::font_bytes(&style.path) {
-        Ok(bytes) => Ok(FaceData { style: style.name.clone(), data: bytes.into(), index: style.index }),
+        Ok(bytes) => Ok(FaceData { style: style.name.clone(), data: bytes.into(), index: style.index, coords: style.coords.clone() }),
         Err(_) => Err(Failure::Font(style.name.clone())),
     };
     let content = match request.kind {
         Kind::Glyphs => Content::Glyphs(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, request.look.clone()),
         Kind::Sheet => Content::Page(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, (*request.page).clone()),
+        Kind::Comparison => {
+            let members = request.styles.iter().zip(&request.compared);
+            let compared = members.map(|(style, (family, text))| Ok(Compared { family: family.clone(), face: read(style)?, text: text.clone() }));
+            Content::Compare(compared.collect::<Result<_, Failure>>()?, request.look.clone())
+        }
         Kind::Specimen if choices.every_style && request.styles.len() > 1 => Content::Specimen {
             faces: request.styles.iter().map(read).collect::<Result<_, _>>()?,
             shown: request.shown,
@@ -272,6 +288,11 @@ fn failure_text(failure: &Failure, words: &LibraryWords) -> String {
 pub(super) fn carry_out(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, ask: Ask) {
     match ask {
         Ask::Open { kind, family, face } => open(library, host, dialogs, words, kind, &family, face),
+        Ask::OpenComparison => {
+            if let Some(request) = super::compare::print_request(library, words) {
+                open_dialog(library, host, dialogs, words, request);
+            }
+        }
         Ask::SaveAs { kind, family, face } => save_as(library, host, words, kind, &family, face),
         Ask::Save { request, choices, into } => start(library, host, words, request, choices, Target::File(into), JobSettings::default()),
     }
@@ -305,6 +326,15 @@ fn open(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &Li
         return;
     }
     let Some(request) = request(library, kind, family, face) else { return };
+    open_dialog(library, host, dialogs, words, request);
+}
+
+/// Opens the Print dialog over `request`.
+fn open_dialog(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, request: Request) {
+    if dialogs.get::<HostedPrint>().is_some() {
+        return;
+    }
+    let kind = request.kind;
     let saved = library.settings.lock().get().print.clone();
     let paper = Paper::from_key(&saved.paper).unwrap_or_else(|| Paper::for_language(host.language_code()));
     let mut fields = DialogFields::new();
@@ -322,6 +352,7 @@ fn open(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &Li
         Kind::Specimen => words.print_specimen_title.clone(),
         Kind::Glyphs => words.print_glyphs_title.clone(),
         Kind::Sheet => words.print_sheet_title.clone(),
+        Kind::Comparison => words.print_compare_title.clone(),
     };
     let dialog = HostedPrint::new(State::default(), fields, vec![PrintSection::new(words.print_section.clone(), params)])
         .layout(PrintLayout::Document)
