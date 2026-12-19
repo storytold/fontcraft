@@ -754,7 +754,8 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
             LibraryCommand::RemoveFromComparison,
             words.compare_remove_member.fill(&[("family", &name)]),
         );
-        let (snapshot, loader, points, align, inverted) = (&*snapshot, &loader, view.size, view.align, view.inverted);
+        let align = samples::align_for(view.align, text, samples::Pick::of(&view));
+        let (snapshot, loader, points, inverted) = (&*snapshot, &loader, view.size, view.inverted);
         let note = if family.is_none() { &words.unavailable } else { &words.unreadable };
         let heights = infos.get(item.at).and_then(|info| info.facts.as_deref()).map(|facts| facts.heights).unwrap_or_default();
         let coords: Vec<(Tag, f32)> = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();

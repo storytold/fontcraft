@@ -1,9 +1,10 @@
 //! Sample text: the text a family shows, chosen from the scripts it covers, and the sample bar's
 //! presets.
 
+use craft::i18n::{Direction, base_direction, direction};
 use craft_font_library::traits::{SCRIPT_EMOJI, SCRIPT_LATIN, script_codes};
 
-use crate::prefs::LibraryView;
+use crate::prefs::{LibraryView, SampleAlign};
 
 /// The English pangram, the sample for Latin.
 pub const PANGRAM: &str = "The quick brown fox jumps over the lazy dog";
@@ -78,16 +79,13 @@ const BY_SCRIPT: &[(&str, &str)] = &[
     ("Zsye", "😀 👍 ❤ 🌍 🎉 🍕"),
 ];
 
-/// The right-to-left scripts with a sentence, in the order a family's sample prefers them.
-const RTL_SCRIPTS: &[&str] = &["Arab", "Hebr"];
-
 /// The scripts written right to left, by ISO 15924 code.
 const RTL_CODES: &[&str] = &["Adlm", "Arab", "Hebr", "Mand", "Nkoo", "Rohg", "Samr", "Syrc", "Thaa"];
 
 /// The view's choices that change which sentence a family shows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pick {
-    /// With an empty sample text, families that cover a right-to-left script show its sentence.
+    /// Right to left: families that cover a right-to-left script show its sentence.
     pub rtl: bool,
 }
 
@@ -136,17 +134,19 @@ pub fn for_script(script: &str) -> Option<&'static str> {
 /// when it has none), when the sample text is `text`: `text` whenever it is not empty, since the
 /// families that can't show it are left out or shown dimmed. With an empty text, its own sample:
 /// the pangram for a family with Latin or whose scripts are not known yet, else a sentence in the
-/// first of its scripts there is one for, else `own`, so a sample never comes out as boxes; with
-/// `pick.rtl`, a family that covers a right-to-left script gives that script's sentence.
+/// first of its scripts there is one for, else `own`, so a sample never comes out as boxes. With
+/// `pick.rtl`, a family that covers a right-to-left script gives that script's sentence in place
+/// of any text that doesn't run right to left itself, as a right-to-left font is shown in its own
+/// script.
 pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) -> &'a str {
+    if pick.rtl
+        && base_direction(text) != Some(Direction::Rtl)
+        && let Some(sentence) = rtl_sentence(scripts)
+    {
+        return sentence;
+    }
     if !text.is_empty() {
         return text;
-    }
-    if pick.rtl {
-        let covered = script_codes().filter(|(_, bit)| scripts & bit != 0).map(|(code, _)| code);
-        if let Some(sentence) = covered.filter(|code| RTL_SCRIPTS.contains(code)).find_map(for_script) {
-            return sentence;
-        }
     }
     // An emoji font often carries a few ASCII characters, which the Latin sample would draw as boxes.
     if scripts & SCRIPT_EMOJI != 0 {
@@ -159,10 +159,26 @@ pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) ->
     sentence.or_else(|| Some(own).filter(|own| !own.is_empty())).unwrap_or(PANGRAM)
 }
 
+/// Where a sample `text` sits with the view's alignment `align`: with `pick.rtl`, text that doesn't
+/// run right to left moves to the other side (the start and the end swap) and keeps its own
+/// direction, so every sample keeps to the right as a right-to-left one does.
+pub fn align_for(align: SampleAlign, text: &str, pick: Pick) -> SampleAlign {
+    if pick.rtl && base_direction(text) != Some(Direction::Rtl) { align.mirrored() } else { align }
+}
+
+/// The sentence of the first script that runs right to left, as craft's language data says, among
+/// the scripts `scripts` covers that have a sentence.
+fn rtl_sentence(scripts: u128) -> Option<&'static str> {
+    script_codes()
+        .filter(|(_, bit)| scripts & bit != 0)
+        .filter(|(code, _)| direction(&format!("und-{code}")) == Direction::Rtl)
+        .find_map(|(code, _)| for_script(code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_font_library::traits::{SCRIPT_ARABIC, SCRIPT_CYRILLIC, SCRIPT_GREEK};
+    use craft_font_library::traits::{SCRIPT_ARABIC, SCRIPT_CYRILLIC, SCRIPT_GREEK, SCRIPT_HEBREW};
 
     #[test]
     fn typed_text_shows_in_every_family_and_an_empty_one_follows_the_scripts_a_family_covers() {
@@ -185,6 +201,38 @@ mod tests {
         let arabic = |text: &str| text.chars().any(|c| ('\u{600}'..='\u{6FF}').contains(&c));
         assert!(arabic(for_family("", SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick { rtl: true })));
         assert!(!arabic(for_family("", SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick::default())));
+    }
+
+    /// Right to left on, a family for a right-to-left script shows that script in place of any
+    /// text that doesn't run right to left; text that does, and every other family, stay as typed.
+    #[test]
+    fn right_to_left_shows_a_right_to_left_family_in_its_own_script() {
+        let on = Pick { rtl: true };
+        let typed = "Hamburgefonstiv";
+        let shown = for_family(typed, SCRIPT_LATIN | SCRIPT_ARABIC, "", on);
+        assert_ne!(shown, typed, "an Arabic family leaves Latin text for its own script");
+        assert_eq!(base_direction(shown), Some(Direction::Rtl), "and that script runs right to left");
+        let hebrew = for_family(typed, SCRIPT_HEBREW, "", on);
+        assert_eq!(base_direction(hebrew), Some(Direction::Rtl), "a Hebrew family too");
+        assert_ne!(hebrew, shown, "each in its own script");
+        assert_eq!(for_family(typed, SCRIPT_LATIN | SCRIPT_GREEK, "", on), typed, "a family without one shows the text");
+        let arabic = RightToLeft::Arabic.text();
+        assert_eq!(for_family(arabic, SCRIPT_LATIN | SCRIPT_ARABIC, "", on), arabic, "right-to-left text stays as typed");
+        assert_eq!(for_family(typed, SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick::default()), typed, "off, the text shows");
+    }
+
+    /// Right to left on, a sample that doesn't read right to left moves to the other side and a
+    /// right-to-left one keeps its side; off, every sample keeps the view's alignment.
+    #[test]
+    fn right_to_left_moves_other_samples_to_the_other_side() {
+        let on = Pick { rtl: true };
+        for align in [SampleAlign::Start, SampleAlign::End, SampleAlign::JustifyStart, SampleAlign::Centre] {
+            assert_eq!(align_for(align, PANGRAM, on), align.mirrored());
+            assert_eq!(align_for(align, RightToLeft::Arabic.text(), on), align);
+            assert_eq!(align_for(align, PANGRAM, Pick::default()), align);
+        }
+        assert_ne!(SampleAlign::Start.mirrored(), SampleAlign::Start, "the start moves");
+        assert_eq!(SampleAlign::Centre.mirrored(), SampleAlign::Centre, "the centre stays");
     }
 
     #[test]

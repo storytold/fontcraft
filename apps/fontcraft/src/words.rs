@@ -312,6 +312,9 @@ craft::ui::words! {
         act_remove_deactivates: count "fontLibrary.actRemoveDeactivates" = "{n} active font in this folder will be deactivated." | "{n} active fonts in this folder will be deactivated.";
         // The toolbar and the selection bar.
         swap_colours: "fontLibrary.swapColours" = "Swap Colours";
+        /// The sample bar's right-to-left switch; short, as the bar has little room.
+        rtl_switch: "fontLibrary.rtlSwitch" = "RTL";
+        rtl_switch_tip: "fontLibrary.rtlSwitchTip" = "Right to left: fonts for Arabic, Hebrew and other right-to-left scripts show a sample in their own script, from the right";
         align: "fontLibrary.align" = "Alignment";
         align_start: "fontLibrary.alignStart" = "Start";
         align_centre: "fontLibrary.alignCentre" = "Centre";

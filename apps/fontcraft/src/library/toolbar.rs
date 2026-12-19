@@ -422,10 +422,11 @@ fn size_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
     IconButton::command(IconId::new("reset"), LibraryCommand::ResetPreview).show(ui);
 }
 
-/// The samples' alignment and colours.
+/// The samples' alignment and colours, and the right-to-left switch at the bar's end.
 fn sample_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
     align_select(ui, words, &mut view.align);
     ToggleButton::new(words.swap_colours.clone(), Bind::bound(&mut view.inverted)).icon(IconId::new("swap_horizontal")).icon_only().show(ui);
+    ToggleButton::new(words.rtl_switch.clone(), Bind::bound(&mut view.rtl)).tooltip(words.rtl_switch_tip.clone()).show(ui);
 }
 
 /// The alignment select of the sample bar and the Test tab. The closed select shows the

@@ -54,6 +54,9 @@ serde = { workspace = true }
 # The record of the files moved to the Trash, which Undo puts back.
 serde_json = "1"
 # The Glyphs tab's character maps and glyph names.
+# Print sheets measure text shaped, as their PDF writer draws it: joined Arabic letters and
+# ligatures take their own widths.
+harfrust = { workspace = true }
 skrifa = { workspace = true }
 # The Unicode character names the Glyphs tab shows and searches.
 unicode_names2 = "4"

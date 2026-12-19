@@ -421,8 +421,8 @@ pub struct LibraryView {
     pub inverted: bool,
     /// Where samples sit across their row or tile.
     pub align: SampleAlign,
-    /// The chosen language reads right to left: with an empty sample text, families that cover a
-    /// right-to-left script show that script's sentence.
+    /// Right to left, from the sample bar's RTL switch or a right-to-left language: families that
+    /// cover a right-to-left script show that script's sentence, from the right.
     pub rtl: bool,
     /// Symbol, maths and emoji families show in All Fonts, the installed fonts and Recently Added.
     pub show_non_text: bool,
@@ -574,6 +574,17 @@ impl SampleAlign {
     /// Whether wrapped lines, except each paragraph's last, run from edge to edge.
     pub fn justified(self) -> bool {
         self != self.line()
+    }
+
+    /// The same alignment from the other side: the start and the end swap, the centre stays.
+    pub fn mirrored(self) -> SampleAlign {
+        match self {
+            SampleAlign::Start => SampleAlign::End,
+            SampleAlign::End => SampleAlign::Start,
+            SampleAlign::JustifyStart => SampleAlign::JustifyEnd,
+            SampleAlign::JustifyEnd => SampleAlign::JustifyStart,
+            centre => centre,
+        }
     }
 }
 

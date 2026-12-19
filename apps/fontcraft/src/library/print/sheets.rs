@@ -14,6 +14,7 @@ use craft::pdf::write::backend::paint::{Fill, Stroke};
 use craft::pdf::write::backend::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 use craft::pdf::write::backend::{SerializeSettings, surface::Surface};
 use craft::pdf::write::{self, Metadata, WriteError, Writer};
+use craft::text::bidi;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::pen::ControlBoundsPen;
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection};
@@ -221,6 +222,8 @@ struct Face {
     data: Arc<[u8]>,
     index: u32,
     font: Font,
+    /// What the shaper keeps of the face, read once.
+    shaping: harfrust::ShaperData,
     upem: f32,
     ascent: f32,
     descent: f32,
@@ -232,10 +235,12 @@ impl Face {
         let parsed = FontRef::from_index(&face.data, face.index).map_err(|_| unreadable())?;
         let metrics = parsed.metrics(Size::unscaled(), LocationRef::default());
         let font = write::font(&face.data, face.index, None).map_err(|_| unreadable())?;
+        let shaping = harfrust::FontRef::from_index(&face.data, face.index).map(|font| harfrust::ShaperData::new(&font)).map_err(|_| unreadable())?;
         Ok(Face {
             data: Arc::clone(&face.data),
             index: face.index,
             font,
+            shaping,
             upem: f32::from(metrics.units_per_em.max(1)),
             ascent: metrics.ascent,
             descent: metrics.descent,
@@ -246,12 +251,23 @@ impl Face {
         FontRef::from_index(&self.data, self.index).ok()
     }
 
-    /// The width of `text` at `size`, from the advances of the characters' glyphs.
+    /// The width of `text` at `size` as the page draws it: each of its runs of one direction
+    /// ([`runs`]) shaped, so joined letters and ligatures take their own advances.
     fn width(&self, text: &str, size: f32) -> f32 {
-        let Some(font) = self.parsed() else { return 0.0 };
-        let (charmap, metrics) = (font.charmap(), font.glyph_metrics(Size::unscaled(), LocationRef::default()));
-        let units: f32 = text.chars().filter_map(|c| charmap.map(c)).filter_map(|gid| metrics.advance_width(gid)).sum();
-        units * size / self.upem
+        runs(text).iter().map(|(range, rtl)| self.run_width(&text[range.clone()], *rtl, size)).sum()
+    }
+
+    /// The width of `run`, all of one direction, shaped right to left when `rtl`.
+    fn run_width(&self, run: &str, rtl: bool, size: f32) -> f32 {
+        let Ok(font) = harfrust::FontRef::from_index(&self.data, self.index) else { return 0.0 };
+        let shaper = self.shaping.shaper(&font).build();
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(run);
+        buffer.guess_segment_properties();
+        buffer.set_direction(if rtl { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+        let units: i32 = shaped.glyph_positions().iter().map(|at| at.x_advance).sum();
+        units as f32 * size / self.upem
     }
 
     /// The distance between lines at `size`.
@@ -356,13 +372,18 @@ impl Layout {
         }
     }
 
+    /// Where `text` in `face` at `size` starts on a line from `left` to `right`: at `left`, or so it
+    /// ends at `right` when it reads right to left, as its reading start is on the right.
+    fn start_x(&self, face: usize, size: f32, text: &str, left: f32, right: f32) -> f32 {
+        if base_direction(text) == Some(Direction::Rtl) { right - self.faces[face].width(text, size) } else { left }
+    }
+
     /// Draws `text` in `face` with its baseline at `y`, from the left margin, or ending at the
     /// right one when it reads right to left; cut to the line's room.
     fn line(&mut self, face: usize, size: f32, y: f32, x: f32, text: &str, color: Rgb) {
         let room = self.right() - x;
         let text = self.cut(face, size, text, room);
-        let rtl = base_direction(&text) == Some(Direction::Rtl);
-        let x = if rtl { self.right() - self.faces[face].width(&text, size) } else { x };
+        let x = self.start_x(face, size, &text, x, self.right());
         self.put(Item::Text { face, size, x, y, text, color });
     }
 
@@ -492,11 +513,35 @@ fn stroke(surface: &mut Surface<'_>, path: PathBuilder, color: Rgb, width: f32) 
     }
 }
 
+/// The runs of one direction of a line of `text`, left to right as the line shows them, each with
+/// whether it reads right to left: craft's bidirectional algorithm (UAX #9), so Latin words and
+/// digits in an Arabic line keep their own order.
+fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let paragraph = bidi::Paragraph::new(text, bidi::Direction::Auto);
+    paragraph
+        .visual_runs(0..text.len())
+        .into_iter()
+        .map(|run| {
+            let rtl = run.is_rtl();
+            (run.range, rtl)
+        })
+        .collect()
+}
+
 fn draw(surface: &mut Surface<'_>, faces: &[Face], item: &Item) {
     match item {
         Item::Text { face, size, x, y, text, color } => {
             surface.set_fill(Some(Fill { paint: paint(*color).into(), ..Fill::default() }));
-            surface.draw_text(Point::from_xy(*x, *y), faces[*face].font.clone(), *size, text, false, TextDirection::Auto);
+            // The PDF writer shapes a text in one direction, so each run of one direction is drawn
+            // on its own, left to right as the line shows them.
+            let face = &faces[*face];
+            let mut at = *x;
+            for (range, rtl) in runs(text) {
+                let run = &text[range];
+                let direction = if rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight };
+                surface.draw_text(Point::from_xy(at, *y), face.font.clone(), *size, run, false, direction);
+                at += face.run_width(run, rtl, *size);
+            }
         }
         Item::Glyph { face, size, x, y, glyph, advance, text } => {
             surface.set_fill(Some(Fill { paint: paint(INK).into(), ..Fill::default() }));
@@ -544,6 +589,19 @@ fn layout_for(sheet: &Sheet, styles: &[FaceData]) -> Result<Layout, Failure> {
 /// The family and style as a sheet's title: the style left out when it is the regular one.
 fn title(family: &str, style: &str) -> String {
     if style.trim().is_empty() || style.eq_ignore_ascii_case("regular") { family.to_owned() } else { format!("{family} {style}") }
+}
+
+/// `chars` as one text, a zero-width non-joiner after each right-to-left character, so a list of
+/// Arabic letters shows each letter's own form rather than joining into a word.
+fn apart(chars: impl Iterator<Item = char>) -> String {
+    let mut text = String::new();
+    for c in chars {
+        text.push(c);
+        if base_direction(c.encode_utf8(&mut [0; 4])) == Some(Direction::Rtl) {
+            text.push('\u{200c}');
+        }
+    }
+    text
 }
 
 /// Whether `c` stands on its own in a line of characters: no controls, spaces, combining marks
@@ -606,7 +664,7 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
     let room = out.room();
     let paragraph_lines = out.wrap(shown, 10.0, paragraph, room);
     let mapped = characters(&out.faces[shown]);
-    let shown_chars: String = mapped.iter().map(|(c, _)| *c).filter(|c| shows_alone(*c)).take(400).collect();
+    let shown_chars = apart(mapped.iter().map(|(c, _)| *c).filter(|c| shows_alone(*c)).take(400));
     let mut char_lines = out.wrap(shown, 14.0, &shown_chars, room);
     char_lines.truncate(CHARACTER_LINES);
     let heading = out.faces[label].line(10.0) + 4.0;
@@ -812,6 +870,14 @@ const CHARACTER_ROWS: [&str; 3] = [
     "abcdefghijklmnopqrstuvwxyz",
     "0123456789 .,:;!?\u{a1}\u{bf}'\"\u{2018}\u{2019}\u{201c}\u{201d}\u{ab}\u{bb}-\u{2013}\u{2014}()[]{}/&@#%*+=<>$\u{20ac}\u{a3}",
 ];
+/// The one-page sheet's characters of the right-to-left scripts, for a sheet whose sample reads
+/// right to left: the Arabic letters with the Persian and Urdu ones, a space apart so they show
+/// their own forms rather than join; the Arabic-Indic digits; the Hebrew letters.
+const RTL_CHARACTER_ROWS: [&str; 3] = [
+    "\u{627} \u{628} \u{67e} \u{62a} \u{62b} \u{62c} \u{686} \u{62d} \u{62e} \u{62f} \u{630} \u{631} \u{632} \u{698} \u{633} \u{634} \u{635} \u{636} \u{637} \u{638} \u{639} \u{63a} \u{641} \u{642} \u{643} \u{6a9} \u{6af} \u{644} \u{645} \u{646} \u{647} \u{648} \u{64a} \u{6cc}",
+    "\u{660}\u{661}\u{662}\u{663}\u{664}\u{665}\u{666}\u{667}\u{668}\u{669}",
+    "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9}\u{5da}\u{5db}\u{5dc}\u{5dd}\u{5de}\u{5df}\u{5e0}\u{5e1}\u{5e2}\u{5e3}\u{5e4}\u{5e5}\u{5e6}\u{5e7}\u{5e8}\u{5e9}\u{5ea}",
+];
 /// The running text: the printers' placeholder, which reads as text without being read.
 const LOREM: [&str; 5] = [
     "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.",
@@ -910,7 +976,9 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
         && let Some(font) = out.faces[0].parsed()
     {
         let charmap = font.charmap();
-        for row in CHARACTER_ROWS {
+        let rtl = base_direction(&look.sample) == Some(Direction::Rtl);
+        let rows = CHARACTER_ROWS.iter().chain(RTL_CHARACTER_ROWS.iter().filter(|_| rtl));
+        for row in rows {
             let mapped: String = row.chars().filter(|c| *c == ' ' || charmap.map(*c).is_some()).collect();
             if !mapped.trim().is_empty() {
                 char_lines.extend(out.wrap(0, size, mapped.trim(), room));
@@ -957,14 +1025,15 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
                 let text = if options.waterfall_sample { look.sample.as_str() } else { name.as_str() };
                 let text = out.cut_words(0, *size, text, width - SIZE_COLUMN);
                 out.line(label, 7.0, baseline, MARGIN, &format.integer(*size as i64), MUTED);
-                out.put(Item::Text { face: 0, size: *size, x: MARGIN + SIZE_COLUMN, y: baseline, text, color: INK });
+                let x = out.start_x(0, *size, &text, MARGIN + SIZE_COLUMN, MARGIN + width);
+                out.put(Item::Text { face: 0, size: *size, x, y: baseline, text, color: INK });
             }
             y += out.faces[0].line(*size);
             if beside && *size <= SMALL_SIZE && kept.iter().all(|next| next <= size || *next > SMALL_SIZE) {
                 // The running text beside the small sizes, as much of it as their height holds.
                 let x = MARGIN + column + COLUMN_GAP;
                 out.put(Item::Column { x: x - COLUMN_GAP / 2.0, y0: top, y1: y, color: RULE });
-                running(&mut out, options, running_size, x, top, y, column);
+                running(&mut out, options, &look.sample, running_size, (x, column), (top, y));
             }
         }
         y += SECTION_GAP;
@@ -983,21 +1052,29 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
     // Without small sizes to stand beside, the running text takes the rest of the page.
     if options.running && !beside && y + heading + out.faces[0].line(running_size) <= bottom {
         let top = out.section(y, words.print_running_text.as_str(), accent, outline);
-        running(&mut out, options, running_size, MARGIN, top, bottom, room);
+        running(&mut out, options, &look.sample, running_size, (MARGIN, room), (top, bottom));
     }
     Ok(out)
 }
 
 /// The sheet's running text at `size`, `width` wide from `x`, from `top` down to `bottom`: as many
-/// of its paragraphs' lines as fit, a half line between paragraphs.
-fn running(out: &mut Layout, options: &SheetPrefs, size: f32, x: f32, top: f32, bottom: f32, width: f32) {
+/// of its paragraphs' lines as fit, a half line between paragraphs. The placeholder text is
+/// Latin, so a `sample` that reads right to left (a right-to-left font's own sentence) makes the
+/// paragraphs in its place, set from the right.
+fn running(out: &mut Layout, options: &SheetPrefs, sample: &str, size: f32, (x, width): (f32, f32), (top, bottom): (f32, f32)) {
     let step = out.faces[0].line(size);
     let mut y = top;
-    for paragraph in LOREM.iter().take(usize::from(options.paragraph_count())) {
+    let own = (base_direction(sample) == Some(Direction::Rtl)).then(|| [sample.trim(); 4].join(" "));
+    let paragraphs: Vec<&str> = match &own {
+        Some(own) => vec![own.as_str(); LOREM.len()],
+        None => LOREM.to_vec(),
+    };
+    for paragraph in paragraphs.into_iter().take(usize::from(options.paragraph_count())) {
         for line in out.wrap(0, size, paragraph, width) {
             if y + step > bottom {
                 return;
             }
+            let x = out.start_x(0, size, &line, x, x + width);
             out.put(Item::Text { face: 0, size, x, y: y + out.faces[0].above(size), text: line, color: INK });
             y += step;
         }
@@ -1085,6 +1162,30 @@ mod tests {
     use epaint_default_fonts::HACK_REGULAR;
 
     use super::*;
+
+    /// A line that reads right to left with Latin and digits in it is drawn as runs of one
+    /// direction each, in the order the line shows them, so neither part comes out reversed.
+    #[test]
+    fn a_mixed_line_is_drawn_as_runs_of_one_direction_in_display_order() {
+        let text = "\u{645}\u{631}\u{62d}\u{628}\u{627} Hello 123";
+        let shown = runs(text);
+        let latin = shown.iter().position(|(range, _)| text[range.clone()].contains("Hello")).expect("a run holds the Latin word");
+        let arabic = shown.iter().position(|(range, _)| text[range.clone()].contains('\u{645}')).expect("a run holds the Arabic word");
+        assert!(!shown[latin].1 && shown[arabic].1, "each part keeps its own direction: {shown:?}");
+        assert!(latin < arabic, "in a right-to-left line the Latin part shows left of the Arabic one");
+        let whole: usize = shown.iter().map(|(range, _)| range.len()).sum();
+        assert_eq!(whole, text.len(), "the runs cover the line once");
+        assert_eq!(runs("Hello").len(), 1, "a line of one direction is one run");
+    }
+
+    /// Listed Arabic letters are kept from joining; Latin ones are left as they are.
+    #[test]
+    fn listed_right_to_left_letters_are_kept_apart() {
+        let arabic = apart("\u{628}\u{62a}".chars());
+        assert!(arabic.contains('\u{200c}'), "the letters are kept apart: {arabic:?}");
+        assert_eq!(arabic.chars().filter(|c| *c != '\u{200c}').collect::<String>(), "\u{628}\u{62a}", "and none is lost");
+        assert_eq!(apart("AB".chars()), "AB");
+    }
 
     /// A tiny font of a few glyphs.
     const SLIDER: &[u8] = include_bytes!("../testdata/SliderTest-Variable.ttf");

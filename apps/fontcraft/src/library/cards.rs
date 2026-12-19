@@ -267,7 +267,7 @@ impl<'a> Card<'a> {
         // Marked, they are boxes; unmarked, the interface font draws them in the marked colour.
         let missing = if self.view.mark_missing { Missing::Boxes } else { Missing::Letters };
         let (snapshot, loader, points) = (self.snapshot, self.loader, self.view.size);
-        let (inverted, align) = (self.view.inverted, self.view.align);
+        let (inverted, align) = (self.view.inverted, samples::align_for(self.view.align, &text, samples::Pick::of(self.view)));
         let paint = move |cx: &ContentPainterCx<'_>, rect: Rect| {
             let style = cx.style_cx();
             let tokens = style.tokens;
