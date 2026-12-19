@@ -128,7 +128,10 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let mut style = shown_style.clone();
     Row::new().fill_width().show(ui, |ui, _| {
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
-        Select::new(words.glyphs_style.clone(), Bind::bound(&mut style), &styles).id(ui.scope_id().with("glyph-style")).show(ui);
+        Select::new(words.glyphs_style.clone(), Bind::bound(&mut style), &styles)
+            .id(ui.scope_id().with("glyph-style"))
+            .enabled(styles.len() > 1)
+            .show(ui);
     });
     if style != shown_style {
         preview.face = faces.iter().find(|face| *face.style == *style).map(|face| face.id);

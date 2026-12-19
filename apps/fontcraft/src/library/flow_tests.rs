@@ -25,7 +25,7 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::shell::{AppShell, WindowDialogs};
 use craft::ui::testing::{Fixture, Room, pointer};
 use craft_font_activation::{Fake, OsError};
-use craft_font_library::{FamilyKey, MarksStore, View};
+use craft_font_library::{FamilyKey, MarksStore, Standing, View};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
 use skrifa::MetadataProvider as _;
 use skrifa::raw::TableProvider as _;
@@ -4003,4 +4003,65 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     assert!(!hack_listed(&shared), "the deleted font has left the list once the rescan ends");
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
+}
+
+#[test]
+fn the_glyphs_tab_s_style_choice_is_off_for_a_family_of_one_style() {
+    let (fonts, ledger) = (temp_folder("glyph-one-style"), temp_folder("glyph-one-style-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
+    settle_until(&mut fx, |fx| fx.by_label("!, U+0021").is_some());
+    let tabs = fx.by_label("Styles").expect("the details pane's tabs").rect;
+    let choices: Vec<_> = fx
+        .by_role(Role::COMBO_BOX)
+        .into_iter()
+        .filter(|select| select.rect.top() > tabs.bottom() && fx.tree().name_of(select.node) == Some("Style"))
+        .collect();
+    assert!(!choices.is_empty(), "the Glyphs tab has its style choice: {:?}", seen(&fx));
+    assert!(choices.iter().all(|choice| fx.tree().is_disabled_key(choice.node)), "Hack has one style, so there is nothing to choose");
+}
+
+#[test]
+fn the_note_under_the_status_counts_stays_while_a_search_leaves_out_the_installed_fonts() {
+    let (fonts, ledger, system) = (temp_folder("status-rest"), temp_folder("status-rest-ledger"), temp_folder("status-rest-system"));
+    let installed = system.0.join("SliderTest-Variable.ttf");
+    std::fs::write(&installed, include_bytes!("testdata/SliderTest-Variable.ttf")).expect("an installed font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![installed]);
+    let note = LibraryWords::default().status_rest.as_str().to_owned();
+    settle_until(&mut fx, |fx| on_screen(fx, &note));
+    shared.borrow_mut().as_mut().expect("open").search = "hack".to_owned();
+    fx.settle();
+    let counts = shared.borrow_mut().as_mut().expect("open").facet_counts().clone();
+    let (any, active, inactive) = (counts.standing(Standing::Any), counts.standing(Standing::Active), counts.standing(Standing::Inactive));
+    assert_eq!(any, active + inactive, "the search leaves only library fonts, so the counts add up");
+    assert!(on_screen(&fx, &note), "the note stays, so the column doesn't move: {:?}", seen(&fx));
+}
+
+#[test]
+fn the_duplicates_page_keeps_its_buttons_in_place_while_the_copies_scroll_under_them() {
+    let (fonts, ledger) = (temp_folder("duplicates-scroll"), temp_folder("duplicates-scroll-ledger"));
+    // Enough copies to run past the window, few enough not to slow the tests beside it.
+    let copies: Vec<PathBuf> = (0..12).map(|at| fonts.0.join(format!("Copy {at:02}")).join("Hack-Regular.ttf")).collect();
+    for copy in &copies {
+        std::fs::create_dir_all(copy.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(copy, HACK_REGULAR).expect("a font is written");
+    }
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings());
+    settle_library_until(&mut fx, &shared, |library| copies.iter().all(|path| library.snapshot.files.iter().any(|file| file.key.path == *path)));
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let tick = || "Tick All but the Oldest Copy";
+    let before = fx.by_label(tick()).unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(&fx))).rect;
+    let first = copies[0].display().to_string();
+    let row = |fx: &Fixture| fx.texts().iter().find(|painted| painted.text == first).map(|painted| painted.rect);
+    let listed = row(&fx).unwrap_or_else(|| panic!("the first copy is listed: {:?}", seen(&fx)));
+    fx.frame(vec![pointer::moved(listed.center()), pointer::wheel(-400.0)]).settle();
+    let after = fx.by_label(tick()).unwrap_or_else(|| panic!("the buttons still show: {:?}", seen(&fx))).rect;
+    assert_eq!(after, before, "the buttons stay where they were");
+    assert!(row(&fx).is_none_or(|moved| moved.top() < listed.top()), "the copies scroll under them");
 }

@@ -71,6 +71,12 @@ pub(super) fn show_over(ui: &mut Ui, rect: Rect, library: &mut Library, words: &
 pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let env = Env::of(ui);
     let format = env.format();
+    // Whether the library holds fonts that are only installed on this computer: of the whole library,
+    // so that no filter shows or hides the note under the status counts and moves the column.
+    let rest = {
+        let all = library.query.counts(&library.snapshot, &library.marks);
+        all.all > all.active + all.inactive
+    };
     let counts = library.facet_counts().clone();
     let sources = sources(library, words);
     let languages = language_entries(&library.view.filters, &counts, format, words);
@@ -98,7 +104,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         Section::fixed(words.status_filter.clone()).strength(HeaderStrength::Overline).id_salt("status").show(ui, |ui, _| {
             radio_column(ui, words.status_filter.clone(), format, &mut filters.status, &rows);
             // Installed system fonts are in neither group, so the counts add up only with them.
-            if counts.standing(Standing::Any) > counts.standing(Standing::Active) + counts.standing(Standing::Inactive) {
+            if rest {
                 Text::new(words.status_rest.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             }
         });

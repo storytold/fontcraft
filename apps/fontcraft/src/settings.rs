@@ -18,7 +18,7 @@ use craft::theme_store::SelectionChange;
 use craft::theme_store::ui::AppearancePage;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, BodyCx, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, Help};
@@ -55,6 +55,12 @@ const ADDRESS_CHARS: u16 = 40;
 
 /// How long the confirmation's delete button waits before it takes a press, in seconds.
 const CONFIRM_ARMED_AFTER: f64 = 1.0;
+
+/// The room the Settings window keeps under a page, which the Duplicates list leaves free so that the
+/// page fits the window and only the list scrolls.
+const PAGE_FOOT: f32 = 24.0;
+/// The least height of the Duplicates list: in a window too low for it, the page scrolls as well.
+const LEAST_LIST: f32 = 160.0;
 
 /// The suite's font store as the Online page reads and changes it.
 pub trait OnlineStore {
@@ -773,23 +779,29 @@ impl Pages<'_> {
         let (format, units, dates) = (env.format(), env.units(), env.dates());
         let page = &self.duplicates;
         let asks = &mut self.asks;
-        Stack::new().show(ui, |ui, _| {
-            Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
-            if page.list.is_empty() {
+        if page.list.is_empty() {
+            Stack::new().show(ui, |ui, _| {
+                Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
                 Text::new(words.duplicates_none.clone()).show(ui);
                 // The deletion that left no duplicates still says how it went.
                 if let Some(outcome) = &page.outcome {
                     outcome_notice(ui, outcome, words, format);
                 }
-                return;
-            }
-            let fonts = page.list.len() as u64;
-            let extra: u64 = page.list.iter().map(|duplicate| duplicate.copies.len() as u64 - 1).sum();
-            let summary = words.duplicates_summary.fill(&[
-                ("fonts", words.duplicates_fonts.text(fonts, &format.integer(fonts)).as_str()),
-                ("copies", words.duplicates_extra.text(extra, &format.integer(extra)).as_str()),
-            ]);
-            let ticked = page.ticked.len() as u64;
+            });
+            return;
+        }
+        let fonts = page.list.len() as u64;
+        let extra: u64 = page.list.iter().map(|duplicate| duplicate.copies.len() as u64 - 1).sum();
+        let summary = words.duplicates_summary.fill(&[
+            ("fonts", words.duplicates_fonts.text(fonts, &format.integer(fonts)).as_str()),
+            ("copies", words.duplicates_extra.text(extra, &format.integer(extra)).as_str()),
+        ]);
+        let ticked = page.ticked.len() as u64;
+        // The intro, the buttons and the notices stay put over the fonts, which scroll in the room the
+        // window shows under them; the page around them then has nothing to scroll.
+        let room = (ui.clip_rect().bottom() - ui.cursor().top() - PAGE_FOOT).max(LEAST_LIST);
+        let header = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+            Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
             Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
                 Text::new(Label::from(summary.to_string())).show(ui);
                 // The buttons fire the library's commands, which say when they are enabled.
@@ -805,6 +817,9 @@ impl Pages<'_> {
             if let Some(outcome) = &page.outcome {
                 outcome_notice(ui, outcome, words, format);
             }
+        };
+        let list = Stack::new().fill().room_height(room).scroll(Scroll::vertical()).label(words.duplicates_page.clone()).header(header);
+        list.show(ui, |ui, _| {
             for duplicate in page.list.iter() {
                 Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                     Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
