@@ -152,11 +152,10 @@ impl InstalledIndex {
         InstalledIndex { places, from: None, names: HashMap::new(), read: HashMap::new() }
     }
 
-    /// Brings the index up to date with `catalog`, rescanning it first when fonts were installed
-    /// or removed since its last scan (the first scan runs here when none has). Returns whether
-    /// the installed fonts changed.
+    /// Brings the index up to date with `catalog`'s last scan (the first scan runs here when none
+    /// has); the caller rescans it when fonts were installed or removed. Returns whether the
+    /// installed fonts changed.
     pub fn refresh(&mut self, catalog: &Catalog) -> bool {
-        catalog.rescan_if_changed();
         let faces = catalog.scanned_faces();
         let from = (catalog.id(), catalog.generation());
         if self.from == Some(from) {

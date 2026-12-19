@@ -108,6 +108,14 @@ pub struct Applied {
     pub registered: Vec<(PathBuf, Result<(), OsError>)>,
 }
 
+impl Applied {
+    /// Whether the batch named any file to the system, so its programs are to be told the fonts
+    /// changed.
+    pub fn changed_system(&self) -> bool {
+        !self.unregistered.is_empty() || !self.registered.is_empty()
+    }
+}
+
 /// What `settle` did.
 #[derive(Debug, Default)]
 pub struct Settled {
@@ -232,8 +240,9 @@ impl Journal {
         self.save().inspect_err(|_| self.ledger = before)
     }
 
-    /// Applies a batch with the journal protocol: one ledger write before the system calls, one
-    /// after, and one `refresh`.
+    /// Applies a batch with the journal protocol: one ledger write before the system calls and one
+    /// after. The caller tells the system's programs ([`OsFonts::refresh`]) when the batch changed the
+    /// fonts ([`Applied::changed_system`]), once its own state is up to date.
     pub fn apply(&mut self, os: &dyn OsFonts, batch: Batch) -> Result<Applied, JournalError> {
         self.writable()?;
         let before = self.ledger.clone();
@@ -353,9 +362,7 @@ impl Journal {
         for file in &gone {
             unpacked::discard(self.store.dir(), file, &self.ledger);
         }
-        let saved = self.save();
-        os.refresh();
-        saved.map(|()| applied)
+        self.save().map(|()| applied)
     }
 
     /// Finishes whatever a crash interrupted: an `adding` file that is registered and still has

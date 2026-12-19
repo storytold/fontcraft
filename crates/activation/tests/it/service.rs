@@ -613,6 +613,69 @@ fn a_second_window_follows_the_first_and_takes_over_once_it_quits() {
     assert!(ledger.intents.is_empty() && ledger.files.is_empty(), "{ledger:?}");
 }
 
+/// The fake backend whose notice to the system's programs waits until the test lets it go, as
+/// Windows' `WM_FONTCHANGE` waits on every window slow to answer; it notes whether it was let go
+/// or gave up waiting.
+struct SlowNotice {
+    os: Arc<Fake>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+    waited_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl craft_font_activation::OsFonts for SlowNotice {
+    fn artifact(&self, job: &craft_font_activation::FileJob) -> Result<Artifact, craft_font_activation::OsError> {
+        self.os.artifact(job)
+    }
+    fn register(&self, jobs: &[craft_font_activation::FileJob]) -> Vec<Result<Artifact, craft_font_activation::OsError>> {
+        self.os.register(jobs)
+    }
+    fn unregister(&self, artifacts: &[Artifact]) -> Vec<Result<(), craft_font_activation::OsError>> {
+        self.os.unregister(artifacts)
+    }
+    fn is_registered(&self, artifact: &Artifact) -> bool {
+        self.os.is_registered(artifact)
+    }
+    fn refresh(&self) {
+        if self.go.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_err() {
+            self.waited_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.os.refresh();
+    }
+    fn check_supported(&self) -> Result<(), String> {
+        self.os.check_supported()
+    }
+}
+
+/// A deactivation shows as soon as its files are unregistered: the system's programs are told the
+/// fonts changed after that, however long they take to answer.
+#[test]
+fn a_deactivation_shows_before_the_system_s_programs_are_told() {
+    let setup = Setup::new("svc-notice");
+    let mut hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    hack.check = Some(Check::Ok);
+    let h = hack.faces[0].id;
+    let (go, gate) = std::sync::mpsc::channel();
+    let waited_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let os = SlowNotice { os: Arc::new(Fake::default()), go: Mutex::new(gate), waited_out: Arc::clone(&waited_out) };
+    let config = Config {
+        dir: setup.dir(),
+        os: Box::new(os),
+        catalog: Catalog::of_files(Vec::new()),
+        places: Places { os: Os::Unix, shipped: Vec::new(), store: None },
+        link_dir: None,
+        snapshot: setup.snapshot(vec![hack]),
+    };
+    let service = ActivationService::start(config, Arc::new(|| {}));
+    assert!(service.wait_idle(WAIT), "the worker did not start");
+
+    for (request, shown) in [(Request::Activate(vec![h]), FaceState::Active), (Request::Deactivate(vec![h]), FaceState::Inactive)] {
+        service.send(request);
+        wait_for(&service, |state| *state.face(h) == shown);
+        go.send(()).unwrap();
+        assert!(service.wait_idle(WAIT), "the worker did not finish");
+        assert!(!waited_out.load(std::sync::atomic::Ordering::SeqCst), "{shown:?} showed only after the notice gave up waiting");
+    }
+}
 /// `font` as an uncompressed WOFF file: each table stored as it is, which the format allows.
 fn woff(font: &[u8]) -> Vec<u8> {
     let be32 = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap());
