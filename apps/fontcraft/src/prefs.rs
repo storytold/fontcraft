@@ -65,6 +65,18 @@ pub struct Prefs {
     pub import: ImportPrefs,
     /// The interface's language.
     pub interface: InterfacePrefs,
+    /// The swatches collections and tags take their colours from.
+    pub mark_colours: MarkColourPrefs,
+}
+
+/// The swatches collections and tags take their colours from: `[mark_colours]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkColourPrefs {
+    /// The swatches, as `#rrggbb`: a collection's or tag's colour is a place among them, so changing a swatch
+    /// recolours every collection and tag that has it. Empty until the swatches first show: they then take the
+    /// theme's colours once, and keep them whatever the theme.
+    pub swatches: Vec<String>,
 }
 
 /// The interface: `[interface]`.

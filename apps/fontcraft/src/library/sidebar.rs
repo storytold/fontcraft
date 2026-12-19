@@ -394,7 +394,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let mut selection = Selection::single(row_of(&library.place));
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
-        let colours = marks_ui::palette(ui.ctx());
+        let colours = marks_ui::palette(&library.settings, ui.ctx());
         let writable = library.marks().read_only().is_none();
         // A library folder's name is the app's setting, so it can be renamed while the user data
         // is read only.

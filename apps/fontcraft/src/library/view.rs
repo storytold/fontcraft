@@ -314,7 +314,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let in_tag = matches!(shown, View::Tag(_));
     let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
     let activation = Arc::clone(library.activation.index());
-    let colours = marks_ui::palette(ui.ctx());
+    let colours = marks_ui::palette(&library.settings, ui.ctx());
     let user_tags: Vec<(MarkId, String, Option<StyleColor>)> = library
         .marks
         .data()

@@ -568,7 +568,7 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
     if collections.is_empty() && tags.is_empty() {
         return;
     }
-    let colours = marks_ui::palette(ui.ctx());
+    let colours = marks_ui::palette(&library.settings, ui.ctx());
     let mut open = None;
     Row::new().wrap(true).gap(Gap::Inline).label(words.details_marks.clone()).show(ui, |ui, _| {
         for (id, name, colour) in &collections {

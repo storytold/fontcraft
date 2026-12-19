@@ -27,7 +27,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft_font_activation::Request as ActivationRequest;
 use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, View, has_font_extension, read_file};
 
-use super::marks_ui::{Edit, Mark, PALETTE, Request};
+use super::marks_ui::{Edit, Mark, Request};
 use super::{Action, Library, Place};
 use crate::prefs::{FolderImport, InLibrary, SamePlace};
 use crate::words::LibraryWords;
@@ -601,7 +601,7 @@ fn day_collection(library: &mut Library, name: &str) -> Option<craft_font_librar
     if let Some(found) = library.marks.data().collections.iter().find(|collection| collection.name == name) {
         return Some(found.id);
     }
-    let colour = (library.marks.data().collections.len() % usize::from(PALETTE)) as u8;
+    let colour = super::marks_ui::next_colour(&library.settings, library.marks.data().collections.len());
     match library.marks.create_collection(name, colour) {
         Ok(id) => Some(id),
         Err(e) => {

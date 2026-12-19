@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::behavior::{IconId, NavShape};
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::egui::{Context, Id, Response, Ui};
 use craft::i18n::Format;
+use craft::settings::SharedSettings;
 use craft::theme::Srgba;
 use craft::ui::choice::{RadioGroup, Swatch};
 use craft::ui::contract::{
@@ -22,6 +24,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::style::{StyleColor, StyleCx};
 use craft_font_library::{FaceId, FamilyKey, MarkId, MarksError, MarksStore, Snapshot, View};
 
@@ -30,6 +33,7 @@ use super::commands::LibraryCommand;
 use super::sidebar::{Head, Row};
 use super::view::Families;
 use super::{Action, DraggedFaces, Library, Place, Problem};
+use crate::prefs::Prefs;
 use crate::words::LibraryWords;
 
 pub use craft_font_library::marks::PALETTE;
@@ -85,6 +89,11 @@ pub enum Request {
     Rename(Mark, String),
     /// Give a collection or a tag a colour of the palette.
     Recolour(Mark, u8),
+    /// Open the colour picker on swatch `.1` for the collection or tag `.0`: the colour picked replaces the swatch,
+    /// recolouring every collection and tag that has it.
+    ChangeSwatch(Mark, u8),
+    /// Open the colour picker for a new swatch: the colour picked is added to the swatches and given to the mark.
+    NewSwatch(Mark),
     /// Ask whether to delete a collection or a tag, then delete it.
     AskDelete(Mark),
 }
@@ -96,6 +105,17 @@ pub struct State {
     rename: Option<Row>,
     /// The collection or tag just made, while its name is being typed: Escape takes it back.
     fresh: Option<Mark>,
+    /// What the open colour picker's colour is for, with the picker's request key.
+    pub(super) picking: Option<(String, SwatchPick)>,
+}
+
+/// What a colour picked in the colour picker does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SwatchPick {
+    /// It replaces the swatch at this place.
+    Change(u8),
+    /// It is added to the swatches and given to this collection or tag.
+    New(Mark),
 }
 
 /// The edit a drop of `dragged` onto the sidebar row of `target` makes; `None` for a row that is
@@ -151,10 +171,10 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
         }
         Request::Create { collection, faces } => {
             let result = if collection {
-                let colour = (library.marks.data().collections.len() % usize::from(PALETTE)) as u8;
+                let colour = next_colour(&library.settings, library.marks.data().collections.len());
                 library.marks.create_collection(words.new_collection_name.as_str(), colour).map(Mark::Collection)
             } else {
-                let colour = (library.marks.data().tags.len() % usize::from(PALETTE)) as u8;
+                let colour = next_colour(&library.settings, library.marks.data().tags.len());
                 library.marks.create_tag(words.new_tag_name.as_str(), colour).map(Mark::Tag)
             };
             if let Some(mark) = changed(library, result) {
@@ -185,7 +205,70 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
             changed(library, result);
         }
         Request::AskDelete(mark) => ask_delete(library, dialogs, words, cancel, format, mark),
+        Request::ChangeSwatch(_, at) => {
+            let swatches = library.settings.lock().get().mark_colours.swatches.clone();
+            let colour = swatches.get(usize::from(at)).and_then(|hex| Srgba::from_hex(hex));
+            let title = words.change_colour.fill(&[("n", &format.integer(u64::from(at) + 1))]);
+            open_picker(library, dialogs, ColorRequest::new(SWATCH_PICK, colour).title(title), SwatchPick::Change(at));
+        }
+        Request::NewSwatch(mark) => {
+            let colour = mark_colour(&library.marks, mark)
+                .and_then(|at| library.settings.lock().get().mark_colours.swatches.get(usize::from(at)).cloned())
+                .and_then(|hex| Srgba::from_hex(&hex));
+            open_picker(library, dialogs, ColorRequest::new(SWATCH_PICK, colour).title(words.new_colour.clone()), SwatchPick::New(mark));
+        }
     }
+}
+
+/// The key of the colour picker's request for a swatch.
+const SWATCH_PICK: &str = "fontcraft.mark-swatch";
+
+/// Opens craft's colour picker on `request`; its colour does `pick`. A picker already open stays, and keeps its own.
+fn open_picker(library: &mut Library, dialogs: &mut DialogHost, request: ColorRequest, pick: SwatchPick) {
+    let key = request.key.clone();
+    if dialogs.open_unless_open(ColorPickerDialog::from_request(request)).is_ok() {
+        library.marks_ui.picking = Some((key, pick));
+    }
+}
+
+/// Carries out the colour the picker was confirmed with: the swatch changes, or a new one is added and given to the
+/// collection or tag. A cancelled picker changes nothing. Call each pass.
+pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
+    while let Some((result, key)) = dialogs.take_keyed::<ColorPickerDialog>() {
+        let confirmed = result.ok();
+        let key = confirmed.as_ref().map(|picked| picked.key.clone()).or(key);
+        let Some((_, pick)) = library.marks_ui.picking.take_if(|(waiting, _)| Some(&*waiting) == key.as_ref()) else { continue };
+        let Some(colour) = confirmed.map(|picked| picked.picked.color) else { continue };
+        if let Some(request) = take_swatch(&library.settings, pick, colour) {
+            library.ask(Action::Marks(request));
+        }
+    }
+}
+
+/// Puts `colour` in the swatches as `pick` says. Returns the request that gives a new swatch to its collection or tag.
+pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, pick: SwatchPick, colour: Srgba) -> Option<Request> {
+    let hex = colour.to_hex();
+    let mut added = None;
+    settings.lock().update(|prefs| {
+        let swatches = &mut prefs.mark_colours.swatches;
+        match pick {
+            SwatchPick::Change(at) => {
+                if let Some(swatch) = swatches.get_mut(usize::from(at)) {
+                    *swatch = hex.clone();
+                }
+            }
+            SwatchPick::New(mark) => {
+                // Full, the colour is given to the last swatch in place of a new one.
+                if swatches.len() < MOST_SWATCHES {
+                    swatches.push(hex.clone());
+                } else if let Some(last) = swatches.last_mut() {
+                    *last = hex.clone();
+                }
+                added = u8::try_from(swatches.len().saturating_sub(1)).ok().map(|at| Request::Recolour(mark, at));
+            }
+        }
+    });
+    added
 }
 
 /// The value of `result`, or a notice of why the change failed.
@@ -297,9 +380,27 @@ pub(super) fn swatch(colours: &[(Srgba, StyleColor)], colour: u8) -> Option<(usi
     colours.get(at).map(|&(_, swatch)| (at, swatch))
 }
 
-/// The colours of the palette, from the theme's series: for chips and for menu swatches.
-pub(super) fn palette(ctx: &Context) -> Vec<(Srgba, StyleColor)> {
-    StyleCx::with_root(ctx, |cx| cx.tokens.color.data.series.iter().map(|&colour| (Srgba::from(colour), cx.color(colour))).collect())
+/// The most swatches the palette holds: a collection's or tag's colour is a place among them, kept in a byte.
+pub(super) const MOST_SWATCHES: usize = 256;
+
+/// The colours of the palette: the user's swatches, for chips, the sidebar's dots and menu swatches. The swatches
+/// are the app's own and stay the same whatever the theme: the first time they show they take the theme's colours
+/// once, and keep them from then on.
+pub(super) fn palette(settings: &SharedSettings<Prefs>, ctx: &Context) -> Vec<(Srgba, StyleColor)> {
+    let mut swatches: Vec<Srgba> = settings.lock().get().mark_colours.swatches.iter().filter_map(|hex| Srgba::from_hex(hex)).collect();
+    if swatches.is_empty() {
+        swatches = StyleCx::with_root(ctx, |cx| cx.tokens.color.data.series.iter().map(|&colour| Srgba::from(colour)).collect());
+        let kept: Vec<String> = swatches.iter().map(|colour| colour.to_hex()).collect();
+        settings.lock().update(|prefs| prefs.mark_colours.swatches = kept);
+    }
+    StyleCx::with_root(ctx, |cx| swatches.into_iter().map(|colour| (colour, cx.color(colour.to_rgba()))).collect())
+}
+
+/// The colour a new collection or tag takes, the `made`th of its kind: the swatches in turn.
+pub(super) fn next_colour(settings: &SharedSettings<Prefs>, made: usize) -> u8 {
+    let swatches = settings.lock().get().mark_colours.swatches.len();
+    let count = if swatches == 0 { usize::from(PALETTE) } else { swatches.min(MOST_SWATCHES) };
+    u8::try_from(made % count.max(1)).unwrap_or(0)
 }
 
 /// The palette colour of the collection or tag `mark`. None for a mark that is gone.
@@ -364,7 +465,7 @@ pub(super) fn sidebar_menu(ui: &mut Ui, library: &mut Library, words: &LibraryWo
         row @ Row::View(View::Collection(_) | View::Tag(_)) => {
             let Some(mark) = mark_of(row) else { return };
             let current = mark_colour(&library.marks, mark);
-            let colours = palette(ui.ctx());
+            let colours = palette(&library.settings, ui.ctx());
             let env = Env::of(ui);
             let format = env.format();
             let colours: Vec<Srgba> = colours.into_iter().map(|(colour, _)| colour).collect();
@@ -376,12 +477,27 @@ pub(super) fn sidebar_menu(ui: &mut Ui, library: &mut Library, words: &LibraryWo
                 }
                 // Collections and tags both take a colour.
                 let mut picked = None;
+                let mut swatch = None;
                 Menu::submenu_row(ui, words.colour.clone(), |ui, _| {
                     let name_of = |at: usize| words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))]);
-                    picked = colour_row(ui, words, &colours, current.unwrap_or(0), off, name_of);
+                    let current = current.unwrap_or(0);
+                    picked = colour_row(ui, words, &colours, current, off, name_of);
+                    // The swatch the mark has, edited in the colour picker: every mark that has it changes.
+                    let at = u8::try_from(usize::from(current) % colours.len().max(1)).unwrap_or(0);
+                    let change = words.change_colour.fill(&[("n", &format.integer(u64::from(at) + 1))]);
+                    if item(change, off, words).show(ui).ran {
+                        swatch = Some(Request::ChangeSwatch(mark, at));
+                    }
+                    if item(words.new_colour.clone(), off, words).show(ui).ran {
+                        swatch = Some(Request::NewSwatch(mark));
+                    }
                 });
                 if let Some(at) = picked {
                     asks.push(Request::Recolour(mark, at));
+                    menu.request_close();
+                }
+                if let Some(request) = swatch {
+                    asks.push(request);
                     menu.request_close();
                 }
                 if let Mark::Collection(id) = mark {

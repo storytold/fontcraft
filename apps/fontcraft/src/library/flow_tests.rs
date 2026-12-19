@@ -4004,3 +4004,50 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_new_one_goes_to_its_mark() {
+    use super::marks_ui::{Mark, SwatchPick, take_swatch};
+    let (fonts, ledger) = (temp_folder("swatches"), temp_folder("swatches-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    let id = shared.borrow_mut().as_mut().expect("open").marks.create_collection("Posters", 0).expect("the collection is made");
+    fx.settle();
+    let seeded = prefs.lock().get().mark_colours.swatches.clone();
+    assert!(!seeded.is_empty(), "the swatches take the theme's colours the first time they show");
+    let seeded_ink = dot_inks(&mut fx, "Activate Posters");
+    assert!(!seeded_ink.is_empty(), "the dot is painted");
+
+    // Colour 1 changed: the collection that has it changes with it.
+    assert!(take_swatch(&prefs, SwatchPick::Change(0), craft::theme::Srgba::rgb(1.0, 0.0, 0.0)).is_none());
+    fx.settle();
+    assert_eq!(prefs.lock().get().mark_colours.swatches[0], "#ff0000", "the swatch is the colour picked");
+    assert_eq!(prefs.lock().get().mark_colours.swatches.len(), seeded.len(), "and the others stay");
+    let changed_ink = dot_inks(&mut fx, "Activate Posters");
+    assert!(!changed_ink.is_empty() && changed_ink != seeded_ink, "the collection's dot takes the changed swatch");
+    assert!(changed_ink.iter().all(|ink| ink.r() > ink.g() && ink.r() > ink.b()), "which is red: {changed_ink:?}");
+
+    // The menu offers both under the row of swatches; New Colour… opens the colour picker for the collection.
+    let (row, _) = sidebar_row(&fx, "Posters").unwrap_or_else(|| panic!("the collection is in the sidebar: {:?}", seen(&fx)));
+    let at = row.center();
+    fx.frame(vec![pointer::moved(at), pointer::secondary(at, true)]);
+    fx.frame(vec![pointer::secondary(at, false)]);
+    fx.settle();
+    let colour = menu_item(&fx, "Colour");
+    fx.click(&colour).settle();
+    assert!(fx.by_label("Change Colour 1…").is_some(), "the collection's swatch can be changed: {:?}", seen(&fx));
+    let new = fx.by_label("New Colour…").unwrap_or_else(|| panic!("a new swatch can be made: {:?}", seen(&fx)));
+    fx.click(&new).settle();
+    fx.settle();
+    let picking = shared.borrow().as_ref().expect("open").marks_ui.picking.as_ref().map(|(_, pick)| *pick);
+    assert_eq!(picking, Some(SwatchPick::New(Mark::Collection(id))), "the colour picker is open for the collection");
+
+    // OK in the picker: its colour, the collection's own red, is a new swatch the collection takes.
+    let ok = fx.by_label("OK").unwrap_or_else(|| panic!("the picker has OK: {:?}", seen(&fx)));
+    fx.click(&ok).settle();
+    fx.settle();
+    assert_eq!(prefs.lock().get().mark_colours.swatches.len(), seeded.len() + 1, "the swatch is added");
+    assert_eq!(collection_colour(&shared, id), u8::try_from(seeded.len()).ok(), "the collection has the new swatch");
+    assert_eq!(prefs.lock().get().mark_colours.swatches.last().map(String::as_str), Some("#ff0000"), "the new swatch is the colour picked");
+    assert_eq!(dot_inks(&mut fx, "Activate Posters"), changed_ink, "and the dot shows it");
+}

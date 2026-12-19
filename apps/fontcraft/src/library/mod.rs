@@ -666,6 +666,7 @@ impl Library {
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
         smart_ui::pump(self, dialogs);
+        marks_ui::pump(self, dialogs);
         activation_ui::pump(self, dialogs, words);
         compare::say(self, words, format);
         export::pump(self, host, words, format);
