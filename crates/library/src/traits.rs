@@ -244,6 +244,8 @@ pub fn tag_names() -> &'static [(u32, &'static str)] {
 /// it when the face's main script is decided.
 struct ScriptProbe {
     code: &'static str,
+    /// The constant's name, `SCRIPT_` and the script's English name: what search accepts besides the code.
+    constant: &'static str,
     bit: u128,
     chars: &'static [u32],
     blocks: &'static [(u32, u32)],
@@ -264,7 +266,7 @@ macro_rules! scripts {
             #[doc = concat!("The script set bit of ISO 15924 `", $code, "`.")]
             pub const $bit_name: u128 = 1 << $n;
         )*
-        const PROBES: &[ScriptProbe] = &[$(ScriptProbe { code: $code, bit: $bit_name, chars: &$chars, blocks: &$blocks }),*];
+        const PROBES: &[ScriptProbe] = &[$(ScriptProbe { code: $code, constant: stringify!($bit_name), bit: $bit_name, chars: &$chars, blocks: &$blocks }),*];
     };
 }
 
@@ -313,6 +315,16 @@ const CJK_SCRIPTS: u128 = SCRIPT_HAN | SCRIPT_HIRAGANA | SCRIPT_KATAKANA | SCRIP
 /// The ISO 15924 code and bit of every script a script set can hold, in bit order.
 pub fn script_codes() -> impl Iterator<Item = (&'static str, u128)> {
     PROBES.iter().map(|p| (p.code, p.bit))
+}
+
+/// The ISO 15924 code of the script `word` names: its code (`Arab`) or its English name
+/// (`arabic`, `devanagari`, `han`), in any case. `None` for a script a script set doesn't hold.
+pub fn script_code_of(word: &str) -> Option<&'static str> {
+    let word = word.trim();
+    PROBES
+        .iter()
+        .find(|p| p.code.eq_ignore_ascii_case(word) || p.constant.strip_prefix("SCRIPT_").is_some_and(|name| name.eq_ignore_ascii_case(word)))
+        .map(|p| p.code)
 }
 
 /// Name fragments (lowercase) that mark a blackletter face; the tables have no class for it.

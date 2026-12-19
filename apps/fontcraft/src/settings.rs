@@ -16,7 +16,7 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::theme_store::SelectionChange;
 use craft::theme_store::ui::AppearancePage;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
@@ -38,6 +38,7 @@ use craft::ui::text::TextField;
 use craft_font_library::MarkId;
 
 use crate::language::{self, Language};
+use crate::library::SEARCH_GUIDE;
 use crate::library::commands::LibraryCommand;
 use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES};
 use crate::library::{Action, Library};
@@ -45,6 +46,9 @@ use crate::look::SuiteLook;
 use crate::prefs::{FolderImport, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
 use crate::startup::StartupPage;
 use crate::words::LibraryWords;
+
+/// The About page's id.
+const ABOUT: &str = "about";
 
 /// The size the window opens at until the user resizes it: its short pages need less than the
 /// pattern's default.
@@ -636,6 +640,7 @@ impl PreferencesModel for Pages<'_> {
             PageSpec::new("activation", words.act_page.as_str(), activation).resettable(false),
             PageSpec::new("online", words.online.as_str(), online).group(GroupSpec::new(None, advanced)).resettable(false),
             self.startup.page(words),
+            PageSpec::custom(ABOUT, words.about_page.as_str()).keywords("about version help search guide documentation").resettable(false),
         ]
     }
 
@@ -732,6 +737,8 @@ impl PreferencesModel for Pages<'_> {
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
         if page == DUPLICATES {
             self.duplicates_page(ui);
+        } else if page == ABOUT {
+            about_page(ui, self.words);
         }
         false
     }
@@ -743,6 +750,18 @@ impl PreferencesModel for Pages<'_> {
             self.confirm_delete(ui);
         }
     }
+}
+
+/// Settings › About: the app's name, version and what it is, and the search guide.
+fn about_page(ui: &mut Ui, words: &LibraryWords) {
+    Stack::new().show(ui, |ui, _| {
+        Text::new(Label::from(crate::NAME)).role(TypeRole::Heading).show(ui);
+        Text::new(Label::from(words.about_version.fill(&[("version", env!("CARGO_PKG_VERSION"))]).to_string())).shade(Shade::Muted).show(ui);
+        Text::new(words.about_blurb.clone()).show(ui);
+        Text::new(words.about_help.clone()).role(TypeRole::Heading).show(ui);
+        Text::new(words.about_search_guide.clone()).shade(Shade::Muted).show(ui);
+        Link::new(words.search_guide.clone()).url(SEARCH_GUIDE).tooltip(Label::from(SEARCH_GUIDE)).show(ui);
+    });
 }
 
 /// How the last deletion went: what it deleted and each file that stayed, or why it was refused.

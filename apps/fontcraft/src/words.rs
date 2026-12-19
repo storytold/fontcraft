@@ -67,7 +67,11 @@ craft::ui::words! {
         styles: count "fontLibrary.styles" = "{n} style" | "{n} styles";
         toolbar: "fontLibrary.toolbar" = "Library toolbar";
         search: "fontLibrary.search" = "Search";
-        search_hint: "fontLibrary.searchHint" = "Search the library";
+        search_hint: "fontLibrary.searchHint" = "Search the library, or try -word or is:variable";
+        search_guide: "fontLibrary.searchGuide" = "Search Guide";
+        search_guide_tip: "fontLibrary.searchGuideTip" = "How to search: leave words out with -, pick among words with +, and filter with name:, in:, is:, has: and more";
+        search_unknown_filter: template "fontLibrary.searchUnknownFilter" = "'{name}:' is not a search filter, so it is searched as plain text.";
+        search_unknown_value: template "fontLibrary.searchUnknownValue" = "The filter '{filter}:' doesn't know '{value}', so it finds nothing.";
         sort: "fontLibrary.sort" = "Sort";
         sort_name: "fontLibrary.sortName" = "Name A–Z";
         sort_name_descending: "fontLibrary.sortNameDescending" = "Name Z–A";
@@ -84,6 +88,7 @@ craft::ui::words! {
         smart_delete: "fontLibrary.smartDelete" = "Delete";
         smart_save_search: "fontLibrary.smartSaveSearch" = "Save Search as Smart Filter…";
         smart_search_needed: "fontLibrary.smartSearchNeeded" = "Type something in the search field first.";
+        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search: + words beside other words, or a style:, in:, folder:, collection:, tag:, has: or is: filter other than is:variable.";
         smart_read_only: "fontLibrary.smartReadOnly" = "The library data can't be changed until you restore the backup or start over.";
         smart_name_needed: "fontLibrary.smartNameNeeded" = "Give the filter a name.";
         smart_title_new: "fontLibrary.smartTitleNew" = "New Smart Filter";
@@ -1058,6 +1063,10 @@ craft::ui::words! {
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
+        about_page: "fontLibrary.aboutPage" = "About";
+        about_version: template "fontLibrary.aboutVersion" = "Version {version}";
+        about_help: "fontLibrary.aboutHelp" = "Help";
+        about_search_guide: "fontLibrary.aboutSearchGuide" = "How the search box works: leaving words out with -, picking among words with +, and filters such as in:, is:, style: and has:.";
         duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: the same font in several files, for example in two project folders. Tick the copies you want to delete. Fonts installed on this computer are not listed.";
         duplicates_fonts: count "fontLibrary.duplicatesFonts" = "{n} font" | "{n} fonts";
         duplicates_extra: count "fontLibrary.duplicatesExtra" = "{n} extra copy" | "{n} extra copies";

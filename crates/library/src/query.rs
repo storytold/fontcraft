@@ -31,6 +31,11 @@ use crate::face::{FaceFlags, FamilyKey, Origin, Origins};
 use crate::marks::{Field, LibraryData, MarkId, MarksStore, Op, Rule, SmartFilter};
 use crate::service::day_of;
 use crate::snapshot::{Family, Snapshot};
+mod search;
+
+pub use search::SearchProblem;
+use search::{Places, Search, Term};
+
 use crate::traits::{
     Category, Measure, TAG_BLACKLETTER, TAG_DECORATIVE, TAG_HANDWRITTEN, TAG_MONO, TAG_SANS, TAG_SCRIPT, TAG_SERIF, TAG_SLAB, script_codes, tag_names,
 };
@@ -209,8 +214,9 @@ impl LookRange {
 pub struct Request {
     /// Which families to look at.
     pub view: View,
-    /// Words that must all appear (folded, anywhere) in a family's names, styles, designers,
-    /// foundries or tag names.
+    /// The search box's text: words that must all appear (folded, anywhere) in a family's names,
+    /// styles, designers, foundries or tag names, with `-` words left out, `+` words of which one
+    /// matches, quoted phrases and `name:value` filters ([`search`], `docs/search.md`).
     pub query: String,
     /// The order.
     pub sort: Sort,
@@ -638,7 +644,7 @@ pub enum Problem {
 pub struct QueryEngine {
     state: State,
     last: Option<Last>,
-    last_facets: Option<(FacetKey, Vec<String>, FacetCounts)>,
+    last_facets: Option<(FacetKey, Search, FacetCounts)>,
     sidebar: Option<(MarksRevision, Vec<String>, Vec<SidebarItem>)>,
 }
 
@@ -660,6 +666,7 @@ impl QueryEngine {
                 library: None,
                 marked: None,
                 fit: None,
+                has: None,
             },
             last: None,
             last_facets: None,
@@ -699,21 +706,21 @@ impl QueryEngine {
         let marked_key = self.state.prepare(snapshot, data, (marks.instance(), marks.revision()));
         let narrowing = Narrowing::of(request);
         let key = ResultKey { marked: marked_key, view: request.view.clone(), sort: request.sort, narrowing };
-        let words = words(&self.state.folder, &request.query);
+        let (search, _) = search::parse(&self.state.folder, &request.query);
         let last = self.last.take();
         // A narrower search filters the last result, unless the text rule left families out of
         // it, which the new search has to count again.
         let hides_unfit = !key.narrowing.chars.is_empty() && !key.narrowing.show_unfit;
         let results = match last {
-            Some(last) if last.key == key && last.words == words => last.results,
-            Some(last) if last.key == key && !hides_unfit && narrows(&last.words, &words) => {
-                let found = self.state.narrow(&words, &last.results.families);
+            Some(last) if last.key == key && last.search == search => last.results,
+            Some(last) if last.key == key && !hides_unfit && narrows(&last.search, &search) => {
+                let found = self.state.narrow(snapshot, data, &search, &last.results.families);
                 let unfit = found.iter().filter(|&&i| !last.results.can_show(i)).count() as u32;
                 Results { families: found.into(), unfit, ..last.results }
             }
-            _ => self.state.evaluate(snapshot, data, request, &words),
+            _ => self.state.evaluate(snapshot, data, request, &search),
         };
-        self.last = Some(Last { key, words, results: results.clone() });
+        self.last = Some(Last { key, search, results: results.clone() });
         results
     }
 
@@ -723,10 +730,10 @@ impl QueryEngine {
         let data = marks.data();
         let marked = self.state.prepare(snapshot, data, (marks.instance(), marks.revision()));
         let key = FacetKey { marked, view: request.view.clone(), narrowing: Narrowing::of(request) };
-        let words = words(&self.state.folder, &request.query);
-        if self.last_facets.as_ref().is_none_or(|(k, w, _)| *k != key || *w != words) {
-            let counts = self.state.facet_counts(snapshot, data, &request.view, &words, &key.narrowing);
-            self.last_facets = Some((key, words, counts));
+        let (search, _) = search::parse(&self.state.folder, &request.query);
+        if self.last_facets.as_ref().is_none_or(|(k, s, _)| *k != key || *s != search) {
+            let counts = self.state.facet_counts(snapshot, data, &request.view, &search, &key.narrowing);
+            self.last_facets = Some((key, search, counts));
         }
         static EMPTY: std::sync::OnceLock<FacetCounts> = std::sync::OnceLock::new();
         self.last_facets.as_ref().map(|(_, _, counts)| counts).unwrap_or_else(|| EMPTY.get_or_init(FacetCounts::default))
@@ -758,7 +765,7 @@ impl QueryEngine {
     /// The collections, tags, smart filters and library folders whose names hold every word of
     /// `query`, in sidebar order; none for an empty query.
     pub fn sidebar_matches(&mut self, marks: &MarksStore, query: &str) -> &[SidebarItem] {
-        let words = words(&self.state.folder, query);
+        let words = search::parse(&self.state.folder, query).0.words();
         let revision = (marks.instance(), marks.revision());
         let cached = self.sidebar.as_ref().is_some_and(|(r, w, _)| *r == revision && *w == words);
         if !cached {
@@ -772,11 +779,24 @@ impl QueryEngine {
     /// [`QueryEngine::sidebar_matches`] folds them; no name passes for an empty query. For the
     /// folders inside the library folders, which the marks don't hold.
     pub fn name_matcher(&self, query: &str) -> impl Fn(&str) -> bool {
-        let words = words(&self.state.folder, query);
+        let words = search::parse(&self.state.folder, query).0.words();
         move |name| {
             let name = self.state.folder.key(name);
             !words.is_empty() && words.iter().all(|w| name.contains(w.as_str()))
         }
+    }
+
+    /// What in the search `query` can't be used: filters this version doesn't know, which are
+    /// searched as plain text, and values a filter doesn't know, which match no family.
+    pub fn search_problems(&self, query: &str) -> Vec<SearchProblem> {
+        search::parse(&self.state.folder, query).1
+    }
+
+    /// The search `query` as a smart filter: whether all of the rules have to match, and the
+    /// rules. `None` when a smart filter can't hold it, as `+` words beside other words or a
+    /// style or place filter.
+    pub fn search_as_filter(&self, query: &str) -> Option<(bool, Vec<Rule>)> {
+        search::as_filter(&search::parse(&self.state.folder, query).0)
     }
 }
 
@@ -811,7 +831,7 @@ struct FacetKey {
 
 struct Last {
     key: ResultKey,
-    words: Vec<String>,
+    search: Search,
     results: Results,
 }
 
@@ -829,6 +849,8 @@ struct State {
     marked: Option<Marked>,
     /// The last text's [`TextFit`].
     fit: Option<Arc<TextFit>>,
+    /// The last `has:` search's [`TextFit`].
+    has: Option<Arc<TextFit>>,
 }
 
 impl State {
@@ -868,19 +890,21 @@ impl State {
         key
     }
 
-    /// The families `view` holds that `words` match, in name order.
-    fn searched(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, words: &[String]) -> Vec<u32> {
+    /// The families `view` holds that `search` keeps, in name order.
+    fn searched(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, search: &Search) -> Vec<u32> {
         let bits = self.view(snapshot, data, view);
-        let State { library: Some(library), marked: Some(marked), auto_names, category_names, .. } = self else { return Vec::new() };
-        let matchers = matchers(words, library, marked, auto_names, category_names);
-        bits.iter().filter(|&i| matches(i, &matchers, library)).collect()
+        if search.is_empty() {
+            return bits.iter().collect();
+        }
+        let Some(tests) = self.tests(snapshot, data, search) else { return Vec::new() };
+        let Some(library) = &self.library else { return Vec::new() };
+        bits.iter().filter(|&i| tests.keep(i, library)).collect()
     }
 
-    /// The families `request`'s view holds, matched by `words` and kept by its narrowing, in its
-    /// order.
-    fn evaluate(&mut self, snapshot: &Snapshot, data: &LibraryData, request: &Request, words: &[String]) -> Results {
+    /// The families `request`'s view holds, kept by `search` and by its narrowing, in its order.
+    fn evaluate(&mut self, snapshot: &Snapshot, data: &LibraryData, request: &Request, search: &Search) -> Results {
         let (generation, narrowing, sort) = (snapshot.generation, Narrowing::of(request), request.sort);
-        let mut found = self.searched(snapshot, data, &request.view, words);
+        let mut found = self.searched(snapshot, data, &request.view, search);
         let sourced = self.sourced(snapshot, &narrowing.sources);
         let fit = self.fit(snapshot, &narrowing.chars);
         let every_char = narrowing.every_char;
@@ -926,10 +950,10 @@ impl State {
         Some(bits)
     }
 
-    /// The [`FacetCounts`] of the families `view` holds that `words` match, kept by `narrowing`
+    /// The [`FacetCounts`] of the families `view` holds that `search` keeps, kept by `narrowing`
     /// with each filter left out in turn for its own choices.
-    fn facet_counts(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, words: &[String], narrowing: &Narrowing) -> FacetCounts {
-        let mut found = self.searched(snapshot, data, view, words);
+    fn facet_counts(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, search: &Search, narrowing: &Narrowing) -> FacetCounts {
+        let mut found = self.searched(snapshot, data, view, search);
         // The text rule applies on top of every filter, so no choice's count leaves it out.
         let fit = self.fit(snapshot, &narrowing.chars);
         found.retain(|&i| narrowing.text_keeps(fit.as_deref(), i));
@@ -996,11 +1020,19 @@ impl State {
         counts
     }
 
-    /// Those of `families` that `words` match, in their order.
-    fn narrow(&self, words: &[String], families: &[u32]) -> Vec<u32> {
-        let (Some(library), Some(marked)) = (&self.library, &self.marked) else { return Vec::new() };
-        let matchers = matchers(words, library, marked, &self.auto_names, &self.category_names);
-        families.iter().copied().filter(|&i| matches(i, &matchers, library)).collect()
+    /// Those of `families` that `search` keeps, in their order.
+    fn narrow(&mut self, snapshot: &Snapshot, data: &LibraryData, search: &Search, families: &[u32]) -> Vec<u32> {
+        let Some(tests) = self.tests(snapshot, data, search) else { return Vec::new() };
+        let Some(library) = &self.library else { return Vec::new() };
+        families.iter().copied().filter(|&i| tests.keep(i, library)).collect()
+    }
+
+    /// `search`'s terms as tests; `None` before the layers are built.
+    fn tests<'a>(&mut self, snapshot: &Snapshot, data: &LibraryData, search: &'a Search) -> Option<Tests<'a>> {
+        let State { library: Some(library), marked: Some(marked), folder, auto_names, category_names, has, .. } = self else { return None };
+        let mut cx = TermCx { snapshot, data, folder, library, marked, auto_names, category_names, has };
+        let mut compile = |terms: &'a [Term]| terms.iter().map(|term| cx.test(term)).collect::<Vec<_>>();
+        Some(Tests { all: compile(&search.all), any: compile(&search.any), none: compile(&search.none) })
     }
 
     /// The families of `view`.
@@ -1100,54 +1132,175 @@ fn stands(marked: &Marked, standing: Standing, i: u32) -> bool {
     }
 }
 
-/// One search word and the families it matches through their tags' names.
+/// One plain search word and the families it matches through their tags' names.
 struct Matcher<'a> {
     word: &'a str,
     tagged: Option<Bits>,
 }
 
-fn matchers<'a>(
-    words: &'a [String],
+fn matcher<'a>(
+    word: &'a str,
     library: &Library,
     marked: &Marked,
     auto_names: &[(u32, String)],
     category_names: &[(Category, String)],
-) -> Vec<Matcher<'a>> {
+) -> Matcher<'a> {
     let n = library.len();
-    words
-        .iter()
-        .map(|word| {
-            let auto = auto_names.iter().filter(|(_, name)| name.contains(word.as_str())).fold(0, |mask, (bit, _)| mask | bit);
-            let categories: Vec<Category> = category_names.iter().filter(|(_, name)| name.contains(word.as_str())).map(|(c, _)| *c).collect();
-            let mut tagged = (auto != 0 || !categories.is_empty()).then(|| {
-                Bits::from_fn(n, |i| {
-                    let facet = library.facet(i as u32);
-                    facet.auto_tags & auto != 0 || categories.contains(&facet.category)
-                })
-            });
-            for (id, _) in marked.tag_names.iter().filter(|(_, name)| name.contains(word.as_str())) {
-                if let Some(members) = marked.groups.get(id) {
-                    tagged.get_or_insert_with(|| Bits::new(n)).or(members);
-                }
-            }
-            Matcher { word, tagged }
+    let auto = auto_names.iter().filter(|(_, name)| name.contains(word)).fold(0, |mask, (bit, _)| mask | bit);
+    let categories: Vec<Category> = category_names.iter().filter(|(_, name)| name.contains(word)).map(|(c, _)| *c).collect();
+    let mut tagged = (auto != 0 || !categories.is_empty()).then(|| {
+        Bits::from_fn(n, |i| {
+            let facet = library.facet(i as u32);
+            facet.auto_tags & auto != 0 || categories.contains(&facet.category)
         })
-        .collect()
+    });
+    for (id, _) in marked.tag_names.iter().filter(|(_, name)| name.contains(word)) {
+        if let Some(members) = marked.groups.get(id) {
+            tagged.get_or_insert_with(|| Bits::new(n)).or(members);
+        }
+    }
+    Matcher { word, tagged }
 }
 
-fn matches(family: u32, matchers: &[Matcher<'_>], library: &Library) -> bool {
-    let Some(text) = library.text.get(family as usize) else { return false };
-    matchers.iter().all(|m| text.key.contains(m.word) || m.tagged.as_ref().is_some_and(|b| b.get(family)))
+/// Whether a family passes one search term.
+enum Test<'a> {
+    Text(Matcher<'a>),
+    Style(&'a str),
+    Bits(Bits),
 }
 
-/// The folded words of a query.
-fn words(folder: &Folder, query: &str) -> Vec<String> {
-    query.split_whitespace().map(|w| folder.key(w)).filter(|w| !w.is_empty()).collect()
+impl Test<'_> {
+    fn passes(&self, family: u32, library: &Library) -> bool {
+        let text = library.text.get(family as usize);
+        match self {
+            Test::Text(m) => text.is_some_and(|t| t.key.contains(m.word)) || m.tagged.as_ref().is_some_and(|b| b.get(family)),
+            Test::Style(word) => text.is_some_and(|t| t.styles.iter().any(|s| s.contains(*word))),
+            Test::Bits(bits) => bits.get(family),
+        }
+    }
 }
 
-/// Whether every family `new` matches is one `old` matches: each old word is inside a new one.
-fn narrows(old: &[String], new: &[String]) -> bool {
-    old.iter().all(|o| new.iter().any(|w| w.contains(o.as_str())))
+/// A [`Search`]'s terms as tests.
+struct Tests<'a> {
+    all: Vec<Test<'a>>,
+    any: Vec<Test<'a>>,
+    none: Vec<Test<'a>>,
+}
+
+impl Tests<'_> {
+    /// Whether the search keeps `family`: it passes every plain term, one `+` term when there
+    /// are any, and no `-` term.
+    fn keep(&self, family: u32, library: &Library) -> bool {
+        let passes = |test: &Test<'_>| test.passes(family, library);
+        self.all.iter().all(passes) && (self.any.is_empty() || self.any.iter().any(passes)) && !self.none.iter().any(passes)
+    }
+}
+
+/// What a search term is turned into a test with.
+struct TermCx<'s> {
+    snapshot: &'s Snapshot,
+    data: &'s LibraryData,
+    folder: &'s Folder,
+    library: &'s mut Library,
+    marked: &'s Marked,
+    auto_names: &'s [(u32, String)],
+    category_names: &'s [(Category, String)],
+    /// The last `has:` characters' [`TextFit`].
+    has: &'s mut Option<Arc<TextFit>>,
+}
+
+impl TermCx<'_> {
+    fn test<'a>(&mut self, term: &'a Term) -> Test<'a> {
+        let n = self.library.len();
+        match term {
+            Term::Text(word) => Test::Text(matcher(word, self.library, self.marked, self.auto_names, self.category_names)),
+            Term::Style(word) => Test::Style(word),
+            Term::Place(places, needle) => Test::Bits(self.place(*places, needle)),
+            Term::Rules(rules) => {
+                let today = self.marked.key.today;
+                let mut cx =
+                    RuleCx { snapshot: self.snapshot, data: self.data, folder: self.folder, library: &mut *self.library, marked: self.marked, today };
+                // A rule that can't be used matches nothing, as in a smart filter.
+                let mut bits = Bits::full(n);
+                for rule in rules {
+                    bits.and(&cx.rule(rule).unwrap_or_else(|_| Bits::new(n)));
+                }
+                Test::Bits(bits)
+            }
+            Term::Property(property) => {
+                let bit = property.bit();
+                Test::Bits(Bits::from_fn(n, |i| self.library.facet(i as u32).properties & bit != 0))
+            }
+            Term::Origin(origin) => Test::Bits(Bits::from_fn(n, |i| self.library.facet(i as u32).origins.contains(*origin))),
+            Term::Attention => Test::Bits(self.marked.attention.as_ref().clone()),
+            Term::Has(chars) => Test::Bits(self.has(chars)),
+        }
+    }
+
+    /// The families in a folder, collection or tag (as `places` says) whose folded name holds
+    /// `needle`. A folder is a library folder or one inside it, at any depth.
+    fn place(&mut self, places: Places, needle: &str) -> Bits {
+        let n = self.library.len();
+        let folder = self.folder;
+        let named = |name: &str| folder.key(name).contains(needle);
+        let mut bits = Bits::new(n);
+        if matches!(places, Places::Any | Places::Collections) {
+            for collection in self.data.collections.iter().filter(|c| named(&c.name)) {
+                bits.or(&self.marked.group(collection.id, n));
+            }
+        }
+        if matches!(places, Places::Any | Places::Tags) {
+            for tag in self.data.tags.iter().filter(|t| named(&t.name)) {
+                bits.or(&self.marked.group(tag.id, n));
+            }
+        }
+        if matches!(places, Places::Any | Places::Folders) {
+            let roots: Vec<&Path> = self.data.folders.iter().map(|f| f.path.as_path()).collect();
+            // A library folder's own name counts, and those of the folders inside it; the
+            // folders above it don't.
+            let in_named = |dir: &Path| {
+                roots.iter().any(|root| {
+                    dir.strip_prefix(root)
+                        .is_ok_and(|below| root.file_name().into_iter().chain(below.iter()).any(|name| named(&name.to_string_lossy())))
+                })
+            };
+            let mut dirs: HashMap<&Path, bool> = HashMap::new();
+            let under: Vec<bool> = self
+                .snapshot
+                .files
+                .iter()
+                .map(|file| file.key.path.parent().is_some_and(|dir| *dirs.entry(dir).or_insert_with(|| in_named(dir))))
+                .collect();
+            bits.or(&self.library.families_with(self.snapshot, &under));
+        }
+        bits
+    }
+
+    /// The families with a glyph for every one of `chars`.
+    fn has(&mut self, chars: &[char]) -> Bits {
+        let n = self.library.len();
+        if chars.is_empty() {
+            return Bits::full(n);
+        }
+        let fit = match self.has.take() {
+            Some(fit) if fit.generation == self.snapshot.generation && fit.chars == chars => fit,
+            _ => Arc::new(TextFit::build(self.snapshot, chars.to_vec())),
+        };
+        let bits = Bits::from_fn(n, |i| fit.missing(i as u32) == 0);
+        *self.has = Some(fit);
+        bits
+    }
+}
+
+/// Whether every family `new` keeps is one `old` keeps: the same `+` and `-` terms, and each
+/// other term of `old` inside one of `new`, as while typing.
+fn narrows(old: &Search, new: &Search) -> bool {
+    let covers = |new: &Term, old: &Term| match (new, old) {
+        (Term::Text(n), Term::Text(o)) | (Term::Style(n), Term::Style(o)) => n.contains(o.as_str()),
+        (Term::Place(new_places, n), Term::Place(old_places, o)) => new_places == old_places && n.contains(o.as_str()),
+        _ => new == old,
+    };
+    old.any == new.any && old.none == new.none && old.all.iter().all(|o| new.all.iter().any(|n| covers(n, o)))
 }
 
 fn sidebar_items(folder: &Folder, data: &LibraryData, words: &[String]) -> Vec<SidebarItem> {
@@ -1205,6 +1358,7 @@ impl Memo {
 struct FamilyText {
     key: String,
     names: Vec<Arc<str>>,
+    styles: Vec<Arc<str>>,
     designers: Vec<Arc<str>>,
     foundries: Vec<Arc<str>>,
 }
@@ -1314,7 +1468,7 @@ impl Library {
                 key.push('\n');
                 key.push_str(part);
             }
-            text.push(FamilyText { key, names, designers, foundries });
+            text.push(FamilyText { key, names, styles, designers, foundries });
             facets.push(facet);
         }
         memo.finish();
@@ -1342,16 +1496,21 @@ impl Library {
             return Arc::clone(bits);
         }
         let under: Vec<bool> = snapshot.files.iter().map(|f| f.key.path.starts_with(path)).collect();
-        let bits = Arc::new(Bits::from_fn(self.len(), |i| {
+        let bits = Arc::new(self.families_with(snapshot, &under));
+        self.folders.insert(path.to_path_buf(), Arc::clone(&bits));
+        bits
+    }
+
+    /// The families with a copy of a face in one of the files `files` marks, by file index.
+    fn families_with(&self, snapshot: &Snapshot, files: &[bool]) -> Bits {
+        Bits::from_fn(self.len(), |i| {
             snapshot.families.get(i).is_some_and(|family| {
                 snapshot
                     .faces_of(family)
                     .iter()
-                    .any(|face| snapshot.copies(face).iter().any(|c| under.get(c.file as usize).copied().unwrap_or(false)))
+                    .any(|face| snapshot.copies(face).iter().any(|c| files.get(c.file as usize).copied().unwrap_or(false)))
             })
-        }));
-        self.folders.insert(path.to_path_buf(), Arc::clone(&bits));
-        bits
+        })
     }
 }
 

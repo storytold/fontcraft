@@ -56,14 +56,18 @@ use craft_font_library::{
 };
 
 use craft::ui::dialog::{DialogHost, DialogResult, StandardPrompt};
-use craft::ui::patterns::form_dialogs::{AboutInfo, Credits, HostedAbout};
+use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, Credits, HostedAbout};
 use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
+use craft::ui::runtime::open;
 
 use crate::prefs::{self, DataPlace, Filters, LibraryView, Prefs};
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
 /// The purpose the folder picker remembers its last folder under.
+/// The guide to the search box's words and filters, `docs/search.md` in the repository.
+pub const SEARCH_GUIDE: &str = "https://github.com/storytold/fontcraft/blob/main/docs/search.md";
+
 const PICK_PURPOSE: &str = "library-folder";
 /// The file picker's purpose for font files to import, under which it remembers its folder.
 const IMPORT_PURPOSE: &str = "library-import";
@@ -117,6 +121,8 @@ pub enum Action {
     Reveal(PathBuf),
     /// Show the keyboard shortcuts.
     Shortcuts,
+    /// Open the search guide in the browser.
+    SearchGuide,
     /// Copy CSS rules, or export a collection.
     Export(export::Ask),
     /// Ask whether to move the files of these families to the system's Trash, then move them.
@@ -693,14 +699,16 @@ impl Library {
                 Action::Dismiss => self.problem = None,
                 Action::Marks(request) => marks_ui::run(self, dialogs, words, cancel, format, request),
                 Action::About => {
-                    let info = AboutInfo::new(crate::NAME, words.about_blurb.clone(), env!("CARGO_PKG_VERSION"));
+                    let info = AboutInfo::new(crate::NAME, words.about_blurb.clone(), env!("CARGO_PKG_VERSION"))
+                        .links([AboutLink::new(words.search_guide.clone(), SEARCH_GUIDE)]);
                     // An About dialog that is open already stays as it is.
-                    let _ = dialogs.open_unless_open(HostedAbout::new(info, Credits::new(Vec::new(), Vec::new(), 0)));
+                    let _ = dialogs.open_unless_open(HostedAbout::new(info, Credits::new(Vec::new(), Vec::new(), 0)).open_links(true));
                 }
                 Action::CopyText(text) => glyphs::copy(&self.repaint, words, &text),
                 Action::Reveal(path) if path.is_file() => self.revealer.reveal(&path),
                 Action::Reveal(path) => self.problem = Some(Problem::FileMissing(path)),
                 Action::Shortcuts => crate::shortcuts::open(&self.repaint, dialogs, words),
+                Action::SearchGuide => open::request_open(&self.repaint, open::OpenRequest::url(SEARCH_GUIDE, true)),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
                 Action::AskActivate(faces) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces),

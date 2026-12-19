@@ -4004,3 +4004,24 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter_says_it_is_text() {
+    let (fonts, ledger) = (temp_folder("search-language"), temp_folder("search-language-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let search = |fx: &mut Fixture, text: &str| {
+        shared.borrow_mut().as_mut().expect("open").search = text.to_owned();
+        fx.settle();
+        let mut listed = names(shared.borrow_mut().as_mut().expect("open"));
+        listed.sort();
+        listed
+    };
+    let noted = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.contains("iz:"));
+    assert_eq!(search(&mut fx, "-hack"), ["Ubuntu"], "a minus word leaves out what it finds");
+    assert_eq!(search(&mut fx, "+hack +ubuntu"), ["Hack", "Ubuntu"], "plus words keep what either finds");
+    assert_eq!(search(&mut fx, "ubuntu -hack"), ["Ubuntu"]);
+    assert!(!noted(&fx), "a search without problems shows no note");
+    assert!(search(&mut fx, "iz:active").is_empty(), "a filter name with a typo is searched as text");
+    assert!(noted(&fx), "and a note says so: {:?}", seen(&fx));
+}

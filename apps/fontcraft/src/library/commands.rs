@@ -197,6 +197,9 @@ pub enum LibraryCommand {
     /// List every command with its keys.
     #[command(label = "Keyboard Shortcuts", icon = "keyboard", default = "F1")]
     KeyboardShortcuts,
+    /// Open the guide to the search box's words and filters in the browser.
+    #[command(label = "Search Guide", icon = "question_mark")]
+    SearchGuide,
     // Task f-export.
     /// Put the CSS `@font-face` rules of the selected families, of the family or collection a
     /// context menu was opened on, or of the collection shown on the clipboard.
@@ -661,6 +664,7 @@ impl Library {
                 self.save_view();
             }
             LibraryCommand::KeyboardShortcuts => self.ask(Action::Shortcuts),
+            LibraryCommand::SearchGuide => self.ask(Action::SearchGuide),
             LibraryCommand::CopyCss => super::export::copy_css(self, source),
             LibraryCommand::ExportCollection => super::export::ask_folder(self, source, super::export::Kind::Files),
             LibraryCommand::ExportWebKit => super::export::ask_folder(self, source, super::export::Kind::WebKit),

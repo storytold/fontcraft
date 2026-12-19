@@ -48,6 +48,11 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 .id(search_id())
                 .enabled(in_library)
                 .show(ui);
+            let guide =
+                IconButton::new(IconId::new("question_mark")).label(words.search_guide.clone()).tooltip(words.search_guide_tip.clone()).show(ui);
+            if guide.clicked() {
+                ask = Some(Action::SearchGuide);
+            }
             let filter =
                 IconButton::new(IconId::new("sort")).label(words.sort_filter.clone()).selected(changed(&library.view)).enabled(in_library).show(ui);
             if filter.clicked() {
@@ -75,6 +80,8 @@ fn filter_popover(ui: &mut Ui, library: &mut Library, words: &LibraryWords, open
         Some(words.smart_read_only.clone())
     } else if library.search.trim().is_empty() {
         Some(words.smart_search_needed.clone())
+    } else if library.query.search_as_filter(&library.search).is_none() {
+        Some(words.smart_search_unsupported.clone())
     } else {
         None
     };

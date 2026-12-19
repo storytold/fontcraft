@@ -28,7 +28,7 @@ use craft_font_library::traits::{
     TAG_BIG_X_HEIGHT, TAG_BLACKLETTER, TAG_COLOUR, TAG_CONDENSED, TAG_DECORATIVE, TAG_HANDWRITTEN, TAG_HEAVY, TAG_HIGH_CONTRAST, TAG_ITALIC,
     TAG_LIGHT, TAG_MONO, TAG_MONOLINE, TAG_SANS, TAG_SCRIPT, TAG_SERIF, TAG_SLAB, TAG_SMALL_X_HEIGHT, TAG_VARIABLE, TAG_WIDE,
 };
-use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SidebarItem, Snapshot, View};
+use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SearchProblem, SidebarItem, Snapshot, View};
 
 use super::activation::{Change, Target};
 use super::cards::{self, Card, MarkSpots, Shape};
@@ -71,6 +71,25 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
     });
 }
 
+/// What in the search box can't be used: a filter name it doesn't know, searched as plain text,
+/// or a value a filter doesn't know, which finds nothing.
+fn search_notice(ui: &mut Ui, library: &Library, words: &LibraryWords) {
+    if !matches!(library.place, Place::Library(_)) || library.search.trim().is_empty() {
+        return;
+    }
+    let lines: Vec<String> = library
+        .query
+        .search_problems(&library.search)
+        .into_iter()
+        .map(|problem| match problem {
+            SearchProblem::UnknownFilter(name) => words.search_unknown_filter.fill(&[("name", &name)]).to_string(),
+            SearchProblem::UnknownValue { filter, value } => words.search_unknown_value.fill(&[("filter", &filter), ("value", &value)]).to_string(),
+        })
+        .collect();
+    let Some((first, rest)) = lines.split_first() else { return };
+    Notice::new(Tone::Warn, first.clone()).layout(NoticeLayout::Bar).lines(rest.to_vec()).show(ui);
+}
+
 /// The notices over the view: the first run's, folders that can't be reached, user data that did
 /// not load cleanly, and the last problem.
 pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
@@ -86,6 +105,7 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     }
     super::activation_ui::notices(ui, library, words);
     super::export::notices(ui, library, words);
+    search_notice(ui, library, words);
     super::import::notice(ui, library);
     super::trash::notices(ui, library, words);
     super::print::notices(ui, library, words);

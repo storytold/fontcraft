@@ -553,8 +553,11 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
         Ask::FromSearch(search) => {
             let mut draft = Draft::new();
             draft.name = search.split_whitespace().collect::<Vec<_>>().join(" ");
-            draft.rows =
-                search.split_whitespace().map(|word| RuleRow::of(Rule { field: Field::Name, op: Op::Contains, value: word.to_owned() })).collect();
+            // The search box's words and filters as rules; the button is off for a search no
+            // smart filter can hold.
+            let (all, rules) = library.query.search_as_filter(&search).unwrap_or_default();
+            draft.all = all;
+            draft.rows = rules.into_iter().map(RuleRow::of).collect();
             dialogs.open(SmartFilterDialog::new(library, draft));
         }
         Ask::Edit(id) => {

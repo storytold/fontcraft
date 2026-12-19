@@ -417,6 +417,7 @@ fn a_look_range_keeps_the_families_on_its_steps_and_a_rule_on_the_measure_finds_
 fn cached_results_equal_a_fresh_evaluation_after_random_edits() {
     let library = Synthetic::new(600, 11);
     let mut rng = Rng(5);
+    let mut words = Rng(17);
     let mut marks = MarksStore::in_memory();
     for root in &library.roots {
         marks.add_folder(root.clone()).unwrap();
@@ -511,7 +512,23 @@ fn cached_results_equal_a_fresh_evaluation_after_random_edits() {
             }
             10 => request.query = String::new(),
             11 | 12 => request.query.push_str(rng.pick(&SYLLABLES)),
-            _ => request.query.push(*rng.pick(&['a', 'e', 'o', 'r', 's', 'n', 't', ' ', 'é', 'Ö'])),
+            _ => {
+                request.query.push(*rng.pick(&['a', 'e', 'o', 'r', 's', 'n', 't', ' ', 'é', 'Ö']));
+                // The search language too, so a narrowing it allows is checked against a fresh search.
+                // Its own generator leaves the edits above as they were.
+                if words.chance(5) {
+                    request.query.push_str(words.pick(&[
+                        " -ro ",
+                        " +ta ",
+                        " +sans ",
+                        " in:a ",
+                        " style:bold ",
+                        " is:variable ",
+                        " \"ro\" ",
+                        " -tag:re ",
+                    ]));
+                }
+            }
         }
 
         let mut fresh = new_engine();
@@ -651,4 +668,124 @@ fn name_z_to_a_lists_what_a_to_z_lists_backwards() {
         backwards.reverse();
         assert_eq!(backwards, forwards, "Z–A is A–Z reversed for {query:?}");
     }
+}
+
+/// The synthetic library with its roots as library folders, a collection and a tag holding
+/// faces, and an engine over it.
+fn searchable(seed: u64) -> (Snapshot, MarksStore, QueryEngine, MarkId, MarkId) {
+    let library = Synthetic::new(500, seed);
+    let mut marks = MarksStore::in_memory();
+    for root in &library.roots {
+        marks.add_folder(root.clone()).unwrap();
+    }
+    let snapshot = library.snapshot(1, |_| true);
+    let collection = marks.create_collection("Posters", 0).unwrap();
+    let tag = marks.create_tag("retro", 0).unwrap();
+    let every_third: Vec<FaceId> = snapshot.faces.iter().step_by(3).map(|f| f.id).collect();
+    let every_fifth: Vec<FaceId> = snapshot.faces.iter().step_by(5).map(|f| f.id).collect();
+    marks.add_to_collection(collection, &every_third).unwrap();
+    marks.add_to_tag(tag, &every_fifth).unwrap();
+    (snapshot, marks, new_engine(), collection, tag)
+}
+
+/// The families `query` finds in every family.
+fn found(engine: &mut QueryEngine, snapshot: &Snapshot, marks: &MarksStore, query: &str) -> std::collections::BTreeSet<u32> {
+    let request = Request { query: query.to_owned(), ..Request::default() };
+    engine.results(snapshot, marks, &request).indices().iter().copied().collect()
+}
+
+/// The families `view` holds.
+fn held(engine: &mut QueryEngine, snapshot: &Snapshot, marks: &MarksStore, view: View) -> std::collections::BTreeSet<u32> {
+    engine.view(snapshot, marks, &view).indices().iter().copied().collect()
+}
+
+#[test]
+fn a_minus_word_leaves_out_what_it_finds_and_plus_words_keep_what_any_of_them_finds() {
+    let (snapshot, marks, mut engine, ..) = searchable(21);
+    let all = found(&mut engine, &snapshot, &marks, "");
+    let (ro, ta) = (found(&mut engine, &snapshot, &marks, "ro"), found(&mut engine, &snapshot, &marks, "ta"));
+    assert!(!ro.is_empty() && !ta.is_empty() && ro != ta, "the words find different families");
+
+    let without = found(&mut engine, &snapshot, &marks, "-ro");
+    assert!(without.is_disjoint(&ro), "-ro finds none of what ro finds");
+    assert_eq!(without.len() + ro.len(), all.len(), "and the two make up the whole library");
+
+    let either = found(&mut engine, &snapshot, &marks, "+ro +ta");
+    assert_eq!(either, ro.union(&ta).copied().collect(), "+ro +ta finds what either word finds");
+
+    let sans = found(&mut engine, &snapshot, &marks, "sans");
+    let sans_without = found(&mut engine, &snapshot, &marks, "sans -ro");
+    assert_eq!(sans_without, sans.difference(&ro).copied().collect(), "a minus word narrows what the plain words find");
+    let sans_either = found(&mut engine, &snapshot, &marks, "sans +ro +ta");
+    assert_eq!(sans_either, sans.intersection(&either).copied().collect(), "plus words pick among what the plain words find");
+}
+
+#[test]
+fn a_place_filter_finds_the_families_of_folders_collections_and_tags_by_name() {
+    let (snapshot, marks, mut engine, collection, tag) = searchable(22);
+    let posters = held(&mut engine, &snapshot, &marks, View::Collection(collection));
+    let retro = held(&mut engine, &snapshot, &marks, View::Tag(tag));
+    assert_eq!(found(&mut engine, &snapshot, &marks, "collection:post"), posters, "a collection by part of its name");
+    assert_eq!(found(&mut engine, &snapshot, &marks, "tag:retro"), retro);
+    assert!(found(&mut engine, &snapshot, &marks, "folder:posters").is_empty(), "folder: looks at folders only");
+    assert_eq!(found(&mut engine, &snapshot, &marks, "in:posters"), posters, "in: looks at every kind of place");
+
+    // A library folder by its own name, and the folders inside it by theirs.
+    let root = PathBuf::from("/library/b");
+    assert_eq!(found(&mut engine, &snapshot, &marks, "in:b"), held(&mut engine, &snapshot, &marks, View::Folder(root.clone())));
+    let f3 = found(&mut engine, &snapshot, &marks, "folder:f3");
+    assert!(!f3.is_empty());
+    for family in &f3 {
+        let family = &snapshot.families[*family as usize];
+        let in_f3 = snapshot.faces_of(family).iter().any(|face| {
+            snapshot.copies(face).iter().any(|copy| {
+                snapshot.files[copy.file as usize]
+                    .key
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|name| name.to_string_lossy().contains("f3"))
+            })
+        });
+        assert!(in_f3, "{} has a copy in a folder named f3…", family.name);
+    }
+    assert!(found(&mut engine, &snapshot, &marks, "in:library").is_empty(), "the folders above a library folder don't count");
+    let outside = found(&mut engine, &snapshot, &marks, "-in:b");
+    assert!(outside.is_disjoint(&found(&mut engine, &snapshot, &marks, "in:b")), "a place filter takes a minus too");
+}
+
+#[test]
+fn filters_keep_what_the_filter_column_and_smart_filter_rules_keep() {
+    let (snapshot, marks, mut engine, ..) = searchable(23);
+    let request = |change: &dyn Fn(&mut Request)| {
+        let mut request = Request::default();
+        change(&mut request);
+        request
+    };
+    let column = |engine: &mut QueryEngine, request: Request| -> std::collections::BTreeSet<u32> {
+        engine.results(&snapshot, &marks, &request).indices().iter().copied().collect()
+    };
+    let variable = column(&mut engine, request(&|r| r.properties = vec![Property::Variable]));
+    assert!(!variable.is_empty());
+    assert_eq!(found(&mut engine, &snapshot, &marks, "is:variable"), variable);
+    assert_eq!(found(&mut engine, &snapshot, &marks, "-is:variable").len() + variable.len(), snapshot.families.len());
+    assert_eq!(found(&mut engine, &snapshot, &marks, "is:italic"), column(&mut engine, request(&|r| r.properties = vec![Property::Italics])));
+    assert_eq!(found(&mut engine, &snapshot, &marks, "category:serif"), column(&mut engine, request(&|r| r.categories = vec![Category::Serif])));
+    assert_eq!(found(&mut engine, &snapshot, &marks, "script:greek"), column(&mut engine, request(&|r| r.script = "Grek".into())));
+
+    let rule = |engine: &mut QueryEngine, field: Field, op: Op, value: &str| {
+        let filter = crate::marks::SmartFilter { rules: vec![Rule { field, op, value: value.into() }], ..Default::default() };
+        engine.preview_filter(&snapshot, &marks, &filter).0
+    };
+    assert_eq!(found(&mut engine, &snapshot, &marks, "styles:>=4").len(), rule(&mut engine, Field::Styles, Op::After, "3"));
+    assert_eq!(found(&mut engine, &snapshot, &marks, "added:30d").len(), rule(&mut engine, Field::Added, Op::After, "30"));
+    assert_eq!(found(&mut engine, &snapshot, &marks, "format:otf").len(), rule(&mut engine, Field::Format, Op::Is, "otf"));
+    let name = snapshot.families[0].name.to_string();
+    assert_eq!(found(&mut engine, &snapshot, &marks, &format!("=\"{name}\"")).len(), rule(&mut engine, Field::Name, Op::Is, &name));
+
+    // The seventh style is Bold Italic, so the families of seven styles or more have it.
+    let bold_italic = found(&mut engine, &snapshot, &marks, "style:\"bold italic\"");
+    assert_eq!(bold_italic.len(), rule(&mut engine, Field::Styles, Op::After, "6"));
+    assert!(bold_italic.is_subset(&found(&mut engine, &snapshot, &marks, "bold italic")), "a phrase finds no more than its words");
+    assert!(found(&mut engine, &snapshot, &marks, "is:sparkly").is_empty(), "an unknown value finds nothing");
 }
