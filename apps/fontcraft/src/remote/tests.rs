@@ -910,3 +910,16 @@ fn a_family_installed_from_another_collection_with_the_same_postscript_names_is_
     // Google Fonts' Hack is the one installed: its own sheet warns of nothing.
     assert!(!rig.present("Also installed from Google Fonts"));
 }
+
+/// A host with its own search field searches the catalogue from it, and the panel leaves its own field out.
+#[test]
+fn a_host_s_search_field_searches_the_catalogue_in_place_of_the_panel_s_own() {
+    let mut rig = setup("host-search");
+    assert!(rig.fx.by_label("Search").is_some(), "on its own the panel has its search field");
+    let all = rig.panel.borrow().results();
+    rig.panel.borrow_mut().search_from_host("Hack");
+    rig.fx.settle();
+    let found = rig.panel.borrow().results();
+    assert!(!found.is_empty() && found.len() < all.len(), "the host's text searches the catalogue: {found:?} of {all:?}");
+    assert!(rig.fx.by_label("Search").is_none(), "the panel leaves its own field out");
+}

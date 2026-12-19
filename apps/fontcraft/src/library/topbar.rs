@@ -37,6 +37,9 @@ pub(super) fn search_id() -> Id {
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
     let in_library = matches!(library.place, Place::Library(_));
+    // The one search field: it searches the online fonts too, while the catalogue is shown.
+    let online = matches!(library.place, Place::Catalogue { .. });
+    let hint = if online { &words.search_online_hint } else { &words.search_hint };
     let mut ask = None;
     Bar::new(words.top_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
         // The toggle stands in the body, whose members sit on the line's middle, so it lines up with
@@ -44,9 +47,9 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         ToggleButton::command(LibraryCommand::ToggleSidebar).icon(IconId::new("panel_left")).icon_only().show(ui);
         Row::new().fill_width().gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
             TextField::search(words.search.clone(), Bind::bound(&mut library.search))
-                .placeholder(words.search_hint.clone())
+                .placeholder(hint.clone())
                 .id(search_id())
-                .enabled(in_library)
+                .enabled(in_library || online)
                 .show(ui);
             let filter =
                 IconButton::new(IconId::new("sort")).label(words.sort_filter.clone()).selected(changed(&library.view)).enabled(in_library).show(ui);

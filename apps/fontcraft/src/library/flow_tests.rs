@@ -4004,3 +4004,63 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
 }
+
+#[test]
+fn a_tile_whose_sample_runs_past_its_lines_sets_it_smaller_so_every_word_shows() {
+    let (fonts, ledger) = (temp_folder("tile-fit"), temp_folder("tile-fit-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let text = "Sphinx of black quartz, judge my vow. Pack my box with five dozen liquor jugs.";
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.view.layout = crate::prefs::Layout::Tiles;
+        library.view.sample = text.to_owned();
+        library.view.size = 28.0;
+    }
+    fx.settle();
+    fx.settle();
+    // Each tile's sample: its size, and how far its last line runs past the room it is shown in.
+    let list = fx.by_label("Font families").expect("the families show").rect;
+    let tiles: Vec<(f32, f32)> = fx
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(clip, shape)| match shape {
+            craft::egui::Shape::Text(shown) if list.contains(clip.center()) && shown.galley.job.text == text => {
+                let bottom = shown.galley.rows.last().map_or(0.0, |row| shown.pos.y + row.max_y());
+                let size = shown.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
+                Some((size, bottom - clip.bottom()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!tiles.is_empty(), "the tiles show the whole sample: {:?}", seen(&fx));
+    assert!(tiles.iter().all(|&(_, past)| past <= 0.5), "every line of every tile's sample is in view: {tiles:?}");
+    assert!(tiles.iter().any(|&(size, _)| size < 28.0), "a sample that ran past its tile is set smaller: {tiles:?}");
+}
+
+#[test]
+fn the_online_fonts_are_searched_from_the_library_s_one_search_field() {
+    let (fonts, ledger) = (temp_folder("one-search"), temp_folder("one-search-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let online = fx.by_label("Google Fonts and Noto").unwrap_or_else(|| panic!("the sidebar lists the online fonts: {:?}", seen(&fx)));
+    fx.click(&online).settle();
+    assert!(matches!(shared.borrow().as_ref().expect("open").place, Place::Catalogue { .. }), "the online fonts show");
+    // The top bar, which the app shows over the body.
+    let mut bar = Fixture::new({
+        let shared = Rc::clone(&shared);
+        move |ui| {
+            if let Some(library) = shared.borrow_mut().as_mut() {
+                super::topbar::show(ui, library);
+            }
+        }
+    });
+    bar.settle();
+    let field = bar.by_label("Search").unwrap_or_else(|| panic!("the top bar has the search field: {:?}", seen(&bar)));
+    assert!(!bar.tree().is_disabled_key(field.node), "it searches the online fonts");
+    assert!(on_screen(&bar, "Search online fonts by name"), "its hint says what it searches: {:?}", seen(&bar));
+    shared.borrow_mut().as_mut().expect("open").run(bar.ctx(), LibraryCommand::Find, FireSource::Key);
+    bar.settle();
+    bar.type_text("Hack");
+    bar.settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").search, "Hack", "Find puts the typing in it");
+}

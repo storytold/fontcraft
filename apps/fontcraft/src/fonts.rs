@@ -108,6 +108,11 @@ impl FontsView {
         }
     }
 
+    /// Searches the panel for `text`, typed in the library's search field, which stands in for the panel's own.
+    pub fn search(&mut self, text: &str) {
+        self.panel.search_from_host(text);
+    }
+
     /// Fills `ui` with the panel.
     pub fn show(&mut self, ui: &mut Ui) {
         FontsPanelView::new(&mut self.panel).show(ui);

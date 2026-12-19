@@ -308,6 +308,8 @@ pub struct FontsPanel {
     pub(crate) store_by_postscript: HashMap<String, Vec<FaceInfo>>,
     installed_generation: Option<u64>,
     pub(crate) installed_text: String,
+    /// The host shows the search field, in place of the panel's own: see [`FontsPanel::search_from_host`].
+    pub(crate) host_search: bool,
     pub(crate) origin: Origin,
     /// [`FontsPanel::installed_shown`] and what it was worked out for.
     installed_shown: (Vec<usize>, Option<InstalledFilter>),
@@ -419,6 +421,7 @@ impl FontsPanel {
             store_by_postscript: HashMap::new(),
             installed_generation: None,
             installed_text: String::new(),
+            host_search: false,
             origin: Origin::All,
             installed_shown: (Vec::new(), None),
             detail: None,
@@ -564,6 +567,19 @@ impl FontsPanel {
     /// Switch to `tab`.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+    }
+
+    /// Searches the shown tab for `text`, typed in the host's search field: from then on the panel leaves its own
+    /// field out, so the window has one search field.
+    pub fn search_from_host(&mut self, text: &str) {
+        self.host_search = true;
+        let shown = match self.tab {
+            Tab::Catalogue => &mut self.query.text,
+            Tab::Installed => &mut self.installed_text,
+        };
+        if shown != text {
+            text.clone_into(shown);
+        }
     }
 
     /// The source the catalogue shows (a source ID), or `None` for every source.

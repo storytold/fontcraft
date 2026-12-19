@@ -56,6 +56,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
         match library.place.clone() {
             Place::Catalogue { .. } => {
                 fonts.set_tab(Tab::Catalogue);
+                // The library's search field searches the catalogue too: the window has one.
+                fonts.search(&library.search);
                 fonts.show(ui);
             }
             Place::Library(view) if library_only(&view) && library.marks().data().folders.is_empty() => {

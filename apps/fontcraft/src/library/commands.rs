@@ -5,7 +5,7 @@
 use craft::egui::Context;
 use craft::font_manager::glyphs::GlyphCell;
 use craft::ui::contract::{CommandSet, Tracked};
-use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource, fire};
+use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 
@@ -19,7 +19,6 @@ use super::smart_ui::Ask;
 use super::view::{SIZE_STEP, SIZES};
 use super::{Action, Library, Place};
 use crate::prefs::{Layout, SAMPLE_SIZE};
-use crate::remote::FontsCommand;
 use crate::words::LibraryWords;
 
 /// The library's commands.
@@ -511,11 +510,8 @@ impl Library {
     pub fn run(&mut self, ctx: &Context, command: LibraryCommand, source: FireSource) {
         match command {
             LibraryCommand::Find => match self.place {
-                // The Fonts panel focuses its own search field.
-                Place::Catalogue { .. } => {
-                    fire(ctx, FontsCommand::Find, source);
-                }
-                Place::Library(_) => {
+                // The library's search field searches the catalogue too.
+                Place::Catalogue { .. } | Place::Library(_) => {
                     focus::request(ctx, FocusTarget::Id(super::topbar::search_id()));
                 }
                 // The search field filters the library's views; the comparison has none to filter.

@@ -194,7 +194,10 @@ impl FontsPanel {
                 Tab::Catalogue => (&mut self.query.text, &browse.search_catalogue),
                 Tab::Installed => (&mut self.installed_text, &browse.search_installed),
             };
-            TextField::search(browse.search.clone(), Bind::bound(text)).placeholder(hint.clone()).id(search).show(ui);
+            // A host with its own search field searches the panel from it.
+            if !self.host_search {
+                TextField::search(browse.search.clone(), Bind::bound(text)).placeholder(hint.clone()).id(search).show(ui);
+            }
         });
     }
 

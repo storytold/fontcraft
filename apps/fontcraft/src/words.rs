@@ -68,6 +68,8 @@ craft::ui::words! {
         toolbar: "fontLibrary.toolbar" = "Library toolbar";
         search: "fontLibrary.search" = "Search";
         search_hint: "fontLibrary.searchHint" = "Search the library";
+        /// The search field's hint while it searches the online fonts.
+        search_online_hint: "fontLibrary.searchOnlineHint" = "Search online fonts by name";
         sort: "fontLibrary.sort" = "Sort";
         sort_name: "fontLibrary.sortName" = "Name A–Z";
         sort_name_descending: "fontLibrary.sortNameDescending" = "Name Z–A";
