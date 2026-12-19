@@ -23,7 +23,7 @@ use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::Opacity;
 use craft::theme::variant::Tone;
-use craft::ui::contract::CollectionResponse;
+use craft::ui::contract::{CollectionResponse, Props as _, TooltipAt, TooltipSpec};
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{ContentPainterCx, Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
@@ -47,6 +47,9 @@ use crate::words::LibraryWords;
 const LIST_BAND: f32 = 1.6;
 /// How strongly a tag chip is tinted with its colour, under its words.
 const CHIP_TINT: f32 = 0.3;
+/// How strongly the error colour tints a family that needs attention, under its caption and sample:
+/// light enough that the selection and the text read through it.
+const PROBLEM_TINT: f32 = 0.14;
 /// The most of a row's caption line its source takes.
 const SOURCE_MOST: f32 = 0.4;
 /// The automatic tags that name a family's class: a row's category word stands for them.
@@ -197,21 +200,21 @@ impl<'a> Card<'a> {
 
         // The activation mark is painted at the caption's start, so its words end the description.
         let installed = family.installed_origin();
-        let Mark { kind, tone, quiet, tip } = if installed.is_some() {
-            Mark::installed(words)
-        } else {
-            activation_mark(&self.activation.of(self.snapshot, &family.key), words, self.format)
-        };
+        let activity = self.activation.of(self.snapshot, &family.key);
+        let Mark { kind, tone, quiet, tip } =
+            if installed.is_some() { Mark::installed(words) } else { activation_mark(&activity, words, self.format) };
         let source = self.sources.family(&family.key);
         let missing = (fit.missing > 0 && self.view.mark_missing)
             .then(|| words.missing_chars.text(u64::from(fit.missing), &self.format.integer(u64::from(fit.missing))).to_string());
-        let copies = match self.snapshot.family_copies(family) {
-            n @ 2.. => Some(words.copies_badge.text(n as u64, &self.format.integer(n as u64)).to_string()),
-            _ => None,
-        };
+        // What puts the family in Needs Attention: the first problem in a word or two on the caption
+        // line, each in full in the tooltip and the description.
+        let problems = problems(&activity, self.snapshot.family_copies(family));
+        let problem = problems.first().map(|(problem, _)| problem.word(words).as_str());
+        let explained: Vec<String> = problems.iter().map(|(problem, n)| problem.tip(*n, words, self.format)).collect();
         let mut detail = vec![styles.clone()];
         detail.extend(source.map(str::to_owned));
-        detail.extend(copies.clone());
+        detail.extend(problem.map(str::to_owned));
+        detail.extend(explained.iter().cloned());
         detail.extend(missing.clone());
         detail.extend(chips.iter().map(|(name, _)| name.clone()));
         detail.extend(auto.iter().map(|word| (*word).to_owned()));
@@ -228,6 +231,11 @@ impl<'a> Card<'a> {
         // The sample lies on the tile itself, with no well of its own: a row is one band of the
         // list and a card one surface, each marked whole when selected.
         let mut tile = Tile::new(family.name.to_string()).detail(detail.join(join)).flat_thumbnail();
+        if !explained.is_empty() {
+            let mut tip = TooltipSpec::new(Label::from(explained.join("\n")));
+            tip.at = TooltipAt::Pointer;
+            tile = tile.tooltip(tip);
+        }
 
         // A compared family's number takes the star's place, so its row has no star action over
         // the number; the family menu still marks it a favourite.
@@ -256,7 +264,7 @@ impl<'a> Card<'a> {
             favourite,
             compared,
             card,
-            copies: if card { None } else { copies },
+            problem,
         };
         let text = samples::for_family(&self.view.sample, family.scripts, &family.own_sample, samples::Pick::of(self.view));
         // A row is one line: the lines of a sample of several run on in it, a space apart.
@@ -271,6 +279,12 @@ impl<'a> Card<'a> {
         let paint = move |cx: &ContentPainterCx<'_>, rect: Rect| {
             let style = cx.style_cx();
             let tokens = style.tokens;
+            // A family that needs attention lies on a light tint of the error colour, under its
+            // caption and sample, in every view.
+            if caption.problem.is_some() {
+                let tint = style.color(tokens.color.status.bad.solid).egui().gamma_multiply(PROBLEM_TINT);
+                cx.with_draw(|draw| draw.data_fill(&PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm)), DataColor::new(tint)));
+            }
             let band = caption.paint(cx, rect);
             let area = Rect::from_min_max(
                 Pos2::new(rect.left() + band.inset, rect.top() + band.height),
@@ -414,8 +428,8 @@ struct Caption<'a> {
     /// The family's place in the comparison while comparing, as its numbered mark shows it.
     compared: Option<String>,
     card: bool,
-    /// How many copies of a face the family has in the library's folders, in words; none for one.
-    copies: Option<String>,
+    /// Why the family needs attention, in a word or two; none when nothing is wrong.
+    problem: Option<&'a str>,
 }
 
 /// A part of a row's caption line after the name, which gives way when the line is short.
@@ -427,7 +441,7 @@ enum Part {
     Partly,
     Missing,
     Look(usize),
-    Copies,
+    Problem,
 }
 
 impl Part {
@@ -435,12 +449,12 @@ impl Part {
     fn turn(self) -> u8 {
         match self {
             Part::Look(_) => 0,
-            Part::Copies => 1,
             Part::Partly => 1,
             Part::Chip(_) => 2,
             Part::Source => 3,
             Part::Styles => 4,
             Part::Missing => 5,
+            Part::Problem => 6,
         }
     }
 }
@@ -489,6 +503,7 @@ impl Caption<'_> {
                 spots.0.borrow_mut().push((key.clone(), Rect::from_center_size(Pos2::new(spot.center().x, line.centre), size)));
             }
             if self.card {
+                self.paint_problem(draw, &style, &mut line, gap);
                 line.text(draw, self.name, TypeRole::BodyStrong, normal, gap, f32::INFINITY);
                 self.foot(draw, rect, &band, muted, (gap, rtl));
             } else {
@@ -512,10 +527,11 @@ impl Caption<'_> {
         band
     }
 
-    /// A row's line after the mark: the name, then the styles and source, the missing characters,
-    /// the tags, the partly word and the looks, as many as the line has room for. The looks give
-    /// way first, the last of them first, then the partly word, the tags, the source, the styles
-    /// and the missing characters; the name is cut short last.
+    /// A row's line after the mark: the name, why the family needs attention, then the styles and
+    /// source, the missing characters, the tags, the partly word and the looks, as many as the line
+    /// has room for. The looks give way first, the last of them first, then the partly word, the
+    /// tags, the source, the styles, the missing characters and the problem; the name is cut short
+    /// before the problem is.
     fn row(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, (normal, muted): (StyleColor, StyleColor), gap: f32) {
         let width = |text: &str, role: TypeRole| draw.layout(&TextRun::new(text).role(role), f32::INFINITY).size().x;
         let pad = 2.0 * style.tokens.space.gap.tight;
@@ -536,8 +552,10 @@ impl Caption<'_> {
         if let Some(word) = &self.missing {
             parts.push((Part::Missing, width(word, TypeRole::Caption) + gap));
         }
-        if let Some(word) = &self.copies {
-            parts.push((Part::Copies, width(word, TypeRole::Caption) + pad + gap));
+        let icon = style.tokens.size.icon.sm;
+        let problem_width = self.problem.map(|word| icon + style.tokens.space.gap.tight + width(word, TypeRole::Caption) + gap);
+        if let Some(problem_width) = problem_width {
+            parts.push((Part::Problem, problem_width));
         }
         parts.extend(self.chips.iter().enumerate().map(|(at, (chip, _))| (Part::Chip(at), width(chip, TypeRole::Caption) + pad + gap)));
         if let Some(word) = self.partly {
@@ -551,7 +569,12 @@ impl Caption<'_> {
         }
         let kept = |part: Part| parts.iter().any(|(have, _)| *have == part);
 
-        line.text(draw, self.name, TypeRole::BodyStrong, normal, gap, f32::INFINITY);
+        // The name gives way to the problem, which is cut last.
+        let after_name = problem_width.filter(|_| kept(Part::Problem)).unwrap_or(0.0);
+        line.text(draw, self.name, TypeRole::BodyStrong, normal, gap, (line.left() - after_name - gap).max(0.0));
+        if kept(Part::Problem) {
+            self.paint_problem(draw, style, line, gap);
+        }
         if kept(Part::Styles) {
             match source.as_deref().filter(|_| kept(Part::Source)) {
                 Some(source) => {
@@ -566,9 +589,6 @@ impl Caption<'_> {
         if let Some(word) = self.missing.as_deref().filter(|_| kept(Part::Missing)) {
             line.text(draw, word, TypeRole::Caption, muted, gap, f32::INFINITY);
         }
-        if let Some(word) = self.copies.as_deref().filter(|_| kept(Part::Copies)) {
-            line.chip(draw, word, None, style, gap);
-        }
         for (at, (chip, colour)) in self.chips.iter().enumerate() {
             if kept(Part::Chip(at)) {
                 line.chip(draw, chip, *colour, style, gap);
@@ -581,6 +601,16 @@ impl Caption<'_> {
         if !looks.is_empty() {
             line.text(draw, &looks.join(self.join), TypeRole::Caption, muted, gap, f32::INFINITY);
         }
+    }
+
+    /// Paints the warning sign and the problem's word or two next on the line, in the error
+    /// colour; nothing when the family has no problem.
+    fn paint_problem(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, gap: f32) {
+        let Some(word) = self.problem else { return };
+        let tokens = style.tokens;
+        let ink = style.color(tokens.color.status.bad.on_neutral);
+        line.icon(draw, &IconId::new("warning"), ink, tokens.size.icon.sm, tokens.space.gap.tight);
+        line.text(draw, word, TypeRole::Caption, ink, gap, f32::INFINITY);
     }
 
     /// A card's foot line under the sample: the styles and the source in muted words, the source
@@ -691,6 +721,66 @@ impl Line {
     }
 }
 
+/// Why a family needs attention: what puts it in the Needs Attention view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Problem {
+    /// Wanted styles held back because their file is damaged.
+    Damaged,
+    /// Wanted styles the system refused.
+    Refused,
+    /// Wanted styles held back because they would shadow a font of the system.
+    Conflict,
+    /// Wanted styles whose file can't be reached.
+    Missing,
+    /// The family's fonts are in more than one file of the library.
+    Duplicates,
+}
+
+/// The problems of a family with `activity` and `copies` copies of its fonts, most pressing
+/// first, each with the number of styles (or, for duplicates, files) it concerns: empty exactly
+/// when the family is not in Needs Attention.
+pub(super) fn problems(activity: &FamilyActivity, copies: usize) -> Vec<(Problem, u64)> {
+    let mut all: Vec<(Problem, u64)> = [
+        (Problem::Damaged, activity.damaged),
+        (Problem::Refused, activity.failed),
+        (Problem::Conflict, activity.conflict),
+        (Problem::Missing, activity.waiting),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(problem, n)| (problem, u64::from(n)))
+    .collect();
+    if copies > 1 {
+        all.push((Problem::Duplicates, copies as u64));
+    }
+    all
+}
+
+impl Problem {
+    /// A word or two for the row.
+    fn word(self, words: &LibraryWords) -> &Label {
+        match self {
+            Problem::Damaged => &words.problem_damaged,
+            Problem::Refused => &words.problem_refused,
+            Problem::Conflict => &words.problem_conflict,
+            Problem::Missing => &words.problem_missing,
+            Problem::Duplicates => &words.problem_duplicates,
+        }
+    }
+
+    /// What is wrong in full, for `n` styles or files.
+    fn tip(self, n: u64, words: &LibraryWords, format: &Format) -> String {
+        let count = format.integer(n);
+        match self {
+            Problem::Damaged => words.problem_damaged_tip.text(n, &count),
+            Problem::Refused => words.problem_refused_tip.text(n, &count),
+            Problem::Conflict => words.problem_conflict_tip.text(n, &count),
+            Problem::Missing => words.problem_missing_tip.text(n, &count),
+            Problem::Duplicates => words.problem_duplicates_tip.text(n, &count),
+        }
+        .to_string()
+    }
+}
 /// A family's activation mark: its glyph or words, tone and description, and whether it takes
 /// the quiet ink of a mark activation can't change.
 struct Mark {

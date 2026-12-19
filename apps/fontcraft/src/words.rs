@@ -980,7 +980,18 @@ craft::ui::words! {
         copy_in: template "fontLibrary.copyIn" = "Copy in {folder}";
         /// `{folder}` the folder the hidden copy is in.
         hidden_copy_in: template "fontLibrary.hiddenCopyIn" = "Hidden copy in {folder}";
-        copies_badge: count "fontLibrary.copiesBadge" = "{n} copy" | "{n} copies";
+        // Task #100: why a family needs attention, as a word or two on its row and in full in the
+        // row's tooltip.
+        problem_damaged: "fontLibrary.problemDamaged" = "Damaged";
+        problem_damaged_tip: count "fontLibrary.problemDamagedTip" = "{n} wanted style is held back: its font file is damaged." | "{n} wanted styles are held back: their font files are damaged.";
+        problem_refused: "fontLibrary.problemRefused" = "Not activated";
+        problem_refused_tip: count "fontLibrary.problemRefusedTip" = "The system refused to activate {n} wanted style." | "The system refused to activate {n} wanted styles.";
+        problem_conflict: "fontLibrary.problemConflict" = "Conflict";
+        problem_conflict_tip: count "fontLibrary.problemConflictTip" = "{n} wanted style is held back: it would replace a font that comes with the system." | "{n} wanted styles are held back: they would replace fonts that come with the system.";
+        problem_missing: "fontLibrary.problemMissing" = "File missing";
+        problem_missing_tip: count "fontLibrary.problemMissingTip" = "{n} wanted style can't be activated: its file can't be reached. Reconnect its drive or folder, or deactivate it." | "{n} wanted styles can't be activated: their files can't be reached. Reconnect their drive or folder, or deactivate them.";
+        problem_duplicates: "fontLibrary.problemDuplicates" = "Duplicates";
+        problem_duplicates_tip: count "fontLibrary.problemDuplicatesTip" = "The same font is in {n} file of the library. Keep one copy and remove the others." | "The same font is in {n} files of the library. Keep one copy and remove the others.";
         // Task f-import: font files dropped on the window or picked with Import Fonts…, copied
         // into the standard folder.
         import_pick_title: "fontLibrary.importPickTitle" = "Import Fonts";
