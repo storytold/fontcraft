@@ -34,6 +34,8 @@ use self::rows::{Action, Lines, StyleLine, StyleList, StyleRow};
 use crate::remote::app::{
     Detail, FontsPanel, FontsPanelWords, NotCopied, Pending, category_label, family_key, regular, source_name, style_count, style_name,
 };
+use crate::remote::browse::FontsBrowseWords;
+use crate::remote::clash::store_owner;
 use crate::remote::faces::Owner;
 use crate::remote::jobs::Kind;
 use crate::remote::legal::{Legal, legal_key};
@@ -69,6 +71,7 @@ craft::ui::words! {
         /// `{designer}`.
         designed_by: template "fontDetails.designedBy" = "Designed by {designer}";
         installing: "fontDetails.installing" = "Installing";
+        replacing: "fontDetails.replacing" = "Replacing";
         removing: "fontDetails.removing" = "Removing";
         downloading: "fontDetails.downloading" = "Downloading";
         updating_system_fonts: "fontDetails.updatingSystemFonts" = "Updating system fonts";
@@ -90,6 +93,8 @@ craft::ui::words! {
         same_name_title: template "fontDetails.sameNameTitle" = "Also installed from {source}";
         /// `{family}`: a font family; `{source}`: its collection; `{files}`: sameNameFiles.
         same_name_text: template "fontDetails.sameNameText" = "{family} from {source} uses the same PostScript names as {files} of this family. With both installed, apps may use either one.";
+        /// `{family}`: a font family; `{source}`: its collection; `{files}`: sameNameFiles.
+        same_name_replaced: template "fontDetails.sameNameReplaced" = "{family} from {source} uses the same PostScript names as {files} of this family. Installing this family replaces it.";
         same_name_files: count "fontDetails.sameNameFiles" = "{n} font file" | "{n} font files";
         /// `{family}`: a font family; `{source}`: its collection.
         same_name_open: template "fontDetails.sameNameOpen" = "Show {family} from {source}";
@@ -123,6 +128,7 @@ craft::ui::words! {
         /// `{url}`.
         not_curated_note: template "fontDetails.notCuratedNote" = "This family comes from a source you added ({url}). Craft doesn't review its fonts or their licences.";
         couldnt_install: "fontDetails.couldntInstall" = "Couldn't install";
+        couldnt_replace: "fontDetails.couldntReplace" = "Couldn't replace";
         couldnt_remove: "fontDetails.couldntRemove" = "Couldn't remove";
         couldnt_download: "fontDetails.couldntDownload" = "Couldn't download";
         couldnt_update_system_fonts: "fontDetails.couldntUpdateSystemFonts" = "Couldn't update system fonts";
@@ -358,25 +364,6 @@ fn same_names(panel: &FontsPanel, index: &Index, family: &Family) -> Vec<SameNam
     found
 }
 
-/// The position in `index` of the family whose folder in the font store holds `face`: of the
-/// families named as the face's family, the one with the longest folder its path ends in
-/// (`artcraft-fonts/inter` before google/fonts' `inter`).
-fn store_owner(index: &Index, face: &FaceInfo) -> Option<usize> {
-    let dir = face.path.as_deref()?.parent()?;
-    let families = index.families();
-    let key = face.family.to_lowercase();
-    // Families are sorted by lower-case name, so those of one name are side by side.
-    let start = families.partition_point(|f| f.family.to_lowercase() < key);
-    families
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take_while(|(_, f)| f.family.to_lowercase() == key)
-        .filter(|(_, f)| dir.ends_with(f.dir()))
-        .max_by_key(|(_, f)| f.dir().len())
-        .map(|(at, _)| at)
-}
-
 /// What the sheet says about a family an install couldn't copy into the OS user font folder.
 fn not_copied_text(words: &DetailsWords, not_copied: &NotCopied) -> String {
     let conflict = match not_copied {
@@ -405,6 +392,8 @@ struct Sheet {
     hero: Option<HeldFace>,
     run: Option<Run>,
     badge: Option<Label>,
+    /// The collection a family of the same name was installed from, while this one isn't installed.
+    installed_from: Option<String>,
     /// The family's position in the index when it can be installed whole.
     install_all: Option<usize>,
     /// Whether Install all's menu offers installing for all apps or for Craft apps only.
@@ -531,7 +520,7 @@ impl Sheet {
         let index = panel.index()?;
         let family = index.families().get(i).cloned()?;
         let key = family_key(&family.source, &family.family);
-        let installed: Vec<FaceInfo> = panel.installed_by_name.get(&family.family.to_lowercase()).cloned().unwrap_or_default();
+        let installed: Vec<FaceInfo> = panel.own_faces(&index, i).cloned().collect();
         let store: Vec<FaceInfo> = installed.iter().filter(|f| f.source == Source::Store).cloned().collect();
         let on_system = !installed.is_empty() && store.is_empty();
         let previewed = panel.previewed.get(&key).cloned();
@@ -583,6 +572,7 @@ impl Sheet {
             hero,
             run,
             badge: all_installed.then(|| installed_word.clone()),
+            installed_from: panel.installed_from(&index, i),
             install_all: (!all_installed).then_some(i),
             destinations: panel.installer.available_to_all_supported(),
             removal: if store.is_empty() { Removal::None } else { Removal::Allowed },
@@ -639,6 +629,7 @@ impl Sheet {
             hero,
             run,
             badge: None,
+            installed_from: None,
             install_all: None,
             destinations: false,
             removal: if family.removable() { Removal::Allowed } else { Removal::System },
@@ -675,6 +666,7 @@ impl Sheet {
             if let Some(run) = &self.run {
                 let what = match run.kind {
                     Kind::Install => &words.installing,
+                    Kind::Replace => &words.replacing,
                     Kind::Remove => &words.removing,
                     Kind::Preview => &words.downloading,
                     Kind::SystemFonts => &words.updating_system_fonts,
@@ -684,6 +676,12 @@ impl Sheet {
             }
             if let Some(badge) = &self.badge {
                 Badge::new(badge.clone()).variant(Variant::look(Emphasis::Soft, Tone::Good)).show(ui);
+            }
+            if let Some(source) = &self.installed_from {
+                let browse = env.words::<FontsBrowseWords>();
+                Badge::new(Label::from(browse.installed_from.fill(&[("source", source)])))
+                    .variant(Variant::look(Emphasis::Soft, Tone::Neutral))
+                    .show(ui);
             }
             if let Some(i) = self.install_all
                 && let Some(share) = self.install_button(ui, words)
@@ -717,7 +715,9 @@ impl Sheet {
         for (at, same) in self.same_names.iter().enumerate() {
             let named = [("family", same.family.as_str()), ("source", same.source.as_str())];
             let files = words.same_name_files.text(same.files as u64, &env.format().integer(same.files as u64)).to_string();
-            let text = words.same_name_text.fill(&[named[0], named[1], ("files", &files)]);
+            // While this family has files left to install, installing replaces the other one.
+            let template = if self.badge.is_none() { &words.same_name_replaced } else { &words.same_name_text };
+            let text = template.fill(&[named[0], named[1], ("files", &files)]);
             let open = NoticeAction::new(Label::from(words.same_name_open.fill(&named).to_string()));
             let notice =
                 Notice::new(Tone::Warn, text).id_salt(("same-name", at)).title(Label::from(words.same_name_title.fill(&[named[1]]).to_string()));
@@ -734,6 +734,7 @@ impl Sheet {
         if let Some(failure) = &self.failure {
             let what = match failure.what {
                 Kind::Install => &words.couldnt_install,
+                Kind::Replace => &words.couldnt_replace,
                 Kind::Remove => &words.couldnt_remove,
                 Kind::Preview => &words.couldnt_download,
                 Kind::SystemFonts => &words.couldnt_update_system_fonts,
@@ -916,7 +917,7 @@ impl FamilyStyles<'_> {
             let preview_faces: Vec<&FaceInfo> =
                 self.previewed.unwrap_or_default().iter().filter(|f| file_of(self.family, f).is_some_and(|x| x.path == file.path)).collect();
             let action = match self.job {
-                Some((Kind::Install, Some(p), fraction)) if *p == file.path => Action::Running(*fraction),
+                Some((Kind::Install | Kind::Replace, Some(p), fraction)) if *p == file.path => Action::Running(*fraction),
                 _ => Action::Install(file.path.clone()),
             };
             if !preview_faces.is_empty() {

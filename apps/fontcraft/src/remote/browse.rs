@@ -34,13 +34,14 @@ use crate::filter_rows::radio_column;
 use crate::remote::app::{
     Detail, FontsPanel, FontsPanelWords, Origin, Pending, Preset, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
 };
+use crate::remote::clash::store_owner;
 use crate::remote::faces::Owner;
 use crate::remote::jobs::Kind;
 use crate::remote::samples;
 use crate::remote::specimen::{FontSample, HeldFace};
 use crate::remote::subsets::{Row as SubsetRow, Subsets};
-use craft::font_manager::Source;
 use craft::font_manager::index::{Category, Family, Index, source_label};
+use craft::font_manager::{FaceInfo, Source};
 
 /// The most source problems the panel spells out.
 const SOURCE_NOTICES: usize = 4;
@@ -76,6 +77,8 @@ craft::ui::words! {
         show: "fontsBrowse.show" = "Show";
         all_fonts: "fontsBrowse.allFonts" = "All fonts";
         installed: "fontsBrowse.installed" = "Installed";
+        /// `{source}`: a collection of fonts ("Google Fonts"), which a family of the same name was installed from.
+        installed_from: template "fontsBrowse.installedFrom" = "Installed from {source}";
         not_installed: "fontsBrowse.notInstalled" = "Not installed";
         clear_filters: "fontsBrowse.clearFilters" = "Clear filters";
         installed_note: "fontsBrowse.installedNote" = "Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.";
@@ -103,6 +106,7 @@ craft::ui::words! {
         installed_empty: "fontsBrowse.installedEmpty" = "Fonts you install from Browse go here, for every Craft app.";
         try_name: "fontsBrowse.tryName" = "Try another name.";
         installing: "fontsBrowse.installing" = "Installing";
+        replacing: "fontsBrowse.replacing" = "Replacing";
         removing: "fontsBrowse.removing" = "Removing";
         downloading: "fontsBrowse.downloading" = "Downloading";
         updating_system_fonts: "fontsBrowse.updatingSystemFonts" = "Updating system fonts";
@@ -110,6 +114,7 @@ craft::ui::words! {
         working: template "fontsBrowse.working" = "{what}…";
         retry: "fontsBrowse.retry" = "Retry";
         failed_install: "fontsBrowse.failedInstall" = "Couldn't install";
+        failed_replace: "fontsBrowse.failedReplace" = "Couldn't replace";
         failed_remove: "fontsBrowse.failedRemove" = "Couldn't remove";
         failed_download: "fontsBrowse.failedDownload" = "Couldn't download";
         failed_system_fonts: "fontsBrowse.failedSystemFonts" = "Couldn't update system fonts";
@@ -450,9 +455,7 @@ impl FontsPanel {
     /// The family at `i` in the index as a row drawn with a subset: `None` when it is installed or previewed whole.
     fn subset_row<'a>(&self, index: &'a Index, i: usize) -> Option<SubsetRow<'a>> {
         let family = index.families().get(i)?;
-        if self.installed_by_name.contains_key(&family.family.to_lowercase())
-            || self.previewed.contains_key(&family_key(&family.source, &family.family))
-        {
+        if self.own_faces(index, i).next().is_some() || self.previewed.contains_key(&family_key(&family.source, &family.family)) {
             return None;
         }
         Some((family, self.family_sample(index, family)))
@@ -522,8 +525,13 @@ impl FontsPanel {
             match event {
                 CollectionEvent::Activate(i) => {
                     if let Some(family) = self.installed.get(i).cloned() {
-                        let in_index =
-                            self.index().and_then(|index| index.families().iter().position(|f| f.family.eq_ignore_ascii_case(&family.name)));
+                        let in_index = self.index().and_then(|index| {
+                            family
+                                .faces
+                                .iter()
+                                .find_map(|f| store_owner(&index, f))
+                                .or_else(|| index.families().iter().position(|f| f.family.eq_ignore_ascii_case(&family.name)))
+                        });
                         self.detail = Some(match in_index {
                             Some(i) if family.source == Source::Store => Detail::Family(i),
                             _ => Detail::Installed(family.name.clone(), family.source),
@@ -555,7 +563,8 @@ impl FontsPanel {
     fn catalogue_card(&self, index: &Index, i: usize, texts: &Texts<'_>) -> CardData {
         let Some(family) = index.families().get(i) else { return CardData::empty() };
         let key = family_key(&family.source, &family.family);
-        let installed = self.installed_by_name.get(&family.family.to_lowercase()).and_then(|f| regular(f)).cloned();
+        let own: Vec<FaceInfo> = self.own_faces(index, i).cloned().collect();
+        let installed = regular(&own).cloned();
         let previewed = self.previewed.get(&key).and_then(|f| regular(f)).cloned();
         let row = self.subset_row(index, i);
         let drawn = row.as_ref().is_some_and(|row| self.subsets.draws(index, row));
@@ -566,7 +575,11 @@ impl FontsPanel {
         } else if installed.is_some() {
             CardState::Installed
         } else {
-            CardState::Offer { preview: !drawn && !self.previewed.contains_key(&key), destinations: self.installer.available_to_all_supported() }
+            CardState::Offer {
+                preview: !drawn && !self.previewed.contains_key(&key),
+                destinations: self.installer.available_to_all_supported(),
+                installed_from: self.installed_from(index, i),
+            }
         };
         let (source, curated) = source_label(index, family);
         let meta = [texts.styles(style_count(family)), category_label(texts.panel, family), source.to_owned()].join(" · ");

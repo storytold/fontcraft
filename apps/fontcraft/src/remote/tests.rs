@@ -910,3 +910,83 @@ fn a_family_installed_from_another_collection_with_the_same_postscript_names_is_
     // Google Fonts' Hack is the one installed: its own sheet warns of nothing.
     assert!(!rig.present("Also installed from Google Fonts"));
 }
+
+#[test]
+fn installing_a_family_installed_from_another_collection_asks_and_replace_leaves_one_installed() {
+    let root = root("replace");
+    std::fs::create_dir_all(root.join("usr/share/fonts")).unwrap();
+    // Google Fonts' Hack, installed in the store by an earlier run.
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(store_dir.join("hack")).unwrap();
+    std::fs::write(store_dir.join("hack/Hack-Regular.ttf"), epaint_default_fonts::HACK_REGULAR).unwrap();
+    let index = two_source_index();
+    let craft = index.families().iter().position(|f| f.source == "artcraft-fonts").unwrap();
+    let files = HashMap::from([(HACK.to_owned(), epaint_default_fonts::HACK_REGULAR.to_vec())]);
+    let store = Arc::new(FakeStore::new(store_dir, files));
+    let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(index)));
+    let mut rig = show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
+    rig.allow();
+    let hack_faces = |rig: &Rig| rig.panel.borrow().installed().iter().filter(|f| f.name == "Hack").map(|f| f.faces.len()).sum::<usize>();
+    assert_eq!(hack_faces(&rig), 1);
+
+    // The Craft Fonts card isn't installed: it names where its name was installed from, and offers Install.
+    assert!(rig.present("Installed from Google Fonts"), "the card names the other collection");
+    rig.panel.borrow_mut().detail = Some(Detail::Family(craft));
+    rig.fx.settle();
+    assert!(rig.present("Installed from Google Fonts"), "the sheet names the other collection");
+
+    rig.click("Install all");
+    assert!(rig.present("Replace Hack?"));
+    assert!(rig.present("Hack is already installed from Google Fonts. Replace it with the Craft Fonts version?"));
+    rig.key(Key::Escape);
+    assert!(!rig.present("Replace Hack?"), "Escape cancels");
+    // The start-up copy of Google Fonts' Hack into the OS user font folder is all the store was asked to do.
+    let installs_or_removals = |calls: Vec<Call>| calls.into_iter().filter(|c| matches!(c, Call::Install(_) | Call::Remove(_))).count();
+    assert_eq!(installs_or_removals(rig.store.calls()), 0, "a cancelled replacement changes nothing: {:?}", rig.store.calls());
+
+    rig.click("Install all");
+    rig.click("Replace");
+    let calls: Vec<Call> = rig.store.calls().into_iter().filter(|c| matches!(c, Call::Install(_) | Call::Remove(_))).collect();
+    assert_eq!(calls, [Call::Remove("Hack".into()), Call::Install("Hack".into())], "the other collection's family goes first");
+    rig.fx.settle();
+    assert_eq!(hack_faces(&rig), 1, "one Hack is installed after the replacement");
+}
+
+/// One family, `name`, from Google Fonts, whose file is Hack's under the PostScript name Hack-Regular.
+fn renamed_hack_index(name: &str) -> Index {
+    let file = format!(
+        r#"{{"path":"{HACK}","size":{},"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":["Hack-Regular"]}}"#,
+        epaint_default_fonts::HACK_REGULAR.len(),
+        "0a".repeat(32)
+    );
+    let json = format!(
+        r#"{{"schema":1,"version":"1.0","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://cdn.jsdelivr.net/gh/google/fonts@45e3d5269e4a17d823f6d84470bc084dc5ae46f6/","fallback_base_url":"https://raw.githubusercontent.com/google/fonts/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/",
+        "languages":[],"scripts":[{{"id":"Latn","name":"Latin"}}],
+        "families":[{{"family":"{name}","categories":["MONOSPACE"],"languages":[],"scripts":["Latn"],"license":"OFL","files":[{file}]}}]}}"#
+    );
+    Index::from_json(json.as_bytes()).unwrap()
+}
+
+#[test]
+fn installing_a_family_whose_postscript_name_a_system_font_has_is_refused() {
+    let root = root("refuse-system");
+    let system = root.join("usr/share/fonts");
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(system.join("Hack-Regular.ttf"), epaint_default_fonts::HACK_REGULAR).unwrap();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let files = HashMap::from([(HACK.to_owned(), epaint_default_fonts::HACK_REGULAR.to_vec())]);
+    let store = Arc::new(FakeStore::new(store_dir, files));
+    let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(renamed_hack_index("Mono Code"))));
+    let mut rig = show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
+    rig.allow();
+
+    rig.click("Install");
+    assert!(rig.present("Can't install Mono Code"));
+    assert!(rig.present(
+        "Hack is installed on this system outside the font store, so it can't be replaced from here. Remove it with your system's font tools, then install again."
+    ));
+    rig.click("OK");
+    assert!(!rig.present("Can't install Mono Code"));
+    assert!(rig.store.calls().is_empty(), "nothing is installed or removed");
+}

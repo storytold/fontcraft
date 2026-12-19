@@ -28,6 +28,7 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 
 use crate::remote::browse::{FontsBrowseWords, Texts};
+use crate::remote::clash::{Clash, own_faces};
 use crate::remote::details::DetailsSheet;
 use crate::remote::i18n::LANGUAGES;
 use crate::remote::jobs::{self, Finished, Jobs, Kind, Request};
@@ -213,12 +214,33 @@ pub(crate) enum Pending {
     /// One file of a family, by its path in the index.
     InstallFile(usize, String),
     Preview(usize),
+    /// An install that first removes these families of other collections from the font store.
+    Replace(Box<Pending>, Vec<RemoveRequest>),
 }
 
 impl Pending {
     pub(crate) fn family(&self) -> usize {
         match self {
             Pending::Install(i, _) | Pending::InstallFile(i, _) | Pending::Preview(i) => *i,
+            Pending::Replace(install, _) => install.family(),
+        }
+    }
+
+    /// What is downloaded: the install of a replacement.
+    fn download(&self) -> &Pending {
+        match self {
+            Pending::Replace(install, _) => install.download(),
+            _ => self,
+        }
+    }
+
+    /// The job that runs it.
+    fn request(self, index: Arc<Index>) -> Request {
+        match self {
+            Pending::Install(i, share) => Request::Install(index, i, share),
+            Pending::InstallFile(i, path) => Request::InstallFile(index, i, path),
+            Pending::Preview(i) => Request::Preview(index, i),
+            Pending::Replace(install, removals) => Request::Replace(removals, Box::new(install.request(index))),
         }
     }
 }
@@ -306,6 +328,8 @@ pub struct FontsPanel {
     pub(crate) installed_by_name: HashMap<String, Vec<FaceInfo>>,
     /// Faces installed in the font store by lower-case PostScript name, every source together.
     pub(crate) store_by_postscript: HashMap<String, Vec<FaceInfo>>,
+    /// Faces installed outside the font store by lower-case PostScript name.
+    pub(crate) outside_by_postscript: HashMap<String, Vec<FaceInfo>>,
     installed_generation: Option<u64>,
     pub(crate) installed_text: String,
     pub(crate) origin: Origin,
@@ -323,6 +347,8 @@ pub struct FontsPanel {
     pub(crate) legal: LegalTexts,
     pub(crate) jobs: Jobs,
     pub(crate) asking: Option<Pending>,
+    /// An install that met an installed font of its name, waiting for the user's answer.
+    pub(crate) clash: Option<Clash>,
     /// By lower-case family name.
     pub(crate) failed: HashMap<String, Failure>,
     /// The last problem that belongs to no family.
@@ -417,6 +443,7 @@ impl FontsPanel {
             installed: Vec::new(),
             installed_by_name: HashMap::new(),
             store_by_postscript: HashMap::new(),
+            outside_by_postscript: HashMap::new(),
             installed_generation: None,
             installed_text: String::new(),
             origin: Origin::All,
@@ -429,6 +456,7 @@ impl FontsPanel {
             legal: LegalTexts::new(),
             jobs: Jobs::new(),
             asking: None,
+            clash: None,
             failed: HashMap::new(),
             notice: None,
             not_copied: HashMap::new(),
@@ -465,6 +493,7 @@ impl FontsPanel {
         self.results_for = None;
         self.detail = None;
         self.asking = None;
+        self.clash = None;
         if let Ok(c) = &self.catalogue
             && self.source.as_ref().is_some_and(|s| c.index.source(s).is_none())
         {
@@ -724,7 +753,9 @@ impl FontsPanel {
                             c.index.families().iter().position(|f| f.source == job.source && f.family.eq_ignore_ascii_case(&job.family))
                         });
                     let retry = position.and_then(|i| match job.kind {
-                        Kind::Install => Some(job.file.clone().map_or(Pending::Install(i, job.share), |path| Pending::InstallFile(i, path))),
+                        Kind::Install | Kind::Replace => {
+                            Some(job.file.clone().map_or(Pending::Install(i, job.share), |path| Pending::InstallFile(i, path)))
+                        }
                         Kind::Preview => Some(Pending::Preview(i)),
                         Kind::Remove | Kind::SystemFonts => None,
                     });
@@ -791,9 +822,11 @@ impl FontsPanel {
             self.installed_by_name.entry(family.name.to_lowercase()).or_default().extend(family.faces.iter().cloned());
         }
         self.store_by_postscript.clear();
-        for face in faces.iter().filter(|f| f.source == Source::Store) {
+        self.outside_by_postscript.clear();
+        for face in faces.iter() {
             if let Some(name) = &face.postscript_name {
-                self.store_by_postscript.entry(name.to_lowercase()).or_default().push(face.clone());
+                let by_postscript = if face.source == Source::Store { &mut self.store_by_postscript } else { &mut self.outside_by_postscript };
+                by_postscript.entry(name.to_lowercase()).or_default().push(face.clone());
             }
         }
     }
@@ -805,7 +838,8 @@ impl FontsPanel {
             return;
         }
         let from = |i: usize, source: &Option<String>| source.as_ref().is_none_or(|s| c.index.families().get(i).is_some_and(|f| &f.source == s));
-        let installed = |i: usize| c.index.families().get(i).is_some_and(|f| self.installed_by_name.contains_key(&f.family.to_lowercase()));
+        let by_name = &self.installed_by_name;
+        let installed = |i: usize| own_faces(by_name, &c.index, i).next().is_some();
         let shows = |show: ShowFilter, i: usize| match show {
             ShowFilter::All => true,
             ShowFilter::Installed => installed(i),
@@ -877,8 +911,18 @@ impl FontsPanel {
         }
     }
 
-    /// Runs `pending` if downloads are allowed, or asks first.
+    /// Runs `pending` if downloads are allowed, or asks first. An install that meets an installed font of its name asks
+    /// whether to replace it first ([`FontsPanel::clash`]).
     pub(crate) fn ask(&mut self, host: Option<&Arc<Host>>, pending: Pending) {
+        if let Some(clash) = self.clash(&pending) {
+            self.clash = Some(clash);
+            return;
+        }
+        self.ask_unchecked(host, pending);
+    }
+
+    /// [`FontsPanel::ask`] without looking for installed fonts of the name.
+    pub(crate) fn ask_unchecked(&mut self, host: Option<&Arc<Host>>, pending: Pending) {
         if self.allowed() {
             self.download(host, pending);
         } else {
@@ -895,11 +939,7 @@ impl FontsPanel {
         if let Some(f) = index.families().get(pending.family()) {
             self.failed.remove(&family_key(&f.source, &f.family));
         }
-        let request = match pending {
-            Pending::Install(i, share) => Request::Install(index, i, share),
-            Pending::InstallFile(i, path) => Request::InstallFile(index, i, path),
-            Pending::Preview(i) => Request::Preview(index, i),
-        };
+        let request = pending.request(index);
         self.jobs.start(host, Arc::clone(&self.installer), Arc::clone(&self.catalog), request);
     }
 
@@ -924,6 +964,7 @@ impl FontsPanel {
     /// the user added, the server the file comes from.
     fn consent_text(&self, pending: &Pending, words: &FontsPanelWords, units: &craft::ui::runtime::env::Units) -> Option<(String, String)> {
         let Ok(c) = &self.catalogue else { return None };
+        let pending = pending.download();
         let family = c.index.families().get(pending.family())?;
         let file = match pending {
             Pending::InstallFile(_, path) => family.files.iter().find(|f| &f.path == path),
@@ -1035,6 +1076,7 @@ impl<'a> FontsPanelView<'a> {
         if let Some(seconds) = panel.subsets.next_wake() {
             craft::ui::runtime::frame::request_repaint_after(ui.ctx(), seconds);
         }
+        panel.clash_prompt(ui, &env, host.as_ref());
         panel.consent_prompt(ui, &env, &words, host.as_ref());
         panel.save_settings(host.as_ref());
         FontsPanelOutput { response: shown.output }

@@ -47,6 +47,8 @@ pub enum CardState {
         preview: bool,
         /// Whether Install's menu offers installing for all apps or for Craft apps only.
         destinations: bool,
+        /// The collection a family of the same name was installed from; installing replaces it.
+        installed_from: Option<String>,
     },
 }
 
@@ -77,6 +79,7 @@ enum End {
     Failed,
     Retry,
     Installed,
+    InstalledFrom,
     Preview,
     Install,
     InstallMenu,
@@ -136,6 +139,10 @@ macro_rules! with_end {
             }
             End::Installed => {
                 let $c = Badge::new($words.installed.clone()).variant(Variant::look(Emphasis::Soft, Tone::Good));
+                $body
+            }
+            End::InstalledFrom => {
+                let $c = Badge::new(Label::from($card.installed_from(&$words))).variant(Variant::look(Emphasis::Soft, Tone::Neutral));
                 $body
             }
             End::Preview => {
@@ -260,10 +267,19 @@ impl FamilyCard {
         }
     }
 
+    /// "Installed from" the collection a family of the same name was installed from.
+    fn installed_from(&self, words: &FontsBrowseWords) -> String {
+        match &self.data.state {
+            CardState::Offer { installed_from: Some(source), .. } => words.installed_from.fill(&[("source", source)]),
+            _ => String::new(),
+        }
+    }
+
     fn running_text(&self, words: &FontsBrowseWords) -> String {
         let CardState::Running(kind, fraction) = &self.data.state else { return String::new() };
         let what = match kind {
             Kind::Install => words.installing.as_str(),
+            Kind::Replace => words.replacing.as_str(),
             Kind::Remove => words.removing.as_str(),
             Kind::Preview => words.downloading.as_str(),
             Kind::SystemFonts => words.updating_system_fonts.as_str(),
@@ -280,6 +296,7 @@ impl FamilyCard {
             CardState::Failed(kind, error, _) => {
                 let what = match kind {
                     Kind::Install => &words.failed_install,
+                    Kind::Replace => &words.failed_replace,
                     Kind::Remove => &words.failed_remove,
                     Kind::Preview => &words.failed_download,
                     Kind::SystemFonts => &words.failed_system_fonts,
@@ -308,7 +325,10 @@ impl FamilyCard {
             CardState::Installed => ends.push(End::Installed),
             CardState::Removable => ends.push(End::Remove),
             CardState::System => {}
-            CardState::Offer { preview, destinations } => {
+            CardState::Offer { preview, destinations, installed_from } => {
+                if installed_from.is_some() {
+                    ends.push(End::InstalledFrom);
+                }
                 if *preview {
                     ends.push(End::Preview);
                 }

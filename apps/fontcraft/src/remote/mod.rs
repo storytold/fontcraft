@@ -5,6 +5,7 @@ mod i18n;
 
 pub(crate) mod app;
 pub(crate) mod browse;
+pub(crate) mod clash;
 pub(crate) mod details;
 pub(crate) mod faces;
 pub(crate) mod jobs;

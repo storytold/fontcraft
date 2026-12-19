@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft::host::{Host, Wake};
 
 use craft::font_manager::Catalog;
-use craft::font_manager::index::Index;
+use craft::font_manager::index::{Family, Index};
 use craft::font_manager::store::{Conflict, Downloaded, Installer, MadeAvailable, Progress, RemoveRequest, StoreError};
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -35,6 +35,8 @@ struct Queue {
 pub enum Kind {
     /// Installs a family or one of its files.
     Install,
+    /// Removes families of the same name from other collections, then installs.
+    Replace,
     /// Removes installed files.
     Remove,
     /// Downloads a family for preview only.
@@ -99,6 +101,9 @@ pub enum Request {
     InstallFile(Arc<Index>, usize, String),
     /// Installed files to remove.
     Remove(RemoveRequest),
+    /// Removes these families of other collections whole, then runs the install (an `Install` or `InstallFile`).
+    /// Either step's failure is the job's.
+    Replace(Vec<RemoveRequest>, Box<Request>),
     /// A family of the index, by position.
     Preview(Arc<Index>, usize),
     /// Records a store family's choice, by name and store files, then copies it into the OS user font folder (`true`)
@@ -147,30 +152,17 @@ impl Jobs {
         self.running.values().find(|r| r.family.eq_ignore_ascii_case(family) && (source.is_empty() || r.source.is_empty() || r.source == source))
     }
 
-    /// Runs `request` through `installer`, then rescans `catalog` after an install or removal. An install also records
+    /// The jobs that have not ended, queued ones included.
+    pub fn unfinished(&self) -> impl Iterator<Item = &Running> {
+        self.running.values()
+    }
+
+    /// Runs `request` through `installer`, then rescans `catalog` after an install, removal or replacement. An install also records
     /// the family's choice and copies it into the OS user font folder when that is the choice.
     pub fn start(&mut self, host: Option<&Arc<Host>>, installer: Arc<dyn Installer>, catalog: Arc<Catalog>, request: Request) {
         let id = self.next;
         self.next += 1;
-        let share = if let Request::Install(_, _, share) = &request { *share } else { None };
-        let (source, family, kind, file, total) = match &request {
-            Request::Install(index, i, _) | Request::Preview(index, i) => {
-                let Some(f) = index.families().get(*i) else { return };
-                let kind = if matches!(request, Request::Install(..)) { Kind::Install } else { Kind::Preview };
-                (f.source.clone(), f.family.clone(), kind, None, f.size())
-            }
-            Request::InstallFile(index, i, path) => {
-                let Some(f) = index.families().get(*i) else { return };
-                let size = f.files.iter().find(|x| &x.path == path).map_or(0, |x| x.size);
-                (f.source.clone(), f.family.clone(), Kind::Install, Some(path.clone()), size)
-            }
-            Request::Remove(r) => {
-                let file = if r.whole { None } else { r.files.first().map(|p| p.display().to_string()) };
-                (String::new(), r.family.clone(), Kind::Remove, file, 0)
-            }
-            Request::AvailableToAll(family, ..) => (String::new(), family.clone(), Kind::SystemFonts, None, 0),
-            Request::ShareAtStart => (String::new(), String::new(), Kind::SystemFonts, None, 0),
-        };
+        let Some((source, family, kind, file, total, share)) = describe(&request) else { return };
         self.running.insert(id, Running { source, family, kind, file, share, progress: Progress::new(0, total) });
         let tx = self.tx.clone();
         let wake = self.waker();
@@ -179,31 +171,24 @@ impl Jobs {
                 let _ = tx.send(Msg::Progress(id, p));
                 wake.wake();
             };
-            let family = |index: &Index, i: usize| index.families().get(i).cloned().ok_or_else(|| StoreError::new("no such family"));
-            let copy = |name: &str, share: Option<bool>| {
-                if !installer.available_to_all_supported() {
-                    return Ok(Finished::Installed(None));
-                }
-                let share = share.unwrap_or_else(|| installer.shares(name, &[]));
-                installer.set_available_to_all_choice(name, &[], share)?;
-                Ok(Finished::Installed(share.then(|| installer.make_available(name, &[]))))
-            };
+            let replacing = matches!(request, Request::Replace(..));
             let result = match request {
-                Request::Install(index, i, share) => {
-                    family(&index, i).and_then(|f| installer.install(&index, &f, &mut progress).and_then(|()| copy(&f.family, share)))
-                }
-                Request::InstallFile(index, i, path) => {
-                    family(&index, i).and_then(|f| installer.install_file(&index, &f, &path, &mut progress).and_then(|()| copy(&f.family, None)))
+                Request::Install(..) | Request::InstallFile(..) => install(installer.as_ref(), request, &mut progress),
+                Request::Replace(removals, then) => {
+                    removals.iter().try_for_each(|removal| installer.remove(removal)).and_then(|()| install(installer.as_ref(), *then, &mut progress))
                 }
                 Request::Remove(r) => installer.remove(&r).map(|()| Finished::Removed),
-                Request::Preview(index, i) => family(&index, i).and_then(|f| installer.download(&index, &f, &mut progress)).map(Finished::Previewed),
+                Request::Preview(index, i) => {
+                    family_at(&index, i).and_then(|f| installer.download(&index, &f, &mut progress)).map(Finished::Previewed)
+                }
                 Request::AvailableToAll(name, files, on) => installer.set_available_to_all_choice(&name, &files, on).and_then(|()| {
                     if on { installer.make_available(&name, &files).map(Some) } else { installer.withdraw(&name, &files).map(|_| None) }
                         .map(Finished::Switched)
                 }),
                 Request::ShareAtStart => share_at_start(installer.as_ref()).map(Finished::SharedAtStart),
             };
-            if matches!(result, Ok(Finished::Installed(_) | Finished::Removed)) {
+            // A replacement whose install failed may have removed the other family.
+            if replacing || matches!(result, Ok(Finished::Installed(_) | Finished::Removed)) {
                 catalog.rescan();
             }
             let _ = tx.send(Msg::Done(id, result));
@@ -255,6 +240,64 @@ impl Jobs {
             }
         }
         done
+    }
+}
+
+/// What a job's [`Running`] says of `request`: its family's source and name, what it does, the one file it is for,
+/// the bytes it downloads and an install's choice of the OS user font folder. `None` for a family the index lacks.
+type Described = (String, String, Kind, Option<String>, u64, Option<bool>);
+
+fn describe(request: &Request) -> Option<Described> {
+    Some(match request {
+        Request::Install(index, i, share) => {
+            let f = index.families().get(*i)?;
+            (f.source.clone(), f.family.clone(), Kind::Install, None, f.size(), *share)
+        }
+        Request::Preview(index, i) => {
+            let f = index.families().get(*i)?;
+            (f.source.clone(), f.family.clone(), Kind::Preview, None, f.size(), None)
+        }
+        Request::InstallFile(index, i, path) => {
+            let f = index.families().get(*i)?;
+            let size = f.files.iter().find(|x| &x.path == path).map_or(0, |x| x.size);
+            (f.source.clone(), f.family.clone(), Kind::Install, Some(path.clone()), size, None)
+        }
+        Request::Replace(_, then) => {
+            let (source, family, _, file, total, share) = describe(then)?;
+            (source, family, Kind::Replace, file, total, share)
+        }
+        Request::Remove(r) => {
+            let file = if r.whole { None } else { r.files.first().map(|p| p.display().to_string()) };
+            (String::new(), r.family.clone(), Kind::Remove, file, 0, None)
+        }
+        Request::AvailableToAll(family, ..) => (String::new(), family.clone(), Kind::SystemFonts, None, 0, None),
+        Request::ShareAtStart => (String::new(), String::new(), Kind::SystemFonts, None, 0, None),
+    })
+}
+
+fn family_at(index: &Index, i: usize) -> Result<Family, StoreError> {
+    index.families().get(i).cloned().ok_or_else(|| StoreError::new("no such family"))
+}
+
+/// Runs an `Install` or `InstallFile` request: installs, records the family's choice and copies it into the OS user
+/// font folder when that is the choice.
+fn install(installer: &dyn Installer, request: Request, progress: &mut dyn FnMut(Progress)) -> Result<Finished, StoreError> {
+    let copy = |name: &str, share: Option<bool>| {
+        if !installer.available_to_all_supported() {
+            return Ok(Finished::Installed(None));
+        }
+        let share = share.unwrap_or_else(|| installer.shares(name, &[]));
+        installer.set_available_to_all_choice(name, &[], share)?;
+        Ok(Finished::Installed(share.then(|| installer.make_available(name, &[]))))
+    };
+    match request {
+        Request::Install(index, i, share) => {
+            family_at(&index, i).and_then(|f| installer.install(&index, &f, progress).and_then(|()| copy(&f.family, share)))
+        }
+        Request::InstallFile(index, i, path) => {
+            family_at(&index, i).and_then(|f| installer.install_file(&index, &f, &path, progress).and_then(|()| copy(&f.family, None)))
+        }
+        _ => Err(StoreError::new("not an install")),
     }
 }
 
