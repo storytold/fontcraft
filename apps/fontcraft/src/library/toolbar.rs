@@ -296,7 +296,7 @@ fn status(library: &mut Library, words: &LibraryWords, format: &Format) -> Statu
         (None, Some(p)) => {
             let (done, total) = (format.integer(p.done as u64), format.integer(p.total as u64));
             let text = words.reading.fill(&[("done", &done), ("total", &total)]).to_string();
-            (text, (p.total > 0).then(|| p.done as f32 / p.total as f32))
+            (text, (p.total > 0).then_some(p.done as f32 / p.total as f32))
         }
         (None, None) if rescanning => (words.rescanning.as_str().to_owned(), None),
         (None, None) => (counts(library, words, format), None),

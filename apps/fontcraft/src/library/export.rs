@@ -609,7 +609,7 @@ pub(super) fn progress(library: &Library, words: &LibraryWords, format: &Format)
     let running = library.exports.running.as_ref()?;
     let (done, total) = (running.done.load(Ordering::Relaxed), running.total.load(Ordering::Relaxed));
     let text = words.export_progress.fill(&[("done", &format.integer(done as u64)), ("total", &format.integer(total as u64))]);
-    Some((text, (total > 0).then(|| done as f32 / total as f32)))
+    Some((text, (total > 0).then_some(done as f32 / total as f32)))
 }
 
 /// What `outcome` says, and its problems as lines.

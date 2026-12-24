@@ -509,7 +509,7 @@ fn stroke_ratio(boxes: &[Box2]) -> Option<f32> {
     let clearances = [inner[0] - outer[0], outer[2] - inner[2], inner[1] - outer[1], outer[3] - inner[3]];
     let thin = clearances.iter().copied().fold(f32::INFINITY, f32::min);
     let thick = clearances.iter().copied().fold(0.0, f32::max);
-    (thin > 0.0).then(|| thick / thin)
+    (thin > 0.0).then_some(thick / thin)
 }
 
 /// The contrast a PANOSE contrast digit states for a Latin text face: 2 to 4 low, 5 to 7 medium, 8 and 9 high,
