@@ -2223,7 +2223,7 @@ fn integrity(ledger: &Ledger, c: &mut Candidate, checked: &mut Vec<(String, Chec
     if let Some(check) = &c.entry.check {
         return Ok(check.clone());
     }
-    let data = std::fs::read(&c.entry.key.path).map_err(|e| format!("the file can't be read: {e}"))?;
+    let data = craft_font_library::read_font_file(&c.entry.key.path).map_err(|e| format!("the file can't be read: {e}"))?;
     let sha256 = sha256_bytes(&data);
     let cached = ledger.check(&sha256).or_else(|| checked.iter().find(|(s, _)| *s == sha256).map(|(_, check)| check)).cloned();
     let check = match cached {

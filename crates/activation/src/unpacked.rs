@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use craft_font_library::{WebFont, plain_extension, unpack};
+use craft_font_library::{WebFont, plain_extension, read_font_file, unpack};
 
 use crate::backend::{FileJob, OsError};
 use crate::journal::sha256_bytes;
@@ -21,7 +21,7 @@ pub(crate) fn os_job(dir: &Path, job: &FileJob) -> Result<FileJob, OsError> {
     if WebFont::of_file(&job.path).is_none() {
         return Ok(job.clone());
     }
-    let data = std::fs::read(&job.path).map_err(|e| OsError::Failed(format!("the file can't be read: {e}")))?;
+    let data = read_font_file(&job.path).map_err(|e| OsError::Failed(format!("the file can't be read: {e}")))?;
     if sha256_bytes(&data) != job.sha256 {
         return Err(OsError::Failed("the file changed while it was being activated".into()));
     }

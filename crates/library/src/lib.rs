@@ -38,4 +38,4 @@ pub use service::{LibraryService, Options, Progress, Status, Wake};
 pub use snapshot::{ClassHints, CopyChoices, Family, Grouping, Installed, Replaced, Snapshot};
 pub use traits::{Category, Class, Look, Measure, Traits, analyze, family_category, family_look, family_primary_script, family_tags, tag_names};
 pub use watch::WatchMode;
-pub use webfont::{WebFont, font_bytes, plain_extension, unpack};
+pub use webfont::{MAX_FONT_FILE, WebFont, font_bytes, plain_extension, read_font_file, unpack};
