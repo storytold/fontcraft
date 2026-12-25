@@ -139,6 +139,9 @@ pub enum LibraryCommand {
     /// Make the samples a step smaller.
     #[command(label = "Smaller", icon = "zoom_out", default = "Cmd+-")]
     ZoomOut,
+    /// Look for a newer version of the app.
+    #[command(modal = "in_dialogs", label = "Check for Updates…", icon = "refresh")]
+    CheckForUpdates,
     /// Show the About window.
     #[command(label = "About FontCraft", icon = "info")]
     About,
@@ -800,6 +803,7 @@ impl Library {
             }
             LibraryCommand::KeyboardShortcuts => self.ask(Action::Shortcuts),
             LibraryCommand::SearchGuide => self.ask(Action::SearchGuide),
+            LibraryCommand::CheckForUpdates => self.updates.check_now(),
             LibraryCommand::CopyCss => super::export::copy_css(self, source),
             LibraryCommand::ExportCollection => super::export::ask_folder(self, source, super::export::Kind::Files),
             LibraryCommand::ExportWebKit => super::export::ask_folder(self, source, super::export::Kind::WebKit),
@@ -817,7 +821,7 @@ impl Library {
             LibraryCommand::ShowDuplicateFiles => self.show_duplicates(),
             LibraryCommand::TickDuplicateCopies => {
                 let list = self.duplicates();
-                self.duplicates.ticked = super::duplicates::all_but_oldest(&list);
+                self.duplicates.ticked.set(super::duplicates::all_but_oldest(&list));
             }
             LibraryCommand::UntickDuplicateCopies => self.duplicates.ticked.clear(),
             LibraryCommand::DeleteDuplicateCopies => {

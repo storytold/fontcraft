@@ -266,6 +266,19 @@ pub struct Outcome {
     pub skipped: usize,
 }
 
+/// The least fonts whose activation or deactivation shows how far it has come: fewer are done
+/// before a bar could be read.
+const SHOWS_PROGRESS: usize = 10;
+
+/// Many fonts being activated or deactivated, for the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Underway {
+    /// They are being activated; else deactivated.
+    pub activate: bool,
+    /// How many are done, and of how many, once the system has answered for some.
+    pub counts: Option<(usize, usize)>,
+}
+
 /// The activation worker and what the window reads of it.
 pub struct Activation {
     service: ActivationService,
@@ -334,6 +347,22 @@ impl Activation {
         let done = batch.faces.iter().filter(|(face, file)| reached(*face, file.as_deref())).count();
         self.outcome = Some(Outcome { activate: batch.activate, done, skipped: batch.faces.len() - done });
         self.batch = None;
+    }
+
+    /// The activation or deactivation of many fonts that is under way. One that waits for an answer
+    /// of the user's is not.
+    pub fn underway(&self) -> Option<Underway> {
+        if !self.service.is_running() {
+            return None;
+        }
+        if let Some(step) = self.service.progress() {
+            let counts = (step.done > 0).then_some((step.done, step.total));
+            return (step.total >= SHOWS_PROGRESS).then_some(Underway { activate: step.activate, counts });
+        }
+        // Nothing is asked of the user before a deactivation, so its fonts wait for the worker alone.
+        let batch = self.batch.as_ref().filter(|batch| !batch.activate && batch.faces.len() >= SHOWS_PROGRESS)?;
+        let waits = batch.faces.iter().any(|(face, _)| *self.state.face(*face) == FaceState::Pending);
+        waits.then_some(Underway { activate: false, counts: None })
     }
 
     /// The summary of every family of the shown snapshot.

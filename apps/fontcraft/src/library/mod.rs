@@ -63,6 +63,7 @@ use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
 use craft::ui::runtime::open;
 
 use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
+use crate::updates::Updates;
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
@@ -265,6 +266,10 @@ pub struct Library {
     pub(crate) rescan_shown: Option<Instant>,
     /// Whether the start of the rescan the status bar shows was announced.
     pub(crate) rescan_said: bool,
+    /// Updates of the app.
+    pub(crate) updates: Updates,
+    /// Whether a screen reader heard that many fonts are being activated, or deactivated.
+    pub(crate) underway_said: Option<bool>,
     /// The activation worker and each family's activation summary.
     pub(crate) activation: activation::Activation,
     /// The fonts installed on the system, which the service lists beside the library's.
@@ -406,6 +411,8 @@ impl Library {
             focused: true,
             rescan_shown: None,
             rescan_said: false,
+            updates: Updates::default(),
+            underway_said: None,
             activation,
             installed,
             installed_files: None,
@@ -700,6 +707,8 @@ impl Library {
             trash::take_answer(self, &mut answer);
             activation_ui::take_many_answer(self, &mut answer);
         }
+        let about_shows = self.activation_ui.settings.shows_about();
+        self.updates.pump(&self.repaint, dialogs, about_shows, !self.exports.busy() && !self.printing.busy());
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);

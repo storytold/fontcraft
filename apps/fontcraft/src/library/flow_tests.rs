@@ -537,12 +537,37 @@ fn after_a_click_on_a_family_the_arrows_move_through_the_families_and_enter_and_
 
 /// `font` with one byte of its glyph data changed: a different face with the same names.
 fn edited(font: &[u8]) -> Vec<u8> {
+    edited_by(font, 1)
+}
+
+/// [`edited`], a different face for each `by`.
+fn edited_by(font: &[u8], by: u8) -> Vec<u8> {
+    with_table(font, b"glyf", |table| table[table.len() / 2] ^= by)
+}
+
+/// `Hack` under the name `name`, as long as its own.
+fn hack_named(name: &str) -> Vec<u8> {
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    assert_eq!(name.len(), 4, "the name takes the room of the font's own");
+    with_table(HACK_REGULAR, b"name", |table| {
+        for (from, to) in [(wide("Hack"), wide(name)), (b"Hack".to_vec(), name.as_bytes().to_vec())] {
+            for at in 0..=table.len() - from.len() {
+                if table[at..].starts_with(&from) {
+                    table[at..at + to.len()].copy_from_slice(&to);
+                }
+            }
+        }
+    })
+}
+
+/// `font` with its table `tag` changed by `change`.
+fn with_table(font: &[u8], tag: &[u8; 4], change: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
     let mut font = font.to_vec();
     let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"glyf").expect("a glyf table");
+    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == tag).expect("the table");
     let (offset, len) = (be32(&font, record + 8) as usize, be32(&font, record + 12) as usize);
-    font[offset + len / 2] ^= 1;
+    change(&mut font[offset..offset + len]);
     let mut table = font[offset..offset + len].to_vec();
     table.resize(len.next_multiple_of(4), 0);
     let sum = table.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(be32(w, 0)));
@@ -11604,4 +11629,130 @@ fn a_font_whose_folder_s_file_was_gone_is_not_mentioned_after_deactivate_all() {
     fx.settle();
     let held = shared.borrow();
     assert_eq!(held.as_ref().expect("open").problem(), None, "the later activation went well");
+}
+
+#[test]
+fn deactivating_many_fonts_says_so_in_the_status_bar_until_the_system_let_go_of_them() {
+    let (fonts, ledger) = (temp_folder("deactivate-many"), temp_folder("deactivate-many-ledger"));
+    for at in 10..22 {
+        std::fs::write(fonts.0.join(format!("H{at}.ttf")), hack_named(&format!("Hk{at}"))).expect("a font is written");
+    }
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let all: Vec<FamilyKey> = shared.borrow().as_ref().expect("open").snapshot.families.iter().map(|family| family.key.clone()).collect();
+    let change = |change| shared.borrow_mut().as_mut().expect("open").change_activation(&Target::Families(all.clone()), change);
+    change(super::activation::Change::Activate);
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
+    fx.settle();
+    assert_eq!(fake.registered().len(), all.len(), "every font is active");
+    let says = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.starts_with("Deactivating fonts"));
+    assert!(!says(&fx), "nothing is under way");
+
+    // The system is slow to let go of the fonts.
+    let gate = fake.hold();
+    change(super::activation::Change::Deactivate);
+    settle_until(&mut fx, says);
+    assert!(says(&fx), "the status bar says what goes on: {:?}", seen(&fx));
+    drop(gate);
+    settle_until(&mut fx, |fx| !says(fx));
+    assert!(!says(&fx), "it is over: {:?}", seen(&fx));
+    assert!(fake.registered().is_empty(), "every font is off");
+}
+
+#[test]
+fn a_long_duplicates_list_is_read_only_for_its_page_and_draws_only_what_is_in_view() {
+    let (fonts, ledger) = (temp_folder("duplicates-many"), temp_folder("duplicates-many-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let mut copies = Vec::new();
+    for by in 1..=60 {
+        let paths = ["A", "B"].map(|folder| fonts.0.join(folder).join(format!("Ubuntu{by:02}.ttf")));
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+            std::fs::write(path, edited_by(UBUNTU_LIGHT, by)).expect("a font is written");
+        }
+        copies.extend(paths);
+    }
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| copies.iter().all(|path| read_as_on_disk(library, path)));
+
+    open_settings_page(&mut fx, &shared, "Library");
+    assert!(!shared.borrow().as_ref().expect("open").duplicates.was_listed(), "another page leaves the duplicates unread");
+
+    settings_page(&mut fx, "Duplicates");
+    fx.settle();
+    let listed = shared.borrow_mut().as_mut().expect("open").duplicates().len();
+    assert_eq!(listed, 60, "each font is listed");
+    let painted = |fx: &Fixture| -> Vec<usize> {
+        let texts = fx.texts();
+        (0..copies.len()).filter(|&at| texts.iter().any(|text| text.text == copies[at].display().to_string())).collect()
+    };
+    let first = painted(&fx);
+    assert!(!first.is_empty() && first.len() < copies.len() / 2, "the rows in view are drawn: {first:?} of {}", copies.len());
+
+    // Tab goes through the copies in order, those never in view too.
+
+    let mut reached = std::collections::BTreeSet::new();
+    let mut left = 0;
+    while left < 12 && reached.len() < copies.len() {
+        fx.key(Key::Tab, Modifiers::NONE).settle();
+        let tree = fx.tree();
+        let path = tree.description_of(tree.focused_key()).unwrap_or_default();
+        let copy = copies.iter().position(|copy| copy.display().to_string() == path);
+        left = if copy.is_some_and(|at| reached.insert(at)) { 0 } else { left + 1 };
+    }
+    assert_eq!(reached.len(), copies.len(), "every copy is reached: {reached:?}");
+
+    let over = Room::Window.size() / 2.0;
+    for _ in 0..40 {
+        fx.frame(vec![pointer::moved(over.to_pos2()), pointer::wheel(-2000.0)]).settle();
+    }
+    let last = painted(&fx);
+    assert!(!last.is_empty() && last.iter().all(|at| !first.contains(at)), "the end of the list is reached: {last:?}");
+}
+
+/// The settings' About page with a newer version on offer, which the app can install itself when `installs`.
+fn about_with_an_update(what: &str, installs: bool) -> (Fixture, Shared, [TempFolder; 2]) {
+    use craft::update::release::Release;
+    use craft::update::updater::{ScreenCheck, Updater};
+
+    use crate::updates::Updates;
+
+    let folders = [temp_folder(what), temp_folder(&format!("{what}-ledger"))];
+    let (mut fx, shared) = open_library(&folders[0], &folders[1], &Arc::new(Fake::default()));
+    let release = Release {
+        tag: "v99.0.0".into(),
+        version: "99.0.0".parse().ok(),
+        name: "FontCraft v99.0.0".into(),
+        html_url: "https://github.com/storytold/fontcraft/releases/tag/v99.0.0".into(),
+        ..Release::default()
+    };
+    let updater = Updater::scripted_for_tests(Updates::app(), "0.0.1", ScreenCheck::available(release.clone(), installs));
+    shared.borrow_mut().as_mut().expect("open").updates = Updates::scripted(updater, &release, installs);
+    open_settings_page(&mut fx, &shared, "About");
+    (fx, shared, folders)
+}
+
+#[test]
+fn the_about_page_looks_for_an_update_and_installs_the_one_it_finds() {
+    let (mut fx, shared, _folders) = about_with_an_update("update", true);
+    assert!(!on_screen(&fx, "Update and Restart"), "nothing was looked for yet");
+    let check = fx.by_label("Check for Updates").unwrap_or_else(|| panic!("the page looks for updates: {:?}", seen(&fx)));
+    fx.click(&check).settle();
+    run_fired(&mut fx, &shared);
+    settle_until(&mut fx, |fx| on_screen(fx, "Update and Restart"));
+    assert!(fx.texts().iter().any(|painted| painted.text.contains("99.0.0")), "the new version is named: {:?}", seen(&fx));
+
+    shared.borrow_mut().as_mut().expect("open").updates.take(crate::updates::Offer::Install);
+    fx.settle();
+    let held = shared.borrow();
+    let updates = &held.as_ref().expect("open").updates;
+    assert!(updates.offer().is_none(), "the update installs, and is not offered again meanwhile");
+}
+
+#[test]
+fn a_copy_that_cannot_replace_itself_offers_the_download() {
+    let (mut fx, shared, _folders) = about_with_an_update("update-download", false);
+    shared.borrow_mut().as_mut().expect("open").updates.check_now();
+    settle_until(&mut fx, |fx| on_screen(fx, "Download"));
+    assert_eq!(shared.borrow().as_ref().expect("open").updates.offer(), Some(crate::updates::Offer::Download), "{:?}", seen(&fx));
 }
