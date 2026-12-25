@@ -2,9 +2,9 @@
 //! features keep their own sections in it through the Host (the Fonts panel's is `fonts_panel`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use craft::settings::paths::{self, Portable, Probe, Rule};
+use craft::settings::paths::{self, Portable, Probe, Resolved, Rule};
 use craft::settings::{Location, Settings, SettingsStore, SharedSettings};
 use craft_font_library::{Category, LookRange, Property, Sort, Source, Standing};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -790,25 +790,72 @@ pub fn open() -> SharedSettings<Prefs> {
 pub enum DataPlace {
     /// Nothing is read or written: the settings are isolated or in memory.
     Nowhere,
-    /// The library's data in this folder, the index cache in this file (or none).
-    At { library: PathBuf, cache: Option<PathBuf> },
+    /// In these folders and files.
+    At {
+        /// The folder of the library's data.
+        library: PathBuf,
+        /// The index cache's file.
+        cache: Option<PathBuf>,
+        /// The folder of the record of the activated fonts.
+        activation: Option<PathBuf>,
+        /// The settings folder of a portable copy, which keeps everything of its own in it: its
+        /// font store and themes too.
+        portable: Option<PathBuf>,
+    },
 }
 
-/// The library's data folder and index cache. A settings folder the user chose (the environment
-/// variable, a portable marker) holds the library's data too, so a portable or test profile
-/// keeps its own folders; otherwise it is the platform's data folder. The index cache is in the
-/// platform's cache folder. Isolated settings keep nothing.
+impl DataPlace {
+    /// The settings folder of a portable copy; `None` for any other.
+    pub fn portable(&self) -> Option<&Path> {
+        match self {
+            DataPlace::At { portable, .. } => portable.as_deref(),
+            DataPlace::Nowhere => None,
+        }
+    }
+}
+
+/// Where this copy keeps its data. A portable copy keeps all of it in its settings folder, beside
+/// the app. A settings folder named by the environment variable holds the library's data too, so
+/// a test profile keeps its own; the index cache and the record of the activated fonts, which are
+/// active for the user whatever the profile, stay in the platform's folders. Isolated settings
+/// keep nothing.
 pub fn data_place() -> DataPlace {
     let resolved = paths::resolve(SETTINGS_ID, &Portable::DEFAULT, &Location::Auto, &Probe::default());
-    let cache = paths::cache_dir(SETTINGS_ID).map(|dir| dir.join("library-index.v1.bin"));
+    place_of(resolved, paths::data_dir(SETTINGS_ID), paths::cache_dir(SETTINGS_ID))
+}
+
+/// [`data_place`] for the settings folder `resolved` and the platform's `data` and `cache` folders.
+fn place_of(resolved: Resolved, data: Option<PathBuf>, cache: Option<PathBuf>) -> DataPlace {
+    const CACHE: &str = "library-index.v1.bin";
+    const LIBRARY: &str = "library";
+    let cache = cache.map(|dir| dir.join(CACHE));
+    let activation = data.as_ref().map(|dir| dir.join(craft_font_activation::FOLDER));
     match (resolved.rule, resolved.dir) {
         (Rule::Isolated(_) | Rule::Memory, _) => DataPlace::Nowhere,
-        (Rule::Override | Rule::EnvVar(_) | Rule::Portable, Some(dir)) => DataPlace::At { library: dir.join("library"), cache },
-        _ => match paths::data_dir(SETTINGS_ID) {
-            Some(dir) => DataPlace::At { library: dir.join("library"), cache },
+        (Rule::Portable, Some(dir)) => DataPlace::At {
+            library: dir.join(LIBRARY),
+            cache: Some(dir.join(CACHE)),
+            activation: Some(dir.join(craft_font_activation::FOLDER).join(this_account())),
+            portable: Some(dir),
+        },
+        (Rule::Override | Rule::EnvVar(_), Some(dir)) => DataPlace::At { library: dir.join(LIBRARY), cache, activation, portable: None },
+        _ => match data {
+            Some(dir) => DataPlace::At { library: dir.join(LIBRARY), cache, activation, portable: None },
             None => DataPlace::Nowhere,
         },
     }
+}
+
+/// A folder name for this user on this computer. Fonts are activated for one user of one computer,
+/// so a portable copy carried to another one starts there with none, and still knows its own when
+/// it is back.
+fn this_account() -> String {
+    let named = |names: [&str; 2]| names.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    let parts: Vec<String> = [named(["COMPUTERNAME", "HOSTNAME"]), named(["USERNAME", "USER"])].into_iter().flatten().collect();
+    if parts.is_empty() {
+        return "this-computer".to_owned();
+    }
+    parts.join("-").chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
 // Task empty.
@@ -930,6 +977,26 @@ pub enum InLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_portable_copy_keeps_everything_of_its_own_in_its_folder_and_an_installed_one_nothing_there() {
+        let (own, data, cache) = (Path::new("stick").join("config"), PathBuf::from("data"), PathBuf::from("cache"));
+        let place = |rule| place_of(Resolved { dir: Some(own.clone()), rule, warning: None }, Some(data.clone()), Some(cache.clone()));
+        let kept = |place: &DataPlace| {
+            let DataPlace::At { library, cache, activation, .. } = place else { panic!("the data is kept") };
+            vec![library.clone(), cache.clone().expect("a cache"), activation.clone().expect("a record")]
+        };
+        let portable = place(Rule::Portable);
+        let store = crate::fonts::environment(&portable).font_store.expect("a font store of its own");
+        for path in kept(&portable).into_iter().chain([store]) {
+            assert!(path.starts_with(&own), "{} is in the copy's folder", path.display());
+        }
+        let installed = place(Rule::Platform);
+        assert_eq!(installed.portable(), None);
+        for path in kept(&installed) {
+            assert!(path.starts_with(&data) || path.starts_with(&cache), "{} is in the user's folders", path.display());
+        }
+    }
 
     #[test]
     fn a_saved_waterfall_or_tester_tab_opens_the_test_tab() {

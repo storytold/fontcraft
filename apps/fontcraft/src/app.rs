@@ -100,7 +100,7 @@ impl FontCraft {
         let language = host.language_code().to_owned();
         let direction = parts.direction(lang);
         install_interface_fonts(ctx, &language, CRAFT_FONTS);
-        let fonts = FontsView::new(ctx, &language);
+        let fonts = FontsView::new(ctx, &language, &prefs::data_place());
         let mut library = Library::new(ctx, &language, settings.clone());
         library.set_collections(fonts.collections());
         library.set_class_hints(fonts.class_hints());
@@ -113,7 +113,7 @@ impl FontCraft {
             parts,
             language: chosen,
             settings,
-            look: SuiteLook::open(ctx),
+            look: SuiteLook::open(ctx, &prefs::data_place()),
             direction,
             panels,
             views: Views { fonts, library },

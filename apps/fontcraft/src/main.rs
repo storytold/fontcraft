@@ -64,9 +64,9 @@ fn main() -> ExitCode {
 fn deactivate_all() -> ExitCode {
     let (data, library_data) = match prefs::data_place() {
         prefs::DataPlace::Nowhere => (None, None),
-        prefs::DataPlace::At { library, .. } => (craft::settings::paths::data_dir(prefs::SETTINGS_ID), Some(library)),
+        prefs::DataPlace::At { library, activation, .. } => (activation, Some(library)),
     };
-    match data.map(|d| d.join(craft_font_activation::FOLDER)).filter(|d| d.is_dir()) {
+    match data.filter(|d| d.is_dir()) {
         None => println!("fontcraft: no fonts are active"),
         Some(dir) => match craft_font_activation::deactivate_everything(dir, &*craft_font_activation::for_this_system()) {
             Ok(files) => println!("fontcraft: deactivated every font ({files} files)"),

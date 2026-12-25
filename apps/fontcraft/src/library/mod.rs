@@ -319,7 +319,7 @@ impl Library {
         let setup = activation::Setup::for_app(&place);
         let (marks, cache, record, imports) = match place {
             DataPlace::Nowhere => (MarksStore::in_memory(), None, None, None),
-            DataPlace::At { library, cache } => {
+            DataPlace::At { library, cache, .. } => {
                 // Beside the library's own data, in the app's data folder.
                 let imports = library.parent().map(|dir| dir.join(import::DEFAULT_FOLDER));
                 (MarksStore::open(library.clone()), cache, Some(library.join(trash::RECORD_FILE)), imports)

@@ -7,11 +7,13 @@ use std::sync::{Arc, LazyLock};
 
 use craft::egui::Context;
 use craft::theme::{AppDefaults, AppId, AppSizes, ColorToken, ComponentSet, ModeChoice, Rgba, Size, ThemeDef, ThemeId, ThemePair, builtins};
-use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, SuiteView, Target};
+use craft::theme_store::{AppearanceAction, AppearanceDraft, SUITE_DIR_ENV, SelectionChange, SuiteClient, SuiteDir, SuiteView, SuiteWatch, Target};
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::shell::SuiteFollow;
 use craft::ui::style::ScrollBarRest;
+
+use crate::prefs::DataPlace;
 
 /// The theme the window shows while nobody chose one: Graphite, a quiet neutral theme for a
 /// designer's tool.
@@ -65,14 +67,21 @@ pub struct SuiteLook {
 
 impl SuiteLook {
     /// Follows the suite folder on a worker thread, which repaints `ctx` when the selection changes.
-    pub fn open(ctx: &Context) -> Self {
-        SuiteLook::with(app_id().map(|app| SuiteFollow::open(ctx, app, defaults())))
+    /// A portable copy has a theme folder of its own in its settings folder, so it neither shows nor
+    /// changes what the other Craft apps on the computer use. The suite's environment variable
+    /// names another folder for both.
+    pub fn open(ctx: &Context, place: &DataPlace) -> Self {
+        let own = place.portable().filter(|_| std::env::var_os(SUITE_DIR_ENV).is_none());
+        let dir = own.map_or_else(|| SuiteDir::resolve(false), |dir| SuiteDir::at(dir.join("themes")));
+        let wake = ctx.clone();
+        let client = SuiteClient::new(SuiteWatch::start(dir, move || wake.request_repaint()));
+        SuiteLook::with(app_id().map(|app| SuiteFollow::new(client, app, defaults())))
     }
 
     /// A suite kept in memory, for tests.
     #[cfg(test)]
     pub fn memory() -> Self {
-        SuiteLook::with(app_id().map(|app| SuiteFollow::new(craft::theme_store::SuiteClient::memory(), app, defaults())))
+        SuiteLook::with(app_id().map(|app| SuiteFollow::new(SuiteClient::memory(), app, defaults())))
     }
 
     fn with(follow: Option<SuiteFollow>) -> Self {
