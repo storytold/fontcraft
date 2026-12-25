@@ -674,6 +674,12 @@ impl Library {
         self.actions.push(action);
     }
 
+    /// Whether something is under way that closing the app would cut short, so an update waits for it.
+    pub(crate) fn working(&self) -> bool {
+        let reading = self.service.rescanning() || self.service.status().progress.is_some();
+        self.exports.busy() || self.printing.busy() || self.import.busy(reading) || self.trash.busy() || self.duplicates.busy() || self.caches.busy()
+    }
+
     /// Carries out what the sidebar and the body asked for this pass, with the Host's file
     /// service and the window's dialogs, and reads the answers of earlier asks.
     pub fn act(&mut self, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format) {
@@ -708,7 +714,8 @@ impl Library {
             activation_ui::take_many_answer(self, &mut answer);
         }
         let about_shows = self.activation_ui.settings.shows_about();
-        self.updates.pump(&self.repaint, dialogs, about_shows, !self.exports.busy() && !self.printing.busy());
+        let can_close = !self.working();
+        self.updates.pump(&self.repaint, dialogs, about_shows, can_close);
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);

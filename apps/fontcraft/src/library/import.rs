@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use craft::behavior::Selection;
 use craft::egui::{Context, Ui};
@@ -59,9 +60,22 @@ pub struct State {
     note: Option<Note>,
     /// Imported faces to activate once the library has read them.
     activate: Vec<FaceId>,
+    /// When the last import that asked for an activation ended.
+    ended: Option<Instant>,
 }
 
+/// How long an import counts as under way for the fonts it is to activate while the library reads
+/// nothing. The library sees new files after a moment, and never one that is gone again by then.
+const ACTIVATES_WITHIN: Duration = Duration::from_secs(10);
+
 impl State {
+    /// Whether an import is not over: its files, or the fonts it is to activate, are still waited
+    /// for. `reading` is whether the library reads files.
+    pub(super) fn busy(&self, reading: bool) -> bool {
+        let activates = !self.activate.is_empty() && (reading || self.ended.is_some_and(|ended| ended.elapsed() < ACTIVATES_WITHIN));
+        !self.idle() || !self.queued.is_empty() || activates
+    }
+
     /// Whether nothing is under way or waiting for an answer.
     fn idle(&self) -> bool {
         self.waiting.is_none() && self.prompt.is_none() && self.running.is_none() && self.asking.is_none()
@@ -568,6 +582,9 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     }
     if prefs.activate {
         library.import.activate.extend(report.faces.iter().copied());
+        library.import.ended = Some(Instant::now());
+        // An update that waits for this import asks again then, also when nothing else wakes the app.
+        library.repaint.request_repaint_after(ACTIVATES_WITHIN);
     }
     let mut keys: Vec<FamilyKey> = Vec::new();
     for id in &report.select {

@@ -150,7 +150,8 @@ impl Updates {
         }
         match self.taken.take() {
             Some(Offer::Install) => {
-                self.updater.request_install(can_close);
+                // The download may start while work is under way; the app closes only after it.
+                self.updater.request_install(true);
             }
             Some(Offer::Download) => {
                 let url = self.whats_new().map_or_else(|| APP.releases_url(), str::to_owned);

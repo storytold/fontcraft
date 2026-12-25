@@ -3322,6 +3322,8 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     }
     assert!(on_screen(&fx, "Fonts Already in the Library"), "the dialog asks: {:?}", seen(&fx));
     assert!(on_screen(&fx, "Replace the file in the import folder"), "Replace is offered for a font in the import folder");
+    let working = || shared.borrow().as_ref().expect("open").working();
+    assert!(working(), "an update waits for the import before it closes the app");
 
     let skip = fx.by_label("Skip them").unwrap_or_else(|| panic!("Skip is offered: {:?}", seen(&fx)));
     fx.click(&skip).settle();
@@ -3335,6 +3337,7 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     assert!(!on_screen(&fx, "Fonts Already in the Library"), "the dialog is closed");
     assert!(on_screen(&fx, "1 font skipped."), "the note says the font was skipped: {:?}", seen(&fx));
     assert_eq!(before(&fonts.0), was, "the standard folder is unchanged");
+    assert!(!working(), "the import is over");
 }
 
 #[test]
@@ -7452,7 +7455,6 @@ fn only_a_completed_plain_click_enter_space_or_an_assistive_click_runs_an_empty_
         let away = row.center() + vec2(400.0, 0.0);
         fx.frame(vec![pointer::moved(away)]);
         fx.frame(vec![pointer::release(away)]);
-        fx.hold(Modifiers::NONE);
     }
     fn clicked(fx: &mut Fixture, row: &craft::ui::testing::Target, mods: Modifiers) {
         fx.hold(mods);
@@ -11659,10 +11661,9 @@ fn deactivating_many_fonts_says_so_in_the_status_bar_until_the_system_let_go_of_
     assert!(fake.registered().is_empty(), "every font is off");
 }
 
-#[test]
-fn a_long_duplicates_list_is_read_only_for_its_page_and_draws_only_what_is_in_view() {
-    let (fonts, ledger) = (temp_folder("duplicates-many"), temp_folder("duplicates-many-ledger"));
-    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+/// A library over `fonts` with 60 fonts in two files each, and those files.
+fn library_with_sixty_duplicates(fonts: &TempFolder, ledger: &TempFolder) -> (Fixture, Shared, Vec<PathBuf>) {
+    let (mut fx, shared) = open_library(fonts, ledger, &Arc::new(Fake::default()));
     let mut copies = Vec::new();
     for by in 1..=60 {
         let paths = ["A", "B"].map(|folder| fonts.0.join(folder).join(format!("Ubuntu{by:02}.ttf")));
@@ -11674,6 +11675,54 @@ fn a_long_duplicates_list_is_read_only_for_its_page_and_draws_only_what_is_in_vi
     }
     shared.borrow().as_ref().expect("open").service.rescan();
     settle_library_until(&mut fx, &shared, |library| copies.iter().all(|path| read_as_on_disk(library, path)));
+    (fx, shared, copies)
+}
+
+/// The copy whose check box or button has the focus on the Duplicates page.
+fn focused_copy(fx: &Fixture, copies: &[PathBuf]) -> Option<usize> {
+    let tree = fx.tree();
+    let path = tree.description_of(tree.focused_key())?;
+    copies.iter().position(|copy| copy.display().to_string() == path)
+}
+
+#[test]
+fn after_a_click_far_down_the_duplicates_shift_tab_reaches_the_copies_above_the_view() {
+    let (fonts, ledger) = (temp_folder("duplicates-back"), temp_folder("duplicates-back-ledger"));
+    let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+    let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
+    let over = (Room::Window.size() / 2.0).to_pos2();
+    fx.frame(vec![pointer::moved(over), pointer::wheel(-3000.0)]).settle();
+    // The first copy in view.
+    let boxes = |fx: &Fixture| {
+        let texts = fx.texts();
+        order.iter().position(|copy| texts.iter().any(|text| text.text == copy.display().to_string()))
+    };
+    let first = boxes(&fx).unwrap_or_else(|| panic!("copies are in view: {:?}", seen(&fx)));
+    assert!(first > 20, "the list is far down: {first}");
+    // A click on a path, which can be selected, focuses it.
+    let path = order[first].display().to_string();
+    let at = fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0)).expect("in view");
+    fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+    fx.frame(vec![pointer::release(at)]).settle();
+    assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
+    let (mut reached, mut presses) = (std::collections::BTreeSet::new(), 0);
+    // Each copy has a few stops.
+    let above = first - 8..first;
+    while !above.clone().all(|at| reached.contains(&at)) && presses < 60 {
+        fx.key(Key::Tab, Modifiers::SHIFT).settle();
+        reached.extend(focused_copy(&fx, &order));
+        presses += 1;
+    }
+    fx.hold(Modifiers::NONE);
+    assert!(above.clone().all(|at| reached.contains(&at)), "the copies above {first} are reached: {reached:?}");
+}
+
+#[test]
+fn a_long_duplicates_list_is_read_only_for_its_page_and_draws_only_what_is_in_view() {
+    let (fonts, ledger) = (temp_folder("duplicates-many"), temp_folder("duplicates-many-ledger"));
+    let (mut fx, shared, copies) = library_with_sixty_duplicates(&fonts, &ledger);
 
     open_settings_page(&mut fx, &shared, "Library");
     assert!(!shared.borrow().as_ref().expect("open").duplicates.was_listed(), "another page leaves the duplicates unread");

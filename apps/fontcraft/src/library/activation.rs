@@ -355,9 +355,10 @@ impl Activation {
         if !self.service.is_running() {
             return None;
         }
-        if let Some(step) = self.service.progress() {
+        // A file can hold many fonts: a step of few files still belongs to the fonts asked for below.
+        if let Some(step) = self.service.progress().filter(|step| step.total >= SHOWS_PROGRESS) {
             let counts = (step.done > 0).then_some((step.done, step.total));
-            return (step.total >= SHOWS_PROGRESS).then_some(Underway { activate: step.activate, counts });
+            return Some(Underway { activate: step.activate, counts });
         }
         // Nothing is asked of the user before a deactivation, so its fonts wait for the worker alone.
         let batch = self.batch.as_ref().filter(|batch| !batch.activate && batch.faces.len() >= SHOWS_PROGRESS)?;

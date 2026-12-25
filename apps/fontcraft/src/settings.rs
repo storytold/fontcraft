@@ -118,35 +118,60 @@ struct Walk {
     focused: Option<usize>,
     /// The font the list scrolls to, until it is drawn there.
     wanted: Option<usize>,
+    /// Whether the list was asked to scroll to the block of that font, and to the font. It is asked
+    /// once for each: asked in every pass, the scroll would start over in each.
+    asked: (bool, bool),
     /// The blocks the last pass drew.
     drawn: Vec<usize>,
 }
 
 impl Walk {
+    /// The block and the font the list is to scroll to in this pass. A block that is not drawn comes
+    /// into view first, and then the font in it.
+    fn ask(&self) -> (Option<usize>, Option<usize>) {
+        let Some(at) = self.wanted else { return (None, None) };
+        if self.drawn.contains(&(at / LIST_BLOCK)) {
+            (None, (!self.asked.1).then_some(at))
+        } else {
+            ((!self.asked.0).then_some(at / LIST_BLOCK), None)
+        }
+    }
+
+    /// Has the list scroll to the font `at`.
+    fn want(&mut self, ctx: &Context, at: Option<usize>) {
+        self.wanted = at;
+        self.asked = (false, false);
+        if at.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Notes what a pass drew, the fonts `drawn` of a list of `len`, and which of them, `focused`,
     /// has the focus. With `pointer` it came there by the pointer, and the list stays put.
     fn follow(&mut self, ctx: &Context, focused: Option<usize>, drawn: &[usize], len: usize, pointer: bool) {
+        let (block, font) = self.ask();
+        self.asked = (self.asked.0 || block.is_some(), self.asked.1 || font.is_some());
         self.drawn = drawn.iter().map(|at| at / LIST_BLOCK).collect();
         self.drawn.dedup();
-        if self.wanted.is_some_and(|at| drawn.contains(&at)) {
+        if self.asked.1 && self.wanted.is_some_and(|at| drawn.contains(&at)) {
             self.wanted = None;
         }
+        let missing = |at: usize| at < len && !drawn.contains(&at);
+        let before = |at: usize| at.checked_sub(1).filter(|&before| missing(before));
         if focused == self.focused {
             return;
         }
         let from = std::mem::replace(&mut self.focused, focused);
         let Some(at) = focused.filter(|_| !pointer) else { return };
-        let missing = |at: usize| at < len && !drawn.contains(&at);
-        self.wanted = if from.is_some_and(|from| from > at) {
-            // Backwards: the one before comes to the top.
-            at.checked_sub(1).filter(|&before| missing(before))
-        } else {
+        let forwards = from.is_some_and(|from| from < at) || before(at).is_none();
+        let next = if forwards {
             // This one comes to the top, and what follows it into view.
             (missing(at + 1) || missing(at + 2)).then_some(at)
+        } else {
+            // Backwards, or into the list from elsewhere: the one before comes to the top.
+            before(at)
         };
-        if self.wanted.is_some() {
-            ctx.request_repaint();
-        }
+        self.want(ctx, next);
     }
 }
 
@@ -1062,14 +1087,13 @@ impl Pages<'_> {
                 let (mut focused, mut drawn) = (None, Vec::new());
                 // Out of view a font takes the room it had, or about what it needs, and is not drawn.
                 let about = |duplicate: &Duplicate| height * (1 + 2 * duplicate.copies.len()) as f32;
+                let (ask_block, ask_font) = walk.ask();
                 for (block, some) in page.list.chunks(LIST_BLOCK).enumerate() {
-                    let wanted = walk.wanted.filter(|at| at / LIST_BLOCK == block);
-                    // A block that is not drawn comes into view first, and then the font in it.
-                    let list = Lazy::new(("block", block), some.iter().map(about).sum()).reveal(wanted.is_some() && !walk.drawn.contains(&block));
+                    let list = Lazy::new(("block", block), some.iter().map(about).sum()).reveal(ask_block == Some(block));
                     list.show(ui, |ui| {
                         Stack::new().id_salt(("block", block)).show(ui, |ui, _| {
                             for (at, duplicate) in (block * LIST_BLOCK..).zip(some) {
-                                Lazy::new(duplicate.id, about(duplicate)).reveal(wanted == Some(at)).show(ui, |ui| {
+                                Lazy::new(duplicate.id, about(duplicate)).reveal(ask_font == Some(at)).show(ui, |ui| {
                                     Stack::new().id_salt(duplicate.id).gap(Gap::Tight).show(ui, |ui, _| {
                                         Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
                                         for copy in &duplicate.copies {
