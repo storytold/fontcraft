@@ -11686,7 +11686,7 @@ fn focused_copy(fx: &Fixture, copies: &[PathBuf]) -> Option<usize> {
 }
 
 #[test]
-fn after_a_click_far_down_the_duplicates_shift_tab_reaches_the_copies_above_the_view() {
+fn tab_goes_on_from_a_clicked_path_in_the_duplicates_and_back_past_the_top_of_the_view() {
     let (fonts, ledger) = (temp_folder("duplicates-back"), temp_folder("duplicates-back-ledger"));
     let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
     open_settings_page(&mut fx, &shared, "Duplicates");
@@ -11701,22 +11701,29 @@ fn after_a_click_far_down_the_duplicates_shift_tab_reaches_the_copies_above_the_
     };
     let first = boxes(&fx).unwrap_or_else(|| panic!("copies are in view: {:?}", seen(&fx)));
     assert!(first > 20, "the list is far down: {first}");
-    // A click on a path, which can be selected, focuses it.
-    let path = order[first].display().to_string();
-    let at = fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0)).expect("in view");
-    fx.frame(vec![pointer::moved(at), pointer::press(at)]);
-    fx.frame(vec![pointer::release(at)]).settle();
-    assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
-    let (mut reached, mut presses) = (std::collections::BTreeSet::new(), 0);
-    // Each copy has a few stops.
-    let above = first - 8..first;
-    while !above.clone().all(|at| reached.contains(&at)) && presses < 60 {
+    let click = |fx: &mut Fixture, copy: usize| {
+        let path = order[copy].display().to_string();
+        let at = fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0)).expect("in view");
+        fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+        fx.frame(vec![pointer::release(at)]).settle();
+        assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
+    };
+    // A path takes the focus from a click, to be selected, but Tab passes over it.
+    click(&mut fx, first);
+    fx.key(Key::Tab, Modifiers::NONE).settle();
+    assert_eq!(focused_copy(&fx, &order), Some(first + 1), "Tab goes on at the next copy");
+    let first = boxes(&fx).expect("copies are in view");
+    click(&mut fx, first);
+    for copy in (first - 8..=first).rev() {
         fx.key(Key::Tab, Modifiers::SHIFT).settle();
-        reached.extend(focused_copy(&fx, &order));
-        presses += 1;
+        let name = {
+            let tree = fx.tree();
+            tree.name_of(tree.focused_key()).unwrap_or_default().to_string()
+        };
+        assert!(name.contains(&order[copy].display().to_string()), "Shift+Tab goes back to the button of copy {copy}, not to {name:?}");
+        fx.key(Key::Tab, Modifiers::SHIFT).settle();
+        assert_eq!(focused_copy(&fx, &order), Some(copy), "and then to its check box");
     }
-    fx.hold(Modifiers::NONE);
-    assert!(above.clone().all(|at| reached.contains(&at)), "the copies above {first} are reached: {reached:?}");
 }
 
 #[test]

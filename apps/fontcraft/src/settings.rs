@@ -2,7 +2,7 @@
 //! what it reads, Import over what importing does, Activation over the app's own settings,
 //! Online over the suite's font store, which every Craft app shares, and Start-up.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::behavior::Axis;
@@ -30,6 +30,7 @@ use craft::ui::patterns::preferences::{
 };
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
@@ -121,6 +122,9 @@ struct Walk {
     /// Whether the list was asked to scroll to the block of that font, and to the font. It is asked
     /// once for each: asked in every pass, the scroll would start over in each.
     asked: (bool, bool),
+    /// The copy whose path had the focus in the last pass. A press gives it to the path, to select in
+    /// it, but Tab passes over it.
+    path: Option<PathBuf>,
     /// The blocks the last pass drew.
     drawn: Vec<usize>,
 }
@@ -146,9 +150,30 @@ impl Walk {
         }
     }
 
+    /// Goes on from the path that had the focus as a key moved it away: from text that is no stop of
+    /// its own Tab starts over at the window's end. The focus goes to the controls of the copy
+    /// before the path, or to the next copy, in this same pass. `copies` are the copies drawn,
+    /// and `path` the one whose path has the focus now. Returns the font the focus went to, and
+    /// whether that was backwards. F6 can't be told from Tab here: it takes a second press.
+    fn go_on(&mut self, ctx: &Context, copies: &[Stops], path: Option<&Path>, pointer: bool) -> Option<(usize, bool)> {
+        let left = std::mem::replace(&mut self.path, path.map(Path::to_path_buf))?;
+        let elsewhere = ctx.memory(|memory| memory.focused()).is_some();
+        if self.path.is_some() || pointer || !elsewhere {
+            return None;
+        }
+        let place = copies.iter().position(|copy| copy.path == left)?;
+        let back = ctx.input(|input| input.modifiers.shift);
+        let own = copies.get(place)?;
+        let next = copies.get(place + 1).filter(|_| !back);
+        // With no next copy drawn the focus waits on this one, and the next Tab goes on.
+        let (font, target) = next.map_or((own.font, own.show), |next| (next.font, next.tick));
+        focus::request(ctx, target?).then_some((font, back))
+    }
+
     /// Notes what a pass drew, the fonts `drawn` of a list of `len`, and which of them, `focused`,
     /// has the focus. With `pointer` it came there by the pointer, and the list stays put.
-    fn follow(&mut self, ctx: &Context, focused: Option<usize>, drawn: &[usize], len: usize, pointer: bool) {
+    /// `gone_on` is what [`Walk::go_on`] did.
+    fn follow(&mut self, ctx: &Context, focused: Option<usize>, drawn: &[usize], len: usize, pointer: bool, gone_on: Option<(usize, bool)>) {
         let (block, font) = self.ask();
         self.asked = (self.asked.0 || block.is_some(), self.asked.1 || font.is_some());
         self.drawn = drawn.iter().map(|at| at / LIST_BLOCK).collect();
@@ -158,12 +183,14 @@ impl Walk {
         }
         let missing = |at: usize| at < len && !drawn.contains(&at);
         let before = |at: usize| at.checked_sub(1).filter(|&before| missing(before));
-        if focused == self.focused {
+        let focused = gone_on.map(|(at, _)| at).or(focused);
+        if focused == self.focused && gone_on.is_none() {
             return;
         }
         let from = std::mem::replace(&mut self.focused, focused);
         let Some(at) = focused.filter(|_| !pointer) else { return };
-        let forwards = from.is_some_and(|from| from < at) || before(at).is_none();
+        let back = gone_on.map_or_else(|| from.is_none_or(|from| from > at), |(_, back)| back);
+        let forwards = !back || before(at).is_none();
         let next = if forwards {
             // This one comes to the top, and what follows it into view.
             (missing(at + 1) || missing(at + 2)).then_some(at)
@@ -173,6 +200,15 @@ impl Walk {
         };
         self.want(ctx, next);
     }
+}
+
+/// What Tab stops at in a copy's rows on the Duplicates page.
+struct Stops {
+    /// The font's place in the list.
+    font: usize,
+    path: PathBuf,
+    tick: Option<FocusTarget>,
+    show: Option<FocusTarget>,
 }
 
 /// The page that holds the Appearance group.
@@ -1085,6 +1121,7 @@ impl Pages<'_> {
             list.show(ui, |ui, _| {
                 let focus = ui.ctx().memory(|memory| memory.focused()).and_then(|id| ui.ctx().read_response(id)).map(|focus| focus.rect);
                 let (mut focused, mut drawn) = (None, Vec::new());
+                let (mut copies, mut on_path) = (Vec::new(), None);
                 // Out of view a font takes the room it had, or about what it needs, and is not drawn.
                 let about = |duplicate: &Duplicate| height * (1 + 2 * duplicate.copies.len()) as f32;
                 let (ask_block, ask_font) = walk.ask();
@@ -1113,10 +1150,11 @@ impl Pages<'_> {
                                                 Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
                                                     let mut on = page.ticked.contains(&copy.path);
                                                     let was = on;
-                                                    Checkbox::new(Bind::bound(&mut on))
+                                                    let tick = Checkbox::new(Bind::bound(&mut on))
                                                         .label(Label::from(folder.clone()))
-                                                        .description(path.clone())
-                                                        .show(ui);
+                                                        .description(path.clone());
+                                                    let ctx = ui.ctx().clone();
+                                                    let (_, tick) = focus::stops_in(&ctx, || tick.show(ui));
                                                     if on != was {
                                                         asks.push(LibraryAsk::Tick(copy.path.clone(), on));
                                                     }
@@ -1126,11 +1164,17 @@ impl Pages<'_> {
                                                     let show = Button::new(Label::from(name.to_string()))
                                                         .painted(words.duplicates_show.clone())
                                                         .variant(Variant::GHOST);
-                                                    if show.show(ui).clicked() {
+                                                    let (shown, show) = focus::stops_in(&ctx, || show.show(ui));
+                                                    if shown.clicked() {
                                                         asks.push(LibraryAsk::Reveal(copy.path.clone()));
                                                     }
+                                                    copies.push(Stops { font: at, path: copy.path.clone(), tick: tick.first, show: show.first });
                                                 });
-                                                path_line(&path, words).shade(Shade::Muted).show(ui);
+                                                let ctx = ui.ctx().clone();
+                                                let line = path_line(&path, words).shade(Shade::Muted);
+                                                if focus::stops_in(&ctx, || line.show(ui)).1.focused {
+                                                    on_path = Some(copy.path.as_path());
+                                                }
                                             });
                                         }
                                     });
@@ -1146,7 +1190,8 @@ impl Pages<'_> {
                 // A run that only measures the page draws nothing and leaves that for the run after it.
                 if !ui.is_sizing_pass() && !measure::active(ui.ctx()) {
                     let pointer = ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
-                    walk.follow(ui.ctx(), focused, &drawn, page.list.len(), pointer);
+                    let gone_on = walk.go_on(ui.ctx(), &copies, on_path, pointer);
+                    walk.follow(ui.ctx(), focused, &drawn, page.list.len(), pointer, gone_on);
                 }
                 if let Some(outcome) = &page.outcome {
                     left(ui, outcome, words);
