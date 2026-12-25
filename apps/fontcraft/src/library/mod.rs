@@ -713,9 +713,6 @@ impl Library {
             trash::take_answer(self, &mut answer);
             activation_ui::take_many_answer(self, &mut answer);
         }
-        let about_shows = self.activation_ui.settings.shows_about();
-        let can_close = !self.working();
-        self.updates.pump(&self.repaint, dialogs, about_shows, can_close);
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
@@ -780,6 +777,10 @@ impl Library {
         }
         // Again, so a batch asked for in this pass starts in it.
         import::pump(self, host, dialogs, words, cancel, format);
+        // Last, so an update that closes the app sees the work this pass started.
+        let about_shows = self.activation_ui.settings.shows_about();
+        let can_close = !self.working();
+        self.updates.pump(&self.repaint, dialogs, about_shows, can_close);
     }
 
     /// Adds the folders among `paths` to the library, at the end of its order.
