@@ -1408,6 +1408,7 @@ pub fn show(
     let language_words = Env::of(ui).words::<LanguageLabels>();
     let languages = language.options(language_words.automatic.as_str());
     let quit = settings.lock().get().activation.deactivate_on_quit;
+    let close_to_tray = settings.lock().get().startup.close_to_tray;
     let refused = library.activation.state().refused.is_some();
     let page = LibraryPage::of(library, settings);
     // Read only for the page that shows, or that a search may show in place of the picked one.
@@ -1427,7 +1428,7 @@ pub fn show(
         import: settings.lock().get().import.clone(),
         asks: Vec::new(),
         startup: &mut window.startup,
-        close_to_tray: settings.lock().get().startup.close_to_tray,
+        close_to_tray,
         duplicates_walk: &mut window.duplicates_walk,
         duplicates,
         updates: &library.updates,
