@@ -140,6 +140,13 @@ not connected keeps its active fonts waiting, and the library says so.
 To deactivate everything without opening the app, for example in an uninstaller, run
 `fontcraft --deactivate-all`.
 
+## System tray
+
+On Windows, closing the window keeps FontCraft running, with an icon in the system tray. Click the
+icon, or start FontCraft again, to get the window back. To quit, right-click the icon and choose Quit
+FontCraft, or use File › Quit. If FontCraft starts at sign-in, it starts in the tray, without a window.
+Turn this off in Settings › Start-up › Close to system tray, and closing the window quits.
+
 ## Network use
 
 The app looks for a newer version of itself when it starts, and when you choose Check for Updates in

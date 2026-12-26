@@ -42,7 +42,7 @@ use crate::words::LibraryWords;
 const READ_WAIT: Duration = Duration::from_secs(20);
 
 /// A folder of its own under the system's temporary folder, removed when dropped.
-pub(super) struct TempFolder(pub(super) PathBuf);
+pub(crate) struct TempFolder(pub(crate) PathBuf);
 
 impl Drop for TempFolder {
     fn drop(&mut self) {
@@ -121,7 +121,7 @@ fn seen(fx: &Fixture) -> Vec<String> {
 }
 
 /// A temporary folder named for this process and `what`, empty.
-pub(super) fn temp_folder(what: &str) -> TempFolder {
+pub(crate) fn temp_folder(what: &str) -> TempFolder {
     let folder = TempFolder(std::env::temp_dir().join(format!("fontcraft-{what}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&folder.0);
     std::fs::create_dir_all(&folder.0).expect("the folder is made");

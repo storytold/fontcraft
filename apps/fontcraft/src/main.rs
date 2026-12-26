@@ -17,6 +17,7 @@ mod remote;
 mod settings;
 mod shortcuts;
 mod startup;
+mod tray;
 mod updates;
 mod words;
 
@@ -48,9 +49,15 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--deactivate-all") {
         return deactivate_all();
     }
+    let in_tray = std::env::args().nth(1).as_deref() == Some(tray::ARGUMENT);
+    if tray::hand_over(in_tray) {
+        return ExitCode::SUCCESS;
+    }
     let placement = Arc::new(Mutex::new(Store::open(prefs::SETTINGS_ID)));
     let spec = AppSpec::new(APP_ID, NAME, Defaults::new([1180.0, 760.0], [720.0, 480.0])).placement(placement).icon(APP_ICON_PNG);
-    match run(spec, app::FontCraft::new) {
+    // The window shows for a moment before it hides, which must not take the focus from another app.
+    let spec = if in_tray { spec.automated() } else { spec };
+    match run(spec, move |ctx| app::FontCraft::new(ctx, in_tray)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fontcraft: {e}");

@@ -101,7 +101,9 @@ apps/fontcraft             package fontcraft, binary fontcraft
   src/settings.rs          the Settings window: Appearance, Library, Activation, Online, Start-up, About
   src/updates.rs           updates of the app: the check at the start and Help › Check for Updates…,
                            over craft-update's updater
-  src/startup/             Settings › Start-up: starting the app as the user signs in
+  src/startup/             Settings › Start-up: starting the app as the user signs in, closing to the tray
+  src/tray/                the system tray on Windows: hiding the window there and its icon (icon.rs),
+                           and one running app at a time (running.rs)
   src/shortcuts.rs         Help › Keyboard Shortcuts: the window's keymap, read-only, grouped by menu
   src/prefs.rs             Prefs: config.toml through craft-settings
   src/words.rs             the I18n: craft-i18n's rows

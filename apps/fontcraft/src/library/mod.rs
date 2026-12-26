@@ -18,7 +18,7 @@ mod feature_about;
 pub mod features_ui;
 mod filters;
 #[cfg(test)]
-mod flow_tests;
+pub(crate) mod flow_tests;
 pub mod folders;
 mod glyphs;
 mod import;

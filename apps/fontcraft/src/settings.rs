@@ -47,7 +47,7 @@ use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES, Ticks};
 use crate::library::{Action, Library};
 use crate::look::SuiteLook;
 use crate::prefs::{FolderImport, FolderOrder, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
-use crate::startup::StartupPage;
+use crate::startup::{self, StartupPage};
 use crate::updates::{Offer, Updates};
 use crate::words::LibraryWords;
 
@@ -452,6 +452,8 @@ struct Pages<'a> {
     import: ImportPrefs,
     asks: Vec<LibraryAsk>,
     startup: &'a mut StartupPage,
+    /// Closing the window keeps the app in the system tray.
+    close_to_tray: bool,
     duplicates_walk: &'a mut Walk,
     /// The Duplicates page, as the library last listed it.
     duplicates: Option<DuplicatesPage>,
@@ -816,12 +818,17 @@ impl PreferencesModel for Pages<'_> {
             self.import_page(),
             PageSpec::new("activation", words.act_page.as_str(), activation).resettable(false),
             PageSpec::new("online", words.online.as_str(), online).group(GroupSpec::new(None, advanced)).resettable(false),
-            self.startup.page(words),
+            self.startup.page(words, self.close_to_tray),
             PageSpec::custom(ABOUT, words.about_page.as_str()).keywords("about version help search guide documentation").resettable(false),
         ]
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
+        if let (startup::CLOSE_TO_TRAY, PrefValue::Bool(on)) = (key, &value) {
+            self.close_to_tray = *on;
+            self.settings.lock().update(|prefs| prefs.startup.close_to_tray = *on);
+            return;
+        }
         if self.startup.set(key, &value) {
             return;
         }
@@ -1420,6 +1427,7 @@ pub fn show(
         import: settings.lock().get().import.clone(),
         asks: Vec::new(),
         startup: &mut window.startup,
+        close_to_tray: settings.lock().get().startup.close_to_tray,
         duplicates_walk: &mut window.duplicates_walk,
         duplicates,
         updates: &library.updates,
