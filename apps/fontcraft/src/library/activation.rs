@@ -462,6 +462,11 @@ impl Activation {
         self.outcome.take()
     }
 
+    /// Whether the worker has requests to handle ([`ActivationService::working`]).
+    pub fn working(&self) -> bool {
+        self.service.working()
+    }
+
     /// Waits until the worker handled every request, at most `timeout`.
     #[cfg(test)]
     pub fn wait_idle(&self, timeout: std::time::Duration) -> bool {
