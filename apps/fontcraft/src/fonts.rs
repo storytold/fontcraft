@@ -1,18 +1,19 @@
 //! The font browser: the Fonts panel (`remote`) over the installed fonts and the suite's font store.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use craft::egui::{Context, Ui};
-use craft::font_manager::Catalog;
 use craft::font_manager::craft_font_catalog::Watch;
 use craft::font_manager::store::{Installer, NoStore, StoreError, SuiteStore};
+use craft::font_manager::{Catalog, FontEnv};
 use craft::font_store::{Family as IndexFamily, Index, Network};
 use craft_font_library::traits::script_codes;
 use craft_font_library::{Category, ClassHints, FamilyKey};
 
 use crate::library::Place;
 use crate::library::sources::Collection;
+use crate::prefs::DataPlace;
 use crate::remote::{FontsPanel, FontsPanelView, Options, Tab};
 use crate::settings::OnlineStore;
 
@@ -22,6 +23,25 @@ const CATALOG_WATCH: Duration = Duration::from_secs(2);
 /// The suite's font mirror: the preview service while neither `CRAFT_FONT_PREVIEW_URL` nor the
 /// user's setting names one. Never saved.
 const SUITE_FONT_MIRROR: &str = "https://fonts.artcraft.build";
+
+/// Where the installed fonts and the font store are: in the user's folders, except that a portable
+/// copy has a font store of its own in its settings folder, as the store holds settings, previews
+/// and indexes beside its fonts. A store `env` names, from `CRAFT_FONT_STORE`, is used for both.
+pub fn environment(mut env: FontEnv, place: &DataPlace) -> FontEnv {
+    if env.font_store.is_none() {
+        env.font_store = place.portable().map(|dir| dir.join("fonts"));
+    }
+    env
+}
+
+/// The app's catalog of the installed fonts and its font store.
+pub fn catalog(place: &DataPlace) -> Arc<Catalog> {
+    static PORTABLE: OnceLock<Arc<Catalog>> = OnceLock::new();
+    if place.portable().is_none() {
+        return Arc::clone(Catalog::global());
+    }
+    Arc::clone(PORTABLE.get_or_init(|| Arc::new(Catalog::new(environment(FontEnv::from_process(), place)))))
+}
 
 /// The Fonts panel and what it reads.
 pub struct FontsView {
@@ -45,8 +65,8 @@ impl FontsView {
     /// turns them off in the store's shared setting; previews and installs use the preview service
     /// craft-font-store finds configured (its environment variable or the user's setting), else the
     /// suite's mirror.
-    pub fn new(ctx: &Context, language: &str) -> Self {
-        let catalog = Arc::clone(Catalog::global());
+    pub fn new(ctx: &Context, language: &str, place: &DataPlace) -> Self {
+        let catalog = catalog(place);
         catalog.scan_in_background();
         let installer: Arc<dyn Installer> = match SuiteStore::for_user(Arc::clone(&catalog)) {
             Some(store) => Arc::new(store.with_default_preview_service(SUITE_FONT_MIRROR).with_default_network(Network::On)),
@@ -192,7 +212,7 @@ fn main_script_of(code: Option<&str>) -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use craft::font_manager::FontEnv;
+
     use craft::font_manager::craft_font_catalog::Os;
     use craft_font_library::View;
 

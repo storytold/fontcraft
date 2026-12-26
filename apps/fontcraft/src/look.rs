@@ -3,15 +3,18 @@
 //! app runs. The app writes it through the Appearance group of the settings and the follow's theme
 //! imports; fields nobody chose show the app's defaults.
 
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use craft::egui::Context;
 use craft::theme::{AppDefaults, AppId, AppSizes, ColorToken, ComponentSet, ModeChoice, Rgba, Size, ThemeDef, ThemeId, ThemePair, builtins};
-use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, SuiteView, Target};
+use craft::theme_store::{AppearanceAction, AppearanceDraft, SUITE_DIR_ENV, SelectionChange, SuiteClient, SuiteDir, SuiteView, SuiteWatch, Target};
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::shell::SuiteFollow;
 use craft::ui::style::ScrollBarRest;
+
+use crate::prefs::DataPlace;
 
 /// The theme the window shows while nobody chose one: Graphite, a quiet neutral theme for a
 /// designer's tool.
@@ -65,14 +68,20 @@ pub struct SuiteLook {
 
 impl SuiteLook {
     /// Follows the suite folder on a worker thread, which repaints `ctx` when the selection changes.
-    pub fn open(ctx: &Context) -> Self {
-        SuiteLook::with(app_id().map(|app| SuiteFollow::open(ctx, app, defaults())))
+    /// A portable copy has a theme folder of its own in its settings folder, so it neither shows nor
+    /// changes what the other Craft apps on the computer use. The suite's environment variable
+    /// names another folder for both.
+    pub fn open(ctx: &Context, place: &DataPlace) -> Self {
+        let dir = own_themes(place, std::env::var_os(SUITE_DIR_ENV).is_some()).map_or_else(|| SuiteDir::resolve(false), SuiteDir::at);
+        let wake = ctx.clone();
+        let client = SuiteClient::new(SuiteWatch::start(dir, move || wake.request_repaint()));
+        SuiteLook::with(app_id().map(|app| SuiteFollow::new(client, app, defaults())))
     }
 
     /// A suite kept in memory, for tests.
     #[cfg(test)]
     pub fn memory() -> Self {
-        SuiteLook::with(app_id().map(|app| SuiteFollow::new(craft::theme_store::SuiteClient::memory(), app, defaults())))
+        SuiteLook::with(app_id().map(|app| SuiteFollow::new(SuiteClient::memory(), app, defaults())))
     }
 
     fn with(follow: Option<SuiteFollow>) -> Self {
@@ -162,9 +171,15 @@ fn app_id() -> Option<AppId> {
     AppId::parse(crate::prefs::SETTINGS_ID).inspect_err(|e| log::error!("the app id doesn't parse: {e}")).ok()
 }
 
+/// The themes folder of a portable copy, unless the environment variable has `named` another.
+fn own_themes(place: &DataPlace, named: bool) -> Option<PathBuf> {
+    place.portable().filter(|_| !named).map(|dir| dir.join("themes"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     use craft::theme::{AppSizes, ThemeId};
@@ -173,6 +188,18 @@ mod tests {
     use craft::ui::runtime::frame::FrameInput;
     use craft::ui::style::ScrollBarRest;
     use craft::ui::testing::Fixture;
+
+    use super::own_themes;
+    use crate::prefs::DataPlace;
+
+    #[test]
+    fn a_portable_copy_has_its_own_themes_unless_the_variable_names_a_folder() {
+        let place = |portable| DataPlace::At { library: PathBuf::from("library"), cache: None, activation: None, portable };
+        let portable = place(Some(PathBuf::from("config")));
+        assert_eq!(own_themes(&portable, false), Some(Path::new("config").join("themes")));
+        assert_eq!(own_themes(&portable, true), None);
+        assert_eq!(own_themes(&place(None), false), None);
+    }
 
     /// A path the framework doesn't know would be dropped silently at run time.
     #[test]

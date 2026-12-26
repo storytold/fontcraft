@@ -140,6 +140,19 @@ not connected keeps its active fonts waiting, and the library says so.
 To deactivate everything without opening the app, for example in an uninstaller, run
 `fontcraft --deactivate-all`.
 
+## Portable version
+
+The portable zip for Windows keeps everything of its own beside `fontcraft.exe`, in the folder
+`config`: the settings, collections and tags, the library's index, its themes, and the fonts you
+download in the app with their previews. It writes nothing to `AppData`. Copy the whole folder to
+move FontCraft or to update it by hand.
+
+- The fonts of your library stay in your own folders.
+- Fonts you activate or install for other programs are registered with Windows, as those programs
+  could not see them otherwise. Deactivate them before you delete the folder. On another computer
+  FontCraft starts with no active fonts.
+- It has its own theme and downloaded fonts, not those the other Craft apps share.
+
 ## Network use
 
 Font downloads are allowed by default, and nothing is downloaded at startup. Turn off "Allow font
