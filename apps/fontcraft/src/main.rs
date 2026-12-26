@@ -62,9 +62,17 @@ fn main() -> ExitCode {
 /// uninstallers, and leaves those off that the app would turn on again after a move to the trash or
 /// a deletion that was cut short. Fails while the app runs.
 fn deactivate_all() -> ExitCode {
-    let (data, library_data) = match prefs::data_place() {
-        prefs::DataPlace::Nowhere => (None, None),
-        prefs::DataPlace::At { library, activation, .. } => (activation, Some(library)),
+    let place = prefs::data_place();
+    let data = match library::activation::record_dir(&place) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("fontcraft: fonts could not be deactivated: the record of the activated fonts could not be read: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let library_data = match place {
+        prefs::DataPlace::Nowhere => None,
+        prefs::DataPlace::At { library, .. } => Some(library),
     };
     match data.filter(|d| d.is_dir()) {
         None => println!("fontcraft: no fonts are active"),

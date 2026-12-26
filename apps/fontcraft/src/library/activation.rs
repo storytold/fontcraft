@@ -4,18 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use craft::font_catalog::Source;
-use craft::font_catalog::{Catalog, font_store_dir};
+use craft::font_catalog::{Catalog, FontEnv, font_store_dir};
 use craft::font_store::OsFontFolder;
 use craft::settings::paths::{self, Probe};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
-use craft_font_activation::ledger::LEDGER;
+use craft_font_activation::ledger::{BACKUP, LEDGER};
 use craft_font_activation::{
     ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerFile, LedgerStore, OsFonts, ReadOnly, Refused, Request,
 };
@@ -26,22 +27,56 @@ use super::copies::{active_from, shown_file};
 use crate::prefs::{self, DataPlace};
 use crate::words::LibraryWords;
 
-/// Copies the record of the activated fonts from the platform's folder `old`, where a portable copy
-/// kept it up to version 0.2, to its own folder `dir`: without it the fonts it activated would stay
-/// active with nothing in the app to turn them off. Only while `dir` is not there yet, and not when
-/// there are `installed` settings, as the record is then the installed app's.
-fn take_over_record(old: &Path, installed: &Path, dir: &Path) {
-    let record = old.join(LEDGER);
-    if dir.exists() || installed.exists() || !record.is_file() {
-        return;
+/// The folder of the record of the activated fonts, or `None` where there is none. A portable copy
+/// first takes over the record it kept in the platform's folder up to version 0.2. When that fails
+/// the fonts in it are not known, so the folder must not be used in this run: a record started
+/// there would keep the old one from being taken over the next time.
+pub fn record_dir(place: &DataPlace) -> io::Result<Option<PathBuf>> {
+    let old = paths::data_dir(prefs::SETTINGS_ID).map(|data| data.join(craft_font_activation::FOLDER));
+    let config = Probe::default().platform_config_dir.map(|config| config.join(prefs::SETTINGS_ID).join("config.toml"));
+    record_dir_from(place, old.as_deref(), config.as_deref())
+}
+
+/// [`record_dir`] with the `old` record's folder, and the settings file of an `installed` app.
+fn record_dir_from(place: &DataPlace, old: Option<&Path>, installed: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    let DataPlace::At { activation: Some(dir), portable, .. } = place else { return Ok(None) };
+    if let (Some(_), Some(old), Some(installed)) = (portable, old, installed) {
+        take_over_record(old, installed, dir)?;
     }
-    let copied = std::fs::create_dir_all(dir).and_then(|()| {
-        let bytes = std::fs::read(&record)?;
-        craft::atomic::atomic_write(&dir.join(LEDGER), &bytes)
-    });
-    if let Err(e) = copied {
-        log::warn!("the record of the activated fonts in {} could not be taken over: {e}", old.display());
+    Ok(Some(dir.clone()))
+}
+
+/// Copies the record of the activated fonts, with its backup, from `old` to a portable copy's own
+/// folder `dir`: without it the fonts it activated would stay active with nothing in the app to turn
+/// them off. Only while `dir` is not there yet, and not when there are `installed` settings, as the
+/// record is then the installed app's. `dir` appears once the copy is whole, so a copy cut short is
+/// made again, and of two starts at once the second changes nothing.
+fn take_over_record(old: &Path, installed: &Path, dir: &Path) -> io::Result<()> {
+    if dir.exists() || installed.exists() || !(old.join(LEDGER).exists() || old.join(BACKUP).exists()) {
+        return Ok(());
     }
+    let part = dir.with_extension(format!("part-{}", std::process::id()));
+    let copied = copy_record(old, &part).and_then(|()| std::fs::rename(&part, dir));
+    if copied.is_err() {
+        // What is left of the copy is of no use, and the old record is still whole.
+        let _ = std::fs::remove_dir_all(&part);
+        if dir.exists() {
+            return Ok(());
+        }
+    }
+    copied
+}
+
+fn copy_record(old: &Path, new: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(new)?;
+    for name in [LEDGER, BACKUP] {
+        match std::fs::read(old.join(name)) {
+            Ok(bytes) => craft::atomic::atomic_write(&new.join(name), &bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What the worker needs from the app, before it starts.
@@ -61,20 +96,14 @@ pub struct Setup {
 
 impl Setup {
     /// The backend of this system with its ledger where `place` says; the `Disabled`
-    /// backend when the settings keep nothing (`place` is `Nowhere`) or there is no data folder.
+    /// backend when the settings keep nothing (`place` is `Nowhere`), there is no data folder or
+    /// a portable copy's old record can't be taken over.
     pub fn for_app(place: &DataPlace) -> Setup {
-        let dir = match place {
-            DataPlace::Nowhere => None,
-            DataPlace::At { activation, .. } => activation.clone(),
-        };
-        if let (Some(dir), Some(_)) = (&dir, place.portable()) {
-            let platform = Probe::default().platform_config_dir.map(|config| config.join(prefs::SETTINGS_ID).join("config.toml"));
-            let old = paths::data_dir(prefs::SETTINGS_ID).map(|data| data.join(craft_font_activation::FOLDER));
-            if let (Some(old), Some(installed)) = (old, platform) {
-                take_over_record(&old, &installed, dir);
-            }
-        }
-        let env = crate::fonts::environment(place);
+        let dir = record_dir(place).unwrap_or_else(|e| {
+            log::error!("activation is off until the next start: the old record of the activated fonts could not be taken over: {e}");
+            None
+        });
+        let env = crate::fonts::environment(FontEnv::from_process(), place);
         let store = OsFontFolder::for_env(&env).ok().map(|folder| folder.dir().to_path_buf());
         let places = Places::for_env(&env, store);
         let installed = crate::fonts::catalog(place);
@@ -103,7 +132,7 @@ impl Setup {
     /// The backend `os` with its ledger in `dir`, and the font files `installed` on the system.
     #[cfg(test)]
     pub fn with_installed(os: Box<dyn OsFonts>, dir: PathBuf, installed: Vec<PathBuf>) -> Setup {
-        let env = craft::font_catalog::FontEnv::from_process();
+        let env = FontEnv::from_process();
         Setup {
             os,
             dir,
@@ -700,8 +729,9 @@ mod tests {
     use craft_font_library::Stamp;
     use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
-    use super::{Disabled, InstalledFonts, Setup, take_over_record};
+    use super::{Disabled, InstalledFonts, Setup, record_dir_from, take_over_record};
     use crate::library::flow_tests::temp_folder;
+    use crate::prefs::DataPlace;
 
     /// A ledger with the file at `path` active.
     fn ledger_of(path: &Path) -> Ledger {
@@ -758,17 +788,45 @@ mod tests {
         LedgerStore::new(&old.0).save(&kept).expect("the ledger is written");
 
         std::fs::write(&settings, "").expect("an installed app's settings");
-        take_over_record(&old.0, &settings, &dir);
+        let place = |portable: bool| DataPlace::At {
+            library: new.0.join("library"),
+            cache: None,
+            activation: Some(dir.clone()),
+            portable: portable.then(|| new.0.clone()),
+        };
+        let take = |portable| record_dir_from(&place(portable), Some(&old.0), Some(&settings)).expect("nothing fails");
+        assert_eq!(take(true).as_ref(), Some(&dir));
         assert!(!dir.exists(), "the record is the installed app's");
 
         std::fs::remove_file(&settings).expect("no installed app");
-        take_over_record(&old.0, &settings, &dir);
+        take(false);
+        assert!(!dir.exists(), "only a portable copy takes it over");
+        take(true);
         let store = LedgerStore::new(&dir);
         assert_eq!(store.load().expect("the ledger reads").files, kept.files);
 
         store.save(&own).expect("the ledger is written");
-        take_over_record(&old.0, &settings, &dir);
+        take(true);
         assert_eq!(store.load().expect("the ledger reads").files, own.files, "its own record stays");
+    }
+
+    #[test]
+    fn an_old_record_that_cannot_be_copied_is_taken_over_the_next_time_with_its_backup() {
+        let (old, new) = (temp_folder("record-cut-old"), temp_folder("record-cut-new"));
+        let (settings, dir) = (old.0.join("config.toml"), new.0.join("computer").join("user"));
+        std::fs::write(old.0.join(BACKUP), "the backup").expect("a backup is written");
+        // A folder in the record's place can't be read as a file.
+        std::fs::create_dir(old.0.join(LEDGER)).expect("a folder is made");
+        assert!(take_over_record(&old.0, &settings, &dir).is_err());
+        assert!(!dir.exists(), "nothing says it was taken over");
+        assert_eq!(std::fs::read_dir(new.0.join("computer")).expect("a folder").count(), 0, "nothing is left of the copy");
+
+        std::fs::remove_dir(old.0.join(LEDGER)).expect("the folder goes");
+        std::fs::write(old.0.join(LEDGER), "damaged").expect("a record is written");
+        take_over_record(&old.0, &settings, &dir).expect("it is taken over");
+        for name in [LEDGER, BACKUP] {
+            assert_eq!(std::fs::read(dir.join(name)).ok(), std::fs::read(old.0.join(name)).ok(), "{name}");
+        }
     }
 
     /// The system may spell the path of an active file in another way than the ledger.

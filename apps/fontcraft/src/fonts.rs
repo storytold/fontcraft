@@ -26,9 +26,8 @@ const SUITE_FONT_MIRROR: &str = "https://fonts.artcraft.build";
 
 /// Where the installed fonts and the font store are: in the user's folders, except that a portable
 /// copy has a font store of its own in its settings folder, as the store holds settings, previews
-/// and indexes beside its fonts. `CRAFT_FONT_STORE` names another store for both.
-pub fn environment(place: &DataPlace) -> FontEnv {
-    let mut env = FontEnv::from_process();
+/// and indexes beside its fonts. A store `env` names, from `CRAFT_FONT_STORE`, is used for both.
+pub fn environment(mut env: FontEnv, place: &DataPlace) -> FontEnv {
     if env.font_store.is_none() {
         env.font_store = place.portable().map(|dir| dir.join("fonts"));
     }
@@ -41,7 +40,7 @@ pub fn catalog(place: &DataPlace) -> Arc<Catalog> {
     if place.portable().is_none() {
         return Arc::clone(Catalog::global());
     }
-    Arc::clone(PORTABLE.get_or_init(|| Arc::new(Catalog::new(environment(place)))))
+    Arc::clone(PORTABLE.get_or_init(|| Arc::new(Catalog::new(environment(FontEnv::from_process(), place)))))
 }
 
 /// The Fonts panel and what it reads.

@@ -846,16 +846,24 @@ fn place_of(resolved: Resolved, data: Option<PathBuf>, cache: Option<PathBuf>) -
     }
 }
 
-/// A folder name for this user on this computer. Fonts are activated for one user of one computer,
-/// so a portable copy carried to another one starts there with none, and still knows its own when
-/// it is back.
-fn this_account() -> String {
-    let named = |names: [&str; 2]| names.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
-    let parts: Vec<String> = [named(["COMPUTERNAME", "HOSTNAME"]), named(["USERNAME", "USER"])].into_iter().flatten().collect();
-    if parts.is_empty() {
-        return "this-computer".to_owned();
-    }
-    parts.join("-").chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
+/// A folder for this user in one for this computer. Fonts are activated for one user of one
+/// computer, so a portable copy carried to another one starts there with none, and still knows its
+/// own when it is back.
+fn this_account() -> PathBuf {
+    let named = |names: [&str; 2]| names.iter().find_map(|name| std::env::var(name).ok()).unwrap_or_default();
+    account_folder(&named(["COMPUTERNAME", "HOSTNAME"]), &named(["USERNAME", "USER"]))
+}
+
+/// The folder of `user` on `computer`, another one for each pair: a character a folder's name may
+/// not hold is written as its number, and so is the `%` that marks one.
+fn account_folder(computer: &str, user: &str) -> PathBuf {
+    let folder = |name: &str| {
+        if name.is_empty() {
+            return "%".to_owned();
+        }
+        name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c.to_string() } else { format!("%{:x}%", u32::from(c)) }).collect()
+    };
+    Path::new(&folder(computer)).join(folder(user))
 }
 
 // Task empty.
@@ -976,7 +984,31 @@ pub enum InLibrary {
 
 #[cfg(test)]
 mod tests {
+    use craft::font_manager::FontEnv;
+
     use super::*;
+
+    #[test]
+    fn each_user_of_each_computer_has_a_folder_of_their_own() {
+        let accounts = [
+            ("pc", "alice.smith"),
+            ("pc", "alice_smith"),
+            ("pc", "alice%2e%smith"),
+            ("a-b", "c"),
+            ("a", "b-c"),
+            ("pc", ".."),
+            ("pc", ""),
+            ("", "pc"),
+        ];
+        let folders: std::collections::HashSet<PathBuf> = accounts.iter().map(|(computer, user)| account_folder(computer, user)).collect();
+        assert_eq!(folders.len(), accounts.len(), "{folders:?}");
+        for folder in folders {
+            assert!(
+                folder.components().all(|part| matches!(part, std::path::Component::Normal(_))) && folder.components().count() == 2,
+                "{folder:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_portable_copy_keeps_everything_of_its_own_in_its_folder_and_an_installed_one_nothing_there() {
@@ -987,12 +1019,15 @@ mod tests {
             vec![library.clone(), cache.clone().expect("a cache"), activation.clone().expect("a record")]
         };
         let portable = place(Rule::Portable);
-        let store = crate::fonts::environment(&portable).font_store.expect("a font store of its own");
+        let env = |font_store| FontEnv { font_store, ..FontEnv::default() };
+        let store = crate::fonts::environment(env(None), &portable).font_store.expect("a font store of its own");
+        let named = Some(PathBuf::from("named"));
+        assert_eq!(crate::fonts::environment(env(named.clone()), &portable).font_store, named, "the variable names another");
         for path in kept(&portable).into_iter().chain([store]) {
             assert!(path.starts_with(&own), "{} is in the copy's folder", path.display());
         }
         let installed = place(Rule::Platform);
-        assert_eq!(installed.portable(), None);
+        assert_eq!(crate::fonts::environment(env(None), &installed).font_store, None);
         for path in kept(&installed) {
             assert!(path.starts_with(&data) || path.starts_with(&cache), "{} is in the user's folders", path.display());
         }
