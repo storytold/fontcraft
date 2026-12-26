@@ -19,7 +19,7 @@ use craft_font_library::{Check, FaceFlags, FaceId, FileEntry, FileKey, Issue, Sc
 
 use crate::backend::{FileJob, OsError, OsFonts};
 use crate::conflicts::{Answer, Clash, Conflict, Conflicts, Finding, InstalledIndex, Places, choice, classify, version};
-use crate::journal::{Applied, Batch, Journal, JournalError, NewFile, ReadOnly, sha256_bytes, sha256_file};
+use crate::journal::{Applied, Batch, Journal, JournalError, NewFile, Progress, ReadOnly, sha256_bytes, sha256_file};
 use crate::ledger::{FileState, Ledger, LedgerFile};
 
 /// How long dropping the service waits for the worker; a worker stuck on an unresponsive drive is
@@ -358,6 +358,8 @@ struct Shared {
     /// Signals a new request, the end of one, and stop.
     signal: Condvar,
     state: Mutex<Arc<ActivationState>>,
+    /// How far the system calls of the request being handled have come.
+    progress: Mutex<Option<Progress>>,
     /// What deactivating every face on stop did: how many files were unregistered, or why not.
     stopped: Mutex<Option<Result<usize, String>>>,
 }
@@ -391,6 +393,7 @@ impl ActivationService {
             }),
             signal: Condvar::new(),
             state: Mutex::new(Arc::new(ActivationState::default())),
+            progress: Mutex::new(None),
             stopped: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
@@ -448,6 +451,12 @@ impl ActivationService {
         Arc::clone(&lock(&self.shared.state))
     }
 
+    /// How far the system calls of the request being handled have come; `None` when there are
+    /// none under way. The state shows the result once it is `None` again.
+    pub fn progress(&self) -> Option<Progress> {
+        *lock(&self.shared.progress)
+    }
+
     /// Reads [`ActivationService::state`] from another thread.
     pub fn state_reader(&self) -> impl Fn() -> Arc<ActivationState> + Send + Sync + use<> {
         let shared = Arc::clone(&self.shared);
@@ -458,6 +467,13 @@ impl ActivationService {
     /// handled any more.
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Whether a request waits or is being handled, which stopping the worker would drop or cut
+    /// short. A scan of the installed fonts alone changes nothing, and does not count.
+    pub fn working(&self) -> bool {
+        let queue = lock(&self.shared.queue);
+        self.is_running() && (queue.busy || !queue.requests.is_empty())
     }
 
     /// Waits until every queued request is handled and no scan of the installed fonts runs or waits
@@ -1937,7 +1953,12 @@ impl Worker {
         if batch.want.is_empty() && batch.unwant.is_empty() && batch.unregister.is_empty() && batch.register.is_empty() {
             return;
         }
-        match self.journal.apply(&*self.os, batch) {
+        let (shared, wake) = (&self.shared, &self.wake);
+        let mut report = |progress| {
+            *lock(&shared.progress) = Some(progress);
+            wake();
+        };
+        match self.journal.apply_reporting(&*self.os, batch, &mut report) {
             Ok(applied) => self.outcome(applied, wanted_by, known),
             Err(JournalError::ReadOnly(why)) => self.refused = Some(Refused::ReadOnly(why)),
             Err(e) => {
@@ -2008,6 +2029,7 @@ impl Worker {
             read: true,
             leaving: self.leaving.clone(),
         });
+        *lock(&self.shared.progress) = None;
         drop(queue);
         (self.wake)();
     }

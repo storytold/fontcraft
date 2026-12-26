@@ -2,12 +2,11 @@
 //! what it reads, Import over what importing does, Activation over the app's own settings,
 //! Online over the suite's font store, which every Craft app shares, and Start-up.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::behavior::Axis;
-use craft::egui::{Ui, vec2};
+use craft::egui::{Context, Event, Ui, vec2};
 use craft::font_manager::store::{Installer, PREVIEW_SERVICE_ENV, PreviewServiceSource, StoreError};
 use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
 use craft::menu::LanguageLabels;
@@ -17,7 +16,7 @@ use craft::theme::variant::Tone;
 use craft::theme_store::{AppearanceDraft, Target};
 use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Lazy, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
 use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::{Field, Help};
@@ -31,21 +30,25 @@ use craft::ui::patterns::preferences::{
 };
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
+use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::style::TypeRole;
 use craft::ui::text::{SelectableText, TextField};
+use craft::update::stack_dialogs::UpdateWords;
 
 use craft_font_library::MarkId;
 
 use crate::language::{self, Language};
 use crate::library::SEARCH_GUIDE;
 use crate::library::commands::LibraryCommand;
-use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES};
+use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES, Ticks};
 use crate::library::{Action, Library};
 use crate::look::SuiteLook;
 use crate::prefs::{FolderImport, FolderOrder, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
 use crate::startup::StartupPage;
+use crate::updates::{Offer, Updates};
 use crate::words::LibraryWords;
 
 /// The About page's id.
@@ -60,6 +63,13 @@ const ADDRESS_CHARS: u16 = 40;
 
 /// How long the confirmation's delete button waits before it takes a press, in seconds.
 const CONFIRM_ARMED_AFTER: f64 = 1.0;
+
+/// The fonts of the duplicates list that are looked at together: a block out of view costs what one
+/// font does.
+const LIST_BLOCK: usize = 40;
+
+/// The files the confirmation shows, or leaves out while they are out of view, together.
+const CONFIRM_GROUP: usize = 50;
 
 /// The room the Settings window keeps under a page, which the Duplicates list leaves free so that the
 /// page fits the window and only the list scrolls.
@@ -96,6 +106,126 @@ pub struct SettingsWindow {
     startup: StartupPage,
     /// Where the Appearance group's changes go: this app's own choice or every app's.
     appearance_target: Target,
+    /// The keyboard's way through the list of duplicates.
+    duplicates_walk: Walk,
+}
+
+/// How the keyboard reaches the fonts of a long list that were not in view yet. A font out of view is
+/// not drawn, so Tab doesn't know its controls until it was in view once: as the focus comes to a
+/// font beside one that is not drawn, the list scrolls so that it is.
+#[derive(Default)]
+struct Walk {
+    /// The font that has the focus, by its place in the list.
+    focused: Option<usize>,
+    /// The font the list scrolls to, until it is drawn there.
+    wanted: Option<usize>,
+    /// Whether the list was asked to scroll to the block of that font, and to the font. It is asked
+    /// once for each: asked in every pass, the scroll would start over in each.
+    asked: (bool, bool),
+    /// The copy whose path had the focus in the last pass. A press gives it to the path, to select in
+    /// it, but Tab passes over it.
+    path: Option<PathBuf>,
+    /// The font whose first copy the focus goes to once it is drawn, after a Tab from the last path
+    /// drawn, and the frame of that Tab: a frame can take several passes, each with the same input.
+    onward: Option<(usize, u64)>,
+    /// The blocks the last pass drew.
+    drawn: Vec<usize>,
+}
+
+impl Walk {
+    /// The block and the font the list is to scroll to in this pass. A block that is not drawn comes
+    /// into view first, and then the font in it.
+    fn ask(&self) -> (Option<usize>, Option<usize>) {
+        let Some(at) = self.wanted else { return (None, None) };
+        if self.drawn.contains(&(at / LIST_BLOCK)) {
+            (None, (!self.asked.1).then_some(at))
+        } else {
+            ((!self.asked.0).then_some(at / LIST_BLOCK), None)
+        }
+    }
+
+    /// Has the list scroll to the font `at`.
+    fn want(&mut self, ctx: &Context, at: Option<usize>) {
+        self.wanted = at;
+        self.asked = (false, false);
+        if at.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Goes on from the path that had the focus as a key moved it away: from text that is no stop of
+    /// its own Tab starts over at the window's end. The focus goes to the controls of the copy
+    /// before the path, or to the next copy, in this same pass or, with none drawn yet, once the
+    /// list of `len` fonts has scrolled to it. `copies` are the copies drawn, and `path` the one
+    /// whose path has the focus now. Returns the font the focus went to, and whether that was
+    /// backwards. F6 can't be told from Tab here: it takes a second press.
+    fn go_on(&mut self, ctx: &Context, copies: &[Stops], path: Option<&Path>, pointer: bool, len: usize) -> Option<(usize, bool)> {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((font, _)) = self.onward.filter(|(_, since)| *since != frame) {
+            // The user went elsewhere meanwhile.
+            if pointer || ctx.input(|input| input.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. }))) {
+                self.onward = None;
+            } else if let Some(tick) = copies.iter().find(|copy| copy.font == font).and_then(|copy| copy.tick)
+                && focus::request(ctx, tick)
+            {
+                self.onward = None;
+                return Some((font, false));
+            }
+        }
+        let left = std::mem::replace(&mut self.path, path.map(Path::to_path_buf))?;
+        let elsewhere = ctx.memory(|memory| memory.focused()).is_some();
+        if self.path.is_some() || pointer || !elsewhere {
+            return None;
+        }
+        let place = copies.iter().position(|copy| copy.path == left)?;
+        let back = ctx.input(|input| input.modifiers.shift);
+        let own = copies.get(place)?;
+        let next = copies.get(place + 1).filter(|_| !back);
+        // With no next copy drawn the focus waits on this one until it is.
+        self.onward = (!back && next.is_none() && own.font + 1 < len).then_some((own.font + 1, frame));
+        let (font, target) = next.map_or((own.font, own.show), |next| (next.font, next.tick));
+        focus::request(ctx, target?).then_some((font, back))
+    }
+
+    /// Notes what a pass drew, the fonts `drawn` of a list of `len`, and which of them, `focused`,
+    /// has the focus. With `pointer` it came there by the pointer, and the list stays put.
+    /// `gone_on` is what [`Walk::go_on`] did.
+    fn follow(&mut self, ctx: &Context, focused: Option<usize>, drawn: &[usize], len: usize, pointer: bool, gone_on: Option<(usize, bool)>) {
+        let (block, font) = self.ask();
+        self.asked = (self.asked.0 || block.is_some(), self.asked.1 || font.is_some());
+        self.drawn = drawn.iter().map(|at| at / LIST_BLOCK).collect();
+        self.drawn.dedup();
+        if self.asked.1 && self.wanted.is_some_and(|at| drawn.contains(&at)) {
+            self.wanted = None;
+        }
+        let missing = |at: usize| at < len && !drawn.contains(&at);
+        let before = |at: usize| at.checked_sub(1).filter(|&before| missing(before));
+        let focused = gone_on.map(|(at, _)| at).or(focused);
+        if focused == self.focused && gone_on.is_none() {
+            return;
+        }
+        let from = std::mem::replace(&mut self.focused, focused);
+        let Some(at) = focused.filter(|_| !pointer) else { return };
+        let back = gone_on.map_or_else(|| from.is_none_or(|from| from > at), |(_, back)| back);
+        let forwards = !back || before(at).is_none();
+        let next = if forwards {
+            // This one comes to the top, and what follows it into view.
+            (missing(at + 1) || missing(at + 2)).then_some(at)
+        } else {
+            // Backwards, or into the list from elsewhere: the one before comes to the top.
+            before(at)
+        };
+        self.want(ctx, next);
+    }
+}
+
+/// What Tab stops at in a copy's rows on the Duplicates page.
+struct Stops {
+    /// The font's place in the list.
+    font: usize,
+    path: PathBuf,
+    tick: Option<FocusTarget>,
+    show: Option<FocusTarget>,
 }
 
 /// The page that holds the Appearance group.
@@ -106,6 +236,11 @@ impl SettingsWindow {
     pub fn open_on(&mut self, page: &str) {
         self.open = true;
         page.clone_into(&mut self.state.selected);
+    }
+
+    /// Whether the window shows the About page, which says where updates stand.
+    pub fn shows_about(&self) -> bool {
+        self.open && self.state.selected == ABOUT && self.state.search.is_empty()
     }
 }
 
@@ -241,28 +376,25 @@ impl LibraryPage {
 /// What the Duplicates page shows, read as the window shows.
 struct DuplicatesPage {
     list: Arc<Vec<Duplicate>>,
-    ticked: BTreeSet<PathBuf>,
-    /// The fonts whose last copy is ticked.
-    lost: Vec<String>,
+    ticked: Ticks,
+    /// Why the ticked copies can't be deleted: they hold the last copy of a font.
+    keep_one: Option<String>,
     outcome: Option<Outcome>,
     /// The confirmation is open.
     confirming: bool,
 }
 
 impl DuplicatesPage {
-    fn of(library: &mut Library) -> DuplicatesPage {
+    fn of(library: &mut Library, words: &LibraryWords) -> DuplicatesPage {
         let list = library.duplicates();
-        // A copy the library no longer lists can't be ticked.
-        let listed: BTreeSet<&PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| &copy.path)).collect();
-        library.duplicates.ticked.retain(|path| listed.contains(path));
-        let ticked = library.duplicates.ticked.clone();
+        let ticked = library.ticked_copies();
         // With nothing ticked the confirmation closes, and ticking copies again doesn't reopen it.
         if ticked.is_empty() {
             library.duplicates.confirming = false;
         }
-        let lost = library.lost_copies(&ticked);
+        let keep_one = library.keep_one(words);
         let (outcome, confirming) = (library.duplicates.outcome.clone(), library.duplicates.confirming);
-        DuplicatesPage { list, ticked, lost, outcome, confirming }
+        DuplicatesPage { list, ticked, keep_one, outcome, confirming }
     }
 }
 
@@ -337,8 +469,12 @@ struct Pages<'a> {
     import: ImportPrefs,
     asks: Vec<LibraryAsk>,
     startup: &'a mut StartupPage,
+    duplicates_walk: &'a mut Walk,
     /// The Duplicates page, as the library last listed it.
-    duplicates: DuplicatesPage,
+    duplicates: Option<DuplicatesPage>,
+    updates: &'a Updates,
+    /// The offer of an update the user took on the About page.
+    update: Option<Offer>,
     /// The interface language and its choices, as (stored value, label).
     language: &'a Language,
     language_words: Arc<LanguageLabels>,
@@ -820,7 +956,7 @@ impl PreferencesModel for Pages<'_> {
         if page == DUPLICATES {
             self.duplicates_page(ui);
         } else if page == ABOUT {
-            about_page(ui, self.words);
+            self.update = about_page(ui, self.words, self.updates).or(self.update);
         }
         false
     }
@@ -828,22 +964,62 @@ impl PreferencesModel for Pages<'_> {
     fn reset_page(&mut self, _: &str) {}
 
     fn nested(&mut self, ui: &mut Ui) {
-        if self.duplicates.confirming {
-            self.confirm_delete(ui);
+        if let Some(ticked) = self.duplicates.as_ref().filter(|page| page.confirming).map(|page| page.ticked.clone()) {
+            self.confirm_delete(ui, &ticked);
         }
     }
 }
 
-/// Settings › About: the app's name, version and what it is, and the search guide.
-fn about_page(ui: &mut Ui, words: &LibraryWords) {
+/// Settings › About: the app's name, version and what it is, its updates, and the search guide.
+/// Returns the offer of an update the user took.
+fn about_page(ui: &mut Ui, words: &LibraryWords, updates: &Updates) -> Option<Offer> {
+    let mut taken = None;
     Stack::new().show(ui, |ui, _| {
         Text::new(Label::from(crate::NAME)).role(TypeRole::Heading).show(ui);
         Text::new(Label::from(words.about_version.fill(&[("version", env!("CARGO_PKG_VERSION"))]).to_string())).shade(Shade::Muted).show(ui);
         Text::new(words.about_blurb.clone()).show(ui);
+        Text::new(words.about_updates.clone()).role(TypeRole::Heading).show(ui);
+        taken = updates_section(ui, updates);
         Text::new(words.about_help.clone()).role(TypeRole::Heading).show(ui);
         Text::new(words.about_search_guide.clone()).shade(Shade::Muted).show(ui);
         Link::new(words.search_guide.clone()).url(SEARCH_GUIDE).tooltip(Label::from(SEARCH_GUIDE)).show(ui);
     });
+    taken
+}
+
+/// Where the updates stand, the button that takes a newer version, and the one that looks for one.
+/// Returns the offer the user took.
+fn updates_section(ui: &mut Ui, updates: &Updates) -> Option<Offer> {
+    let words = Env::of(ui).words::<UpdateWords>();
+    let line = updates.line(&words);
+    let offer = updates.offer();
+    if let Some((line, bad)) = &line {
+        let tone = match offer {
+            _ if *bad => Tone::Bad,
+            Some(_) => Tone::Good,
+            None => Tone::Info,
+        };
+        Notice::new(tone, line.clone()).layout(NoticeLayout::Inline).show(ui);
+    }
+    let mut taken = None;
+    Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
+        if let Some(offer) = offer {
+            let label = match offer {
+                Offer::Install => &words.update_and_restart,
+                Offer::Download => &words.download,
+                Offer::Restart => &words.restart_to_update,
+            };
+            if Button::new(label.clone()).show(ui).clicked() {
+                taken = Some(offer);
+            }
+        }
+        // It fires the Help menu's command.
+        Button::command(LibraryCommand::CheckForUpdates).label(words.check_title.clone()).variant(Variant::SECONDARY).show(ui);
+        if let Some(url) = updates.whats_new() {
+            Link::new(words.whats_new.clone()).url(url.to_owned()).show(ui);
+        }
+    });
+    taken
 }
 
 /// How the last deletion went, in a line: how many files it deleted and how many stayed, or why it
@@ -895,7 +1071,13 @@ impl Pages<'_> {
         let words = self.words;
         let env = Env::of(ui);
         let (format, units, dates) = (env.format(), env.units(), env.dates());
-        let page = &self.duplicates;
+        let height = env.tokens.size.control.sm;
+        let walk = &mut *self.duplicates_walk;
+        let Some(page) = &self.duplicates else {
+            // The page was picked in this pass; the next one has read what it shows.
+            ui.ctx().request_repaint();
+            return;
+        };
         let asks = &mut self.asks;
         if page.list.is_empty() {
             Stack::new().show(ui, |ui, _| {
@@ -919,13 +1101,13 @@ impl Pages<'_> {
             ("copies", words.duplicates_extra.text(extra, &format.integer(extra)).as_str()),
         ]);
         let ticked = page.ticked.len() as u64;
-        let (tone, line) = match &page.outcome {
-            _ if !page.lost.is_empty() => (Some(Tone::Warn), words.duplicates_keep_one.fill(&[("fonts", page.lost.join(", ").as_str())]).to_string()),
-            Some(outcome) => {
+        let (tone, line) = match (&page.keep_one, &page.outcome) {
+            (Some(why), _) => (Some(Tone::Warn), why.clone()),
+            (None, Some(outcome)) => {
                 let (tone, line) = outcome_line(outcome, words, format);
                 (Some(tone), line)
             }
-            None => (None, summary.to_string()),
+            (None, None) => (None, summary.to_string()),
         };
         Stack::new().show(ui, |ui, _| {
             Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
@@ -954,43 +1136,79 @@ impl Pages<'_> {
             let room = (shown - PAGE_FOOT).max(LEAST_LIST);
             let list = Stack::new().fill().room_height(room).scroll(Scroll::vertical()).label(words.duplicates_page.clone());
             list.show(ui, |ui, _| {
-                for duplicate in page.list.iter() {
-                    Stack::new().id_salt(duplicate.id).gap(Gap::Tight).show(ui, |ui, _| {
-                        Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
-                        for copy in &duplicate.copies {
-                            let folder = copy
-                                .path
-                                .parent()
-                                .and_then(|folder| folder.file_name())
-                                .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
-                            let path = copy.path.display().to_string();
-                            let mut facts = vec![units.file_size(copy.stamp.len)];
-                            facts.extend(copy.modified.map(|secs| {
-                                let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
-                                words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
-                            }));
-                            let facts = facts.join(" · ");
-                            Stack::new().id_salt(copy.path.as_path()).gap(Gap::None).show(ui, |ui, _| {
-                                Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
-                                    let mut on = page.ticked.contains(&copy.path);
-                                    let was = on;
-                                    Checkbox::new(Bind::bound(&mut on)).label(Label::from(folder.clone())).description(path.clone()).show(ui);
-                                    if on != was {
-                                        asks.push(LibraryAsk::Tick(copy.path.clone(), on));
-                                    }
-                                    Text::new(Label::from(facts.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                                    // Its name says which file it shows; it paints the plain verb.
-                                    let name = words.duplicates_show_named.fill(&[("file", path.as_str())]);
-                                    let show =
-                                        Button::new(Label::from(name.to_string())).painted(words.duplicates_show.clone()).variant(Variant::GHOST);
-                                    if show.show(ui).clicked() {
-                                        asks.push(LibraryAsk::Reveal(copy.path.clone()));
+                let focus = ui.ctx().memory(|memory| memory.focused()).and_then(|id| ui.ctx().read_response(id)).map(|focus| focus.rect);
+                let (mut focused, mut drawn) = (None, Vec::new());
+                let (mut copies, mut on_path) = (Vec::new(), None);
+                // Out of view a font takes the room it had, or about what it needs, and is not drawn.
+                let about = |duplicate: &Duplicate| height * (1 + 2 * duplicate.copies.len()) as f32;
+                let (ask_block, ask_font) = walk.ask();
+                for (block, some) in page.list.chunks(LIST_BLOCK).enumerate() {
+                    let list = Lazy::new(("block", block), some.iter().map(about).sum()).reveal(ask_block == Some(block));
+                    list.show(ui, |ui| {
+                        Stack::new().id_salt(("block", block)).show(ui, |ui, _| {
+                            for (at, duplicate) in (block * LIST_BLOCK..).zip(some) {
+                                Lazy::new(duplicate.id, about(duplicate)).reveal(ask_font == Some(at)).show(ui, |ui| {
+                                    Stack::new().id_salt(duplicate.id).gap(Gap::Tight).show(ui, |ui, _| {
+                                        Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
+                                        for copy in &duplicate.copies {
+                                            let folder = copy
+                                                .path
+                                                .parent()
+                                                .and_then(|folder| folder.file_name())
+                                                .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                                            let path = copy.path.display().to_string();
+                                            let mut facts = vec![units.file_size(copy.stamp.len)];
+                                            facts.extend(copy.modified.map(|secs| {
+                                                let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
+                                                words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
+                                            }));
+                                            let facts = facts.join(" · ");
+                                            Stack::new().id_salt(copy.path.as_path()).gap(Gap::None).show(ui, |ui, _| {
+                                                Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
+                                                    let mut on = page.ticked.contains(&copy.path);
+                                                    let was = on;
+                                                    let tick = Checkbox::new(Bind::bound(&mut on))
+                                                        .label(Label::from(folder.clone()))
+                                                        .description(path.clone());
+                                                    let ctx = ui.ctx().clone();
+                                                    let (_, tick) = focus::stops_in(&ctx, || tick.show(ui));
+                                                    if on != was {
+                                                        asks.push(LibraryAsk::Tick(copy.path.clone(), on));
+                                                    }
+                                                    Text::new(Label::from(facts.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                                                    // Its name says which file it shows; it paints the plain verb.
+                                                    let name = words.duplicates_show_named.fill(&[("file", path.as_str())]);
+                                                    let show = Button::new(Label::from(name.to_string()))
+                                                        .painted(words.duplicates_show.clone())
+                                                        .variant(Variant::GHOST);
+                                                    let (shown, show) = focus::stops_in(&ctx, || show.show(ui));
+                                                    if shown.clicked() {
+                                                        asks.push(LibraryAsk::Reveal(copy.path.clone()));
+                                                    }
+                                                    copies.push(Stops { font: at, path: copy.path.clone(), tick: tick.first, show: show.first });
+                                                });
+                                                let ctx = ui.ctx().clone();
+                                                let line = path_line(&path, words).shade(Shade::Muted);
+                                                if focus::stops_in(&ctx, || line.show(ui)).1.focused {
+                                                    on_path = Some(copy.path.as_path());
+                                                }
+                                            });
+                                        }
+                                    });
+                                    drawn.push(at);
+                                    if focus.is_some_and(|focus| ui.min_rect().contains(focus.center())) {
+                                        focused = Some(at);
                                     }
                                 });
-                                path_line(&path, words).shade(Shade::Muted).show(ui);
-                            });
-                        }
+                            }
+                        })
                     });
+                }
+                // A run that only measures the page draws nothing and leaves that for the run after it.
+                if !ui.is_sizing_pass() && !measure::active(ui.ctx()) {
+                    let pointer = ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
+                    let gone_on = walk.go_on(ui.ctx(), &copies, on_path, pointer, page.list.len());
+                    walk.follow(ui.ctx(), focused, &drawn, page.list.len(), pointer, gone_on);
                 }
                 if let Some(outcome) = &page.outcome {
                     left(ui, outcome, words);
@@ -1002,13 +1220,14 @@ impl Pages<'_> {
     /// The confirmation of the deletion, in the settings window: what is deleted, file by file,
     /// and that it is for good. Cancel closes it; the delete button waits a moment before it
     /// takes a press, so a double click on the page's button doesn't confirm it.
-    fn confirm_delete(&mut self, ui: &mut Ui) {
+    fn confirm_delete(&mut self, ui: &mut Ui, ticked: &Ticks) {
         let words = self.words;
         let env = Env::of(ui);
         let format = env.format();
         let cancel = env.words::<CommonWords>().cancel.clone();
-        let paths: Vec<PathBuf> = self.duplicates.ticked.iter().cloned().collect();
+        let paths: Vec<&PathBuf> = ticked.iter().collect();
         let n = paths.len() as u64;
+        let height = env.tokens.size.control.sm;
         let shown = format.integer(n);
         let mut open = true;
         let warning = if cfg!(windows) { &words.duplicates_confirm_warning_windows } else { &words.duplicates_confirm_warning };
@@ -1025,8 +1244,14 @@ impl Pages<'_> {
                     Text::new(words.duplicates_confirm_question.text(n, &shown)).role(TypeRole::Heading).show(ui);
                     Text::new(words.duplicates_confirm_from.text(n, &shown)).show(ui);
                     Stack::new().gap(Gap::None).show(ui, |ui, _| {
-                        for path in &paths {
-                            path_line(&path.display().to_string(), words).show(ui);
+                        for (at, some) in paths.chunks(CONFIRM_GROUP).enumerate() {
+                            Lazy::new(("confirmed", at), some.len() as f32 * height).show(ui, |ui| {
+                                Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                                    for path in some {
+                                        path_line(&path.display().to_string(), words).show(ui);
+                                    }
+                                });
+                            });
                         }
                     });
                     Notice::new(Tone::Bad, warning.clone()).layout(NoticeLayout::Inline).show(ui);
@@ -1036,7 +1261,7 @@ impl Pages<'_> {
         if out.output.closed.is_some() || !open {
             self.asks.push(LibraryAsk::CloseConfirmation);
             if out.output.picked == Some(0) {
-                self.asks.push(LibraryAsk::Delete(paths));
+                self.asks.push(LibraryAsk::Delete(ticked.iter().cloned().collect()));
             }
         }
     }
@@ -1195,7 +1420,9 @@ pub fn show(
     let quit = settings.lock().get().activation.deactivate_on_quit;
     let refused = library.activation.state().refused.is_some();
     let page = LibraryPage::of(library, settings);
-    let duplicates = DuplicatesPage::of(library);
+    // Read only for the page that shows, or that a search may show in place of the picked one.
+    let state = &library.activation_ui.settings.state;
+    let duplicates = (state.selected == DUPLICATES || !state.search.is_empty()).then(|| DuplicatesPage::of(library, &words));
     let window = &mut library.activation_ui.settings;
     let mut pages = Pages {
         look: &mut *look,
@@ -1210,7 +1437,10 @@ pub fn show(
         import: settings.lock().get().import.clone(),
         asks: Vec::new(),
         startup: &mut window.startup,
+        duplicates_walk: &mut window.duplicates_walk,
         duplicates,
+        updates: &library.updates,
+        update: None,
         language,
         language_words,
         languages,
@@ -1226,7 +1456,7 @@ pub fn show(
         .remember(SaveKey::new("fontcraft.settings"))
         .automation_key("settings")
         .show(ui, &mut pages);
-    let (deactivate, asks) = (pages.deactivate, pages.asks);
+    let (deactivate, asks, update) = (pages.deactivate, pages.asks, pages.update);
     let (target, group_shown) = (pages.appearance_target, pages.appearance_shown);
     if let Some(code) = pages.chosen_language {
         commands::fire(ui.ctx(), language::command(&code), FireSource::Pointer);
@@ -1236,6 +1466,10 @@ pub fn show(
     look.preview(preview.as_ref());
     if deactivate {
         library.deactivate_all();
+    }
+    if let Some(offer) = update {
+        library.updates.take(offer);
+        ui.ctx().request_repaint();
     }
     for ask in asks {
         ask.carry_out(library);

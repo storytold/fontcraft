@@ -11,6 +11,7 @@
 //! Nothing is written, and no system call made, while the journal is read-only: when the ledger
 //! can't be used, when another process holds the activation lock, or when the folder can't be.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -83,6 +84,40 @@ pub struct NewFile {
     pub faces: Vec<FaceId>,
     /// Their PostScript names, in the same order; empty for a face without one.
     pub postscript: Vec<String>,
+}
+
+/// The most files unregistered in one call: Windows takes about as long for one as for this many.
+const UNREGISTER_WAVE: usize = 256;
+/// The most files registered in one call.
+const REGISTER_WAVE: usize = 16;
+
+/// How far the system calls of a batch have come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// Files are being registered; else unregistered.
+    pub activate: bool,
+    /// The files the system has answered for.
+    pub done: usize,
+    /// The files it is asked for.
+    pub total: usize,
+}
+
+/// The answers of `call` for `items`, asked for at most `wave` at a time; `report` gets how many
+/// there are before each call, and of how many.
+fn in_waves<T, R>(
+    items: &[T],
+    wave: usize,
+    call: impl Fn(&[T]) -> Vec<Result<R, OsError>>,
+    report: &mut dyn FnMut(usize, usize),
+) -> Vec<Result<R, OsError>> {
+    let mut answers = Vec::with_capacity(items.len());
+    for asked in items.chunks(wave) {
+        report(answers.len(), items.len());
+        let mut given = call(asked);
+        given.resize_with(asked.len(), || Err(OsError::Failed("no answer from the system".into())));
+        answers.append(&mut given);
+    }
+    answers
 }
 
 /// One batch of changes, written and applied together.
@@ -265,6 +300,11 @@ impl Journal {
     /// after. The caller tells the system's programs ([`OsFonts::refresh`]) when that is due
     /// ([`Journal::take_notice_due`]), whatever this returns, once its own state is up to date.
     pub fn apply(&mut self, os: &dyn OsFonts, batch: Batch) -> Result<Applied, JournalError> {
+        self.apply_reporting(os, batch, &mut |_| {})
+    }
+
+    /// [`Journal::apply`], telling `report` how far the system calls have come.
+    pub fn apply_reporting(&mut self, os: &dyn OsFonts, batch: Batch, report: &mut dyn FnMut(Progress)) -> Result<Applied, JournalError> {
         self.writable()?;
         let before = self.ledger.clone();
         let mut applied = Applied::default();
@@ -318,7 +358,8 @@ impl Journal {
                 }
             }
         }
-        self.ledger.intents.retain(|i| !batch.unwant.contains(&i.face));
+        let unwant: HashSet<FaceId> = batch.unwant.into_iter().collect();
+        self.ledger.intents.retain(|i| !unwant.contains(&i.face));
         let since = now();
         for face in batch.want {
             if !self.ledger.wants(face) {
@@ -340,14 +381,17 @@ impl Journal {
         self.changes += 1;
         self.notice_due = true;
         let artifacts: Vec<Artifact> = removing.iter().map(|(_, a)| a.clone()).collect();
-        let unregistered = if artifacts.is_empty() { Vec::new() } else { os.unregister(&artifacts) };
+        let unregistered = in_waves(&artifacts, UNREGISTER_WAVE, |wave| os.unregister(wave), &mut |done, total| {
+            report(Progress { activate: false, done, total });
+        });
         let jobs: Vec<FileJob> = adding.iter().map(|(_, job)| job.clone()).collect();
-        let registered = if jobs.is_empty() { Vec::new() } else { os.register(&jobs) };
+        let registered = in_waves(&jobs, REGISTER_WAVE, |wave| os.register(wave), &mut |done, total| {
+            report(Progress { activate: true, done, total });
+        });
 
         // Step 3: the outcome.
         let mut gone = Vec::new();
-        for (i, (path, artifact)) in removing.into_iter().enumerate() {
-            let outcome = unregistered.get(i).cloned().unwrap_or_else(|| Err(OsError::Failed("no answer from the system".into())));
+        for ((path, artifact), outcome) in removing.into_iter().zip(unregistered) {
             let at = self.ledger.files.iter().position(|f| f.path == path && f.state == FileState::Removing);
             match (&outcome, at) {
                 (Ok(()), Some(at)) => {
@@ -363,8 +407,7 @@ impl Journal {
             }
             applied.unregistered.push((path, outcome));
         }
-        for (i, (path, job)) in adding.into_iter().enumerate() {
-            let outcome = registered.get(i).cloned().unwrap_or_else(|| Err(OsError::Failed("no answer from the system".into())));
+        for ((path, job), outcome) in adding.into_iter().zip(registered) {
             let at = self.ledger.files.iter().position(|f| f.path == path && f.state == FileState::Adding);
             match (outcome, at) {
                 (Ok(artifact), Some(at)) => {

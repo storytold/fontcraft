@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,9 @@ pub(crate) const PAGE: &str = "duplicates";
 
 /// The most links followed from a file to the one it leads to.
 const MAX_LINKS: usize = 40;
+
+/// The most fonts a line names; an ellipsis stands for the rest.
+const NAMES: usize = 20;
 
 /// One copy of a font: its file and the file's stamp as the library read it, and its modification
 /// time in seconds since 1970.
@@ -72,12 +76,47 @@ pub struct Outcome {
     pub refused: Option<String>,
 }
 
+/// The files ticked for deletion. Copying them is cheap, and each change gives them another
+/// `revision`, so what is worked out from them is kept until then.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ticks {
+    files: Arc<BTreeSet<PathBuf>>,
+    revision: u64,
+}
+
+impl Ticks {
+    /// Ticks `files` alone.
+    pub(crate) fn set(&mut self, files: BTreeSet<PathBuf>) {
+        **self = files;
+    }
+}
+
+impl Deref for Ticks {
+    type Target = BTreeSet<PathBuf>;
+
+    fn deref(&self) -> &BTreeSet<PathBuf> {
+        &self.files
+    }
+}
+
+impl DerefMut for Ticks {
+    fn deref_mut(&mut self) -> &mut BTreeSet<PathBuf> {
+        self.revision += 1;
+        Arc::make_mut(&mut self.files)
+    }
+}
+
 /// The ticked copies, the deletion under way and the last one's outcome.
 #[derive(Default)]
 pub struct State {
     /// The files ticked for deletion, each as the library listed it when it was ticked
     /// ([`State::follow`]).
-    pub(crate) ticked: BTreeSet<PathBuf>,
+    pub(crate) ticked: Ticks,
+    /// The ticks' revision and the list they were last compared with.
+    checked: Option<(u64, Arc<Vec<Duplicate>>)>,
+    /// The fonts whose last copy is ticked, and what they were worked out from: the ticks, the
+    /// snapshot, and the files on their way to the trash.
+    lost: RefCell<Option<(LostKey, Arc<Vec<String>>)>>,
     /// The confirmation is open.
     pub(crate) confirming: bool,
     /// The list, the generation of the snapshot it was worked out from, and the files left out of it,
@@ -95,7 +134,16 @@ pub struct State {
     pub(super) during_read: Option<Box<dyn Fn()>>,
 }
 
+/// The ticks' revision, the snapshot's generation and the files on their way to the trash.
+type LostKey = (u64, u64, BTreeSet<PathBuf>);
+
 impl State {
+    /// Whether the list was worked out since the library opened.
+    #[cfg(test)]
+    pub(super) fn was_listed(&self) -> bool {
+        self.listed.is_some()
+    }
+
     /// A deletion is under way: its fonts are being deactivated, or activated again.
     pub(crate) fn busy(&self) -> bool {
         self.waiting.is_some() || self.reactivate.is_some()
@@ -104,7 +152,7 @@ impl State {
     /// Unticks the files the library read again or no longer has: `before` is the library the
     /// ticks were set in, `now` the one shown from here on.
     pub(super) fn follow(&mut self, before: &Snapshot, now: &Snapshot) {
-        if before.generation != now.generation {
+        if before.generation != now.generation && !self.ticked.is_empty() {
             self.ticked.retain(|path| library_file(before, path).map(|file| &file.key) == library_file(now, path).map(|file| &file.key));
         }
     }
@@ -166,7 +214,7 @@ pub fn duplicates(snapshot: &Snapshot, leaving: &BTreeSet<PathBuf>) -> Vec<Dupli
             Some(Duplicate { id: face.id, name: face_name(snapshot, face), copies })
         })
         .collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    list.sort_by_cached_key(|duplicate| (duplicate.name.to_lowercase(), duplicate.name.clone()));
     list
 }
 
@@ -350,7 +398,10 @@ impl Drop for Probe {
 /// `listed` ones, though not on disk as listed. A folder of `away` is not looked at until it is
 /// back, so its files are not waited for.
 fn awaited<'f>(mut listed: impl Iterator<Item = &'f FileKey>, gone: &[FileKey], away: &[PathBuf]) -> bool {
-    listed.any(|key| gone.contains(key) && !away.iter().any(|root| key.path.starts_with(root)) && !unchanged(&key.path, key.stamp))
+    let gone: BTreeMap<&Path, &FileKey> = gone.iter().map(|key| (key.path.as_path(), key)).collect();
+    listed.any(|key| {
+        gone.get(key.path.as_path()) == Some(&key) && !away.iter().any(|root| key.path.starts_with(root)) && !unchanged(&key.path, key.stamp)
+    })
 }
 
 /// Why the file `key`, whose deletion was confirmed, can't be deleted now; `None` when it can.
@@ -473,6 +524,20 @@ impl Library {
         }
     }
 
+    /// The ticked files. One the list no longer has can't be ticked.
+    pub(crate) fn ticked_copies(&mut self) -> Ticks {
+        let list = self.duplicates();
+        let ticked = &mut self.duplicates.ticked;
+        if !self.duplicates.checked.as_ref().is_some_and(|(revision, with)| *revision == ticked.revision && Arc::ptr_eq(with, &list)) {
+            let listed: BTreeSet<&PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| &copy.path)).collect();
+            if ticked.iter().any(|path| !listed.contains(path)) {
+                ticked.retain(|path| listed.contains(path));
+            }
+            self.duplicates.checked = Some((ticked.revision, list));
+        }
+        self.duplicates.ticked.clone()
+    }
+
     /// Deletes the files `paths` for good, once their active fonts are deactivated, each if it is
     /// ticked and nothing else keeps it ([`why_it_stays`]). Refused as a whole, with the reason in
     /// the outcome, while another deletion is under way, while a path is not a file of the
@@ -550,7 +615,9 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
                     Err(why) => outcome.failed.push((key.path, why)),
                 }
             }
-            library.duplicates.ticked.retain(|path| !gone.iter().any(|key| key.path == *path));
+            for key in &gone {
+                library.duplicates.ticked.remove(&key.path);
+            }
             library.service.rescan();
             let n = outcome.deleted as u64;
             let deleted = words.duplicates_deleted.text(n, &format.integer(n)).to_string();
@@ -582,21 +649,38 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
 }
 
 impl Library {
-    /// The names of the fonts whose last copy is among the files `ticked`: the others are ticked,
-    /// gone, changed or on their way to the trash. Read each frame, so links between copies are left
-    /// to the deletion.
-    pub(crate) fn lost_copies(&self, ticked: &BTreeSet<PathBuf>) -> Vec<String> {
-        let goes = |path: &Path| ticked.contains(path) || self.trash.leaving(path);
-        lost(&self.snapshot, ticked, &|key: &FileKey| !goes(&key.path) && unchanged(&key.path, key.stamp))
+    /// The names of the fonts whose last copy is among the ticked files: the others are ticked or
+    /// on their way to the trash. Asked for each frame, so it goes by the files as the library read
+    /// them: what changed on disk since, and links between copies, are left to the deletion, which
+    /// looks at each file.
+    fn lost_copies(&self) -> Arc<Vec<String>> {
+        let ticked = &self.duplicates.ticked;
+        if ticked.is_empty() {
+            return Arc::default();
+        }
+        let key = (ticked.revision, self.snapshot.generation, self.trash.leaving_files());
+        let mut kept = self.duplicates.lost.borrow_mut();
+        match &*kept {
+            Some((of, lost)) if *of == key => Arc::clone(lost),
+            _ => {
+                let names = Arc::new(lost(&self.snapshot, ticked, &|file: &FileKey| !ticked.contains(&file.path) && !key.2.contains(&file.path)));
+                *kept = Some((key, Arc::clone(&names)));
+                names
+            }
+        }
     }
 
     /// Why the ticked copies can't be deleted: they hold the last copy of a font.
     pub(crate) fn keep_one(&self, words: &LibraryWords) -> Option<String> {
-        if self.duplicates.ticked.is_empty() {
+        let lost = self.lost_copies();
+        if lost.is_empty() {
             return None;
         }
-        let lost = self.lost_copies(&self.duplicates.ticked);
-        (!lost.is_empty()).then(|| words.duplicates_keep_one.fill(&[("fonts", lost.join(", ").as_str())]).to_string())
+        let mut fonts = lost.iter().take(NAMES).map(String::as_str).collect::<Vec<_>>().join(", ");
+        if lost.len() > NAMES {
+            fonts.push_str(", …");
+        }
+        Some(words.duplicates_keep_one.fill(&[("fonts", fonts.as_str())]).to_string())
     }
 
     /// Opens Settings on the Duplicates page.

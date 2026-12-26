@@ -63,6 +63,7 @@ use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
 use craft::ui::runtime::open;
 
 use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
+use crate::updates::Updates;
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
@@ -265,6 +266,10 @@ pub struct Library {
     pub(crate) rescan_shown: Option<Instant>,
     /// Whether the start of the rescan the status bar shows was announced.
     pub(crate) rescan_said: bool,
+    /// Updates of the app.
+    pub(crate) updates: Updates,
+    /// Whether a screen reader heard that many fonts are being activated, or deactivated.
+    pub(crate) underway_said: Option<bool>,
     /// The activation worker and each family's activation summary.
     pub(crate) activation: activation::Activation,
     /// The fonts installed on the system, which the service lists beside the library's.
@@ -406,6 +411,8 @@ impl Library {
             focused: true,
             rescan_shown: None,
             rescan_said: false,
+            updates: Updates::default(),
+            underway_said: None,
             activation,
             installed,
             installed_files: None,
@@ -667,6 +674,13 @@ impl Library {
         self.actions.push(action);
     }
 
+    /// Whether something is under way that closing the app would cut short, so an update waits for it.
+    pub(crate) fn working(&self) -> bool {
+        let reading = self.service.rescanning() || self.service.status().progress.is_some();
+        let files = self.exports.busy() || self.printing.busy() || self.import.busy(reading) || self.trash.busy();
+        files || self.duplicates.busy() || self.caches.busy() || self.activation.working()
+    }
+
     /// Carries out what the sidebar and the body asked for this pass, with the Host's file
     /// service and the window's dialogs, and reads the answers of earlier asks.
     pub fn act(&mut self, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format) {
@@ -764,6 +778,10 @@ impl Library {
         }
         // Again, so a batch asked for in this pass starts in it.
         import::pump(self, host, dialogs, words, cancel, format);
+        // Last, so an update that closes the app sees the work this pass started.
+        let about_shows = self.activation_ui.settings.shows_about();
+        let can_close = !self.working();
+        self.updates.pump(&self.repaint, dialogs, about_shows, can_close);
     }
 
     /// Adds the folders among `paths` to the library, at the end of its order.

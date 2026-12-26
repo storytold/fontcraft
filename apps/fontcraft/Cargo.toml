@@ -46,6 +46,8 @@ craft = { workspace = true, features = [
     # The Tester tab's text, typed in the face: craft-text's editor.
     "text",
     "theme-store",
+    # Looking for a newer version of the app, and installing it.
+    "update",
     "window",
 ] }
 # Screen reader support in the window, and copies that reach the system clipboard: without

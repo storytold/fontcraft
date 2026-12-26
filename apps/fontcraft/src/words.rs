@@ -304,6 +304,10 @@ craft::ui::words! {
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
+        activating: "fontLibrary.activating" = "Activating fonts…";
+        activating_count: template "fontLibrary.activatingCount" = "Activating fonts: {done} of {total}";
+        deactivating: "fontLibrary.deactivating" = "Deactivating fonts…";
+        deactivating_count: template "fontLibrary.deactivatingCount" = "Deactivating fonts: {done} of {total}";
         act_page: "fontLibrary.actPage" = "Activation";
         appearance_page: "fontLibrary.appearancePage" = "Appearance";
         interface_language_help: "fontLibrary.interfaceLanguageHelp" = "The language of the menus, buttons and messages. Automatic follows the system's language.";
@@ -1126,6 +1130,7 @@ craft::ui::words! {
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
         about_page: "fontLibrary.aboutPage" = "About";
         about_version: template "fontLibrary.aboutVersion" = "Version {version}";
+        about_updates: "fontLibrary.aboutUpdates" = "Updates";
         about_help: "fontLibrary.aboutHelp" = "Help";
         about_search_guide: "fontLibrary.aboutSearchGuide" = "How the search box works: leaving words out with -, picking among words with +, and filters such as in:, is:, style: and has:.";
         duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: the same font in several files, for example in two project folders. Tick the copies you want to delete. Fonts installed on this computer are not listed.";
