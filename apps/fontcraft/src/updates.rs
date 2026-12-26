@@ -50,13 +50,15 @@ pub struct Updates {
     taken: Option<Offer>,
     /// The newest release's tag, with whether this copy can install it itself.
     installs: Option<(String, bool)>,
+    /// The app was asked to close, so the update that is ready installs.
+    closes: bool,
     /// An update was installed or is being installed, so the app is to close.
     installing: bool,
 }
 
 impl Default for Updates {
     fn default() -> Self {
-        Updates { updater: Updater::new(&APP, VERSION), start: false, check: false, taken: None, installs: None, installing: false }
+        Updates { updater: Updater::new(&APP, VERSION), start: false, check: false, taken: None, installs: None, installing: false, closes: false }
     }
 }
 
@@ -64,6 +66,12 @@ impl Updates {
     /// Looks for a newer version once, and says nothing unless there is one.
     pub fn check_at_start(&mut self) {
         self.start = true;
+    }
+
+    /// Whether the app was asked to close for an update since the last call. It ends then, also when
+    /// closing the window would keep it in the system tray.
+    pub fn take_close(&mut self) -> bool {
+        std::mem::take(&mut self.closes)
     }
 
     /// Looks for a newer version now, and says what came of it.
@@ -175,7 +183,10 @@ impl Updates {
         match self.updater.run(dialogs, can_close) {
             Action::OpenUrl(url) => open::request_open(ctx, open::OpenRequest::url(&url, true)),
             // The app closes as when the user closes it; the update installs once it has.
-            Action::Close => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
+            Action::Close => {
+                self.closes = true;
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            }
             _ => {}
         }
         let shows = !about_shows && !self.updater.prompt_open() && *self.updater.status() != Status::Idle;

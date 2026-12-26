@@ -1,4 +1,5 @@
-//! Settings › Start-up: whether the app starts as the user signs in.
+//! Settings › Start-up: whether the app starts as the user signs in, and goes on running in the
+//! system tray when its window is closed.
 
 pub mod autostart;
 
@@ -15,6 +16,8 @@ use autostart::{Entry, Unavailable};
 pub const PAGE: &str = "startup";
 const SIGN_IN: &str = "startup.sign_in";
 const FAILED: &str = "startup.failed";
+/// The row of `[startup] close_to_tray`, which the Settings window changes with its other settings.
+pub const CLOSE_TO_TRAY: &str = "startup.close_to_tray";
 
 /// What the Start-up page keeps while the Settings window is open. The system's entry is read
 /// when the page is first shown, so a change made in the system's own settings shows the next
@@ -38,8 +41,8 @@ impl StartupPage {
         });
     }
 
-    /// The page.
-    pub fn page<'a>(&'a self, words: &'a LibraryWords) -> PageSpec<'a> {
+    /// The page, with whether closing the window keeps the app in the tray.
+    pub fn page<'a>(&'a self, words: &'a LibraryWords, close_to_tray: bool) -> PageSpec<'a> {
         let (available, on) = match &self.read {
             Some(Ok((_, on))) => (true, *on),
             Some(Err(Unavailable)) | None => (false, false),
@@ -48,6 +51,8 @@ impl StartupPage {
             &words.startup_unavailable
         } else if cfg!(target_os = "macos") {
             &words.startup_sign_in_help_mac
+        } else if crate::tray::AVAILABLE && close_to_tray {
+            &words.startup_sign_in_help_tray
         } else {
             &words.startup_sign_in_help_other
         };
@@ -57,6 +62,10 @@ impl StartupPage {
                 .help(help.as_str())
                 .enabled(available)
                 .keywords("login log in autostart launch boot startup"),
+            RowSpec::new(CLOSE_TO_TRAY, words.startup_tray.as_str(), RowKind::Bool(close_to_tray))
+                .help(words.startup_tray_help.as_str())
+                .visible(crate::tray::AVAILABLE)
+                .keywords("minimise minimize background notification area keep running quit"),
         ];
         PageSpec::new(PAGE, words.startup_page.as_str(), rows).resettable(false)
     }

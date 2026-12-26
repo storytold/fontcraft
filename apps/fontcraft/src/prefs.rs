@@ -48,6 +48,8 @@ pub struct Prefs {
     pub library_view: LibraryView,
     /// What the app does with active fonts.
     pub activation: ActivationPrefs,
+    /// What closing the window does.
+    pub startup: StartupPrefs,
     /// Whether the library sidebar shows, and its width.
     pub sidebar: SidebarPrefs,
     /// The details pane's width and tab.
@@ -498,6 +500,21 @@ pub enum CompareLayout {
 pub struct ActivationPrefs {
     /// Deactivate every font when the app quits.
     pub deactivate_on_quit: bool,
+}
+
+/// Whether the app goes on running: `[startup]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupPrefs {
+    /// Closing the window hides it in the system tray instead of quitting, where the app has a
+    /// tray ([`crate::tray::AVAILABLE`]).
+    pub close_to_tray: bool,
+}
+
+impl Default for StartupPrefs {
+    fn default() -> Self {
+        StartupPrefs { close_to_tray: true }
+    }
 }
 
 /// How the library's families show: `[library_view]`.

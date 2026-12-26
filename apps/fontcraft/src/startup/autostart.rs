@@ -63,7 +63,9 @@ pub fn entry(system: System, place: &Place) -> Entry {
         System::Mac => {
             Entry::File { path: place.home.join("Library/LaunchAgents").join(format!("{id}.plist")), contents: launch_agent(id, place.exe) }
         }
-        System::Windows => Entry::RunValue { name: crate::NAME.to_owned(), command: format!("\"{}\"", place.exe.display()) },
+        System::Windows => {
+            Entry::RunValue { name: crate::NAME.to_owned(), command: format!("\"{}\" {}", place.exe.display(), crate::tray::ARGUMENT) }
+        }
         System::FreeDesktop => {
             let config = place.config_home.map_or_else(|| place.home.join(".config"), Path::to_path_buf);
             Entry::File { path: config.join("autostart").join(format!("{id}.desktop")), contents: desktop_entry(place.exe) }
@@ -96,7 +98,19 @@ pub fn is_on(entry: &Entry) -> bool {
             Ok(text) => !text.lines().map(str::trim).any(|line| line == "Hidden=true" || line == "X-GNOME-Autostart-enabled=false"),
             Err(_) => false,
         },
-        Entry::RunValue { name, .. } => run_value_exists(name),
+        Entry::RunValue { name, .. } => run_value(name).is_some(),
+    }
+}
+
+/// Brings an entry version 0.2 wrote up to date: it started the app without [`crate::tray::ARGUMENT`],
+/// so its window opened at each sign-in. An entry that starts another program stays.
+pub fn renew() {
+    if let Ok(entry @ Entry::RunValue { .. }) = for_this_run()
+        && let Entry::RunValue { name, command } = &entry
+        && run_value(name).is_some_and(|value| command.strip_suffix(crate::tray::ARGUMENT).is_some_and(|old| old.trim_end() == value))
+        && let Err(e) = set(&entry, true)
+    {
+        log::warn!("the start at sign-in was not brought up to date: {e}");
     }
 }
 
@@ -167,10 +181,10 @@ fn exec_argument(arg: &str) -> String {
 }
 
 #[cfg(windows)]
-fn run_value_exists(name: &str) -> bool {
+fn run_value(name: &str) -> Option<String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
-    RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|key| key.get_value::<String, _>(name)).is_ok()
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|key| key.get_value(name)).ok()
 }
 
 #[cfg(windows)]
@@ -188,8 +202,8 @@ fn set_run_value(name: &str, command: Option<&String>) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn run_value_exists(_: &str) -> bool {
-    false
+fn run_value(_: &str) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -215,7 +229,7 @@ mod tests {
 
         let exe = Path::new(r"C:\Program Files\FontCraft\fontcraft.exe");
         let windows = entry(System::Windows, &Place { exe, home: Path::new(r"C:\Users\sam"), config_home: None });
-        assert_eq!(windows, Entry::RunValue { name: "FontCraft".into(), command: r#""C:\Program Files\FontCraft\fontcraft.exe""#.into() });
+        assert_eq!(windows, Entry::RunValue { name: "FontCraft".into(), command: r#""C:\Program Files\FontCraft\fontcraft.exe" --tray"#.into() });
 
         let home = Path::new("/home/sam");
         let exe = Path::new("/opt/Font Craft/$bin/fontcraft");
