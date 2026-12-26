@@ -850,7 +850,12 @@ fn place_of(resolved: Resolved, data: Option<PathBuf>, cache: Option<PathBuf>) -
 /// computer, so a portable copy carried to another one starts there with none, and still knows its
 /// own when it is back.
 fn this_account() -> PathBuf {
-    let named = |names: [&str; 2]| names.iter().find_map(|name| std::env::var(name).ok()).unwrap_or_default();
+    account_of(|name| std::env::var(name).ok())
+}
+
+/// [`this_account`] with the environment variables `var` reads. An empty one names nothing.
+fn account_of(var: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let named = |names: [&str; 2]| names.into_iter().filter_map(&var).find(|value| !value.is_empty()).unwrap_or_default();
     account_folder(&named(["COMPUTERNAME", "HOSTNAME"]), &named(["USERNAME", "USER"]))
 }
 
@@ -1002,6 +1007,13 @@ mod tests {
         ];
         let folders: std::collections::HashSet<PathBuf> = accounts.iter().map(|(computer, user)| account_folder(computer, user)).collect();
         assert_eq!(folders.len(), accounts.len(), "{folders:?}");
+        let empty_first = |name: &str| match name {
+            "COMPUTERNAME" => Some(String::new()),
+            "HOSTNAME" => Some("pc".to_owned()),
+            "USER" => Some("alice".to_owned()),
+            _ => None,
+        };
+        assert_eq!(account_of(empty_first), account_folder("pc", "alice"), "an empty variable names nothing");
         for folder in folders {
             assert!(
                 folder.components().all(|part| matches!(part, std::path::Component::Normal(_))) && folder.components().count() == 2,

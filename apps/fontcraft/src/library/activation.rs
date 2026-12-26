@@ -46,6 +46,14 @@ fn record_dir_from(place: &DataPlace, old: Option<&Path>, installed: Option<&Pat
     Ok(Some(dir.clone()))
 }
 
+/// Deactivates every font on the record in the folder `record`, as [`record_dir`] found it, and
+/// returns how many files that were; `None` without a record.
+pub fn deactivate_recorded(record: io::Result<Option<PathBuf>>, os: &dyn OsFonts) -> Result<Option<usize>, String> {
+    let dir = record.map_err(|e| format!("the record of the activated fonts could not be read: {e}"))?;
+    let Some(dir) = dir.filter(|dir| dir.is_dir()) else { return Ok(None) };
+    craft_font_activation::deactivate_everything(dir, os).map(Some)
+}
+
 /// Copies the record of the activated fonts, with its backup, from `old` to a portable copy's own
 /// folder `dir`: without it the fonts it activated would stay active with nothing in the app to turn
 /// them off. Only while `dir` is not there yet, and not when there are `installed` settings, as the
@@ -725,11 +733,11 @@ mod tests {
 
     use craft::font_catalog::Os;
     use craft_font_activation::ledger::{BACKUP, LEDGER};
-    use craft_font_activation::{Artifact, FileState, Ledger, LedgerFile, LedgerStore};
+    use craft_font_activation::{Artifact, Fake, FileState, Ledger, LedgerFile, LedgerStore};
     use craft_font_library::Stamp;
     use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
-    use super::{Disabled, InstalledFonts, Setup, record_dir_from, take_over_record};
+    use super::{Disabled, InstalledFonts, Setup, deactivate_recorded, record_dir_from, take_over_record};
     use crate::library::flow_tests::temp_folder;
     use crate::prefs::DataPlace;
 
@@ -808,6 +816,28 @@ mod tests {
         store.save(&own).expect("the ledger is written");
         take(true);
         assert_eq!(store.load().expect("the ledger reads").files, own.files, "its own record stays");
+    }
+
+    #[test]
+    fn deactivating_everything_reaches_the_fonts_on_an_old_record_and_fails_when_it_cannot_be_read() {
+        let (old, new) = (temp_folder("record-off-old"), temp_folder("record-off-new"));
+        let place =
+            DataPlace::At { library: new.0.join("library"), cache: None, activation: Some(new.0.join("activation")), portable: Some(new.0.clone()) };
+        let font = Path::new("first.ttf");
+        let os = Fake::with_registered([Artifact::Session { url: font.to_path_buf() }]);
+        let settings = old.0.join("config.toml");
+        let deactivate = || deactivate_recorded(record_dir_from(&place, Some(&old.0), Some(&settings)), &os);
+        assert_eq!(deactivate(), Ok(None), "there is no record yet");
+
+        // A folder in the record's place can't be read as a file.
+        std::fs::create_dir(old.0.join(LEDGER)).expect("a folder is made");
+        assert!(deactivate().is_err(), "the fonts are still active, and it says so");
+        assert_eq!(os.registered().len(), 1);
+
+        std::fs::remove_dir(old.0.join(LEDGER)).expect("the folder goes");
+        LedgerStore::new(&old.0).save(&ledger_of(font)).expect("the ledger is written");
+        assert_eq!(deactivate(), Ok(Some(1)));
+        assert!(os.registered().is_empty(), "the font is off");
     }
 
     #[test]

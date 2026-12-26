@@ -63,26 +63,18 @@ fn main() -> ExitCode {
 /// a deletion that was cut short. Fails while the app runs.
 fn deactivate_all() -> ExitCode {
     let place = prefs::data_place();
-    let data = match library::activation::record_dir(&place) {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("fontcraft: fonts could not be deactivated: the record of the activated fonts could not be read: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let record = library::activation::record_dir(&place);
     let library_data = match place {
         prefs::DataPlace::Nowhere => None,
         prefs::DataPlace::At { library, .. } => Some(library),
     };
-    match data.filter(|d| d.is_dir()) {
-        None => println!("fontcraft: no fonts are active"),
-        Some(dir) => match craft_font_activation::deactivate_everything(dir, &*craft_font_activation::for_this_system()) {
-            Ok(files) => println!("fontcraft: deactivated every font ({files} files)"),
-            Err(e) => {
-                eprintln!("fontcraft: fonts could not be deactivated: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
+    match library::activation::deactivate_recorded(record, &*craft_font_activation::for_this_system()) {
+        Ok(None) => println!("fontcraft: no fonts are active"),
+        Ok(Some(files)) => println!("fontcraft: deactivated every font ({files} files)"),
+        Err(e) => {
+            eprintln!("fontcraft: fonts could not be deactivated: {e}");
+            return ExitCode::FAILURE;
+        }
     }
     if library_data.is_none_or(|data| library::trash::leave_all_off(&data)) {
         return ExitCode::SUCCESS;
