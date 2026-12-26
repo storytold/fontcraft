@@ -194,15 +194,19 @@ fn a_deactivation_shows_its_progress_until_its_result_is_out() {
     let service = setup.start(entries.to_vec(), &os);
     run(&service, Request::Activate(faces.clone()));
     assert_eq!(service.progress(), None);
+    assert!(!service.working());
 
     let slow = os.hold();
     service.send(Request::Deactivate(faces.clone()));
+    assert!(service.working(), "a request that waits is work");
     wait_for(&service, |_| service.progress().is_some());
+    assert!(service.working(), "and so is one being handled");
     let step = service.progress().expect("under way");
     assert_eq!((step.activate, step.total), (false, faces.len()));
     assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Pending), "the fonts wait for the system");
     drop(slow);
     assert!(service.wait_idle(WAIT));
+    assert!(!service.working());
     assert_eq!(service.progress(), None);
     assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Inactive));
 }

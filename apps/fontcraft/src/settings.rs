@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::behavior::Axis;
-use craft::egui::{Context, Ui, vec2};
+use craft::egui::{Context, Event, Ui, vec2};
 use craft::font_manager::store::{Installer, PREVIEW_SERVICE_ENV, PreviewServiceSource, StoreError};
 use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
 use craft::menu::LanguageLabels;
@@ -125,6 +125,9 @@ struct Walk {
     /// The copy whose path had the focus in the last pass. A press gives it to the path, to select in
     /// it, but Tab passes over it.
     path: Option<PathBuf>,
+    /// The font whose first copy the focus goes to once it is drawn, after a Tab from the last path
+    /// drawn, and the frame of that Tab: a frame can take several passes, each with the same input.
+    onward: Option<(usize, u64)>,
     /// The blocks the last pass drew.
     drawn: Vec<usize>,
 }
@@ -152,10 +155,23 @@ impl Walk {
 
     /// Goes on from the path that had the focus as a key moved it away: from text that is no stop of
     /// its own Tab starts over at the window's end. The focus goes to the controls of the copy
-    /// before the path, or to the next copy, in this same pass. `copies` are the copies drawn,
-    /// and `path` the one whose path has the focus now. Returns the font the focus went to, and
-    /// whether that was backwards. F6 can't be told from Tab here: it takes a second press.
-    fn go_on(&mut self, ctx: &Context, copies: &[Stops], path: Option<&Path>, pointer: bool) -> Option<(usize, bool)> {
+    /// before the path, or to the next copy, in this same pass or, with none drawn yet, once the
+    /// list of `len` fonts has scrolled to it. `copies` are the copies drawn, and `path` the one
+    /// whose path has the focus now. Returns the font the focus went to, and whether that was
+    /// backwards. F6 can't be told from Tab here: it takes a second press.
+    fn go_on(&mut self, ctx: &Context, copies: &[Stops], path: Option<&Path>, pointer: bool, len: usize) -> Option<(usize, bool)> {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((font, _)) = self.onward.filter(|(_, since)| *since != frame) {
+            // The user went elsewhere meanwhile.
+            if pointer || ctx.input(|input| input.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. }))) {
+                self.onward = None;
+            } else if let Some(tick) = copies.iter().find(|copy| copy.font == font).and_then(|copy| copy.tick)
+                && focus::request(ctx, tick)
+            {
+                self.onward = None;
+                return Some((font, false));
+            }
+        }
         let left = std::mem::replace(&mut self.path, path.map(Path::to_path_buf))?;
         let elsewhere = ctx.memory(|memory| memory.focused()).is_some();
         if self.path.is_some() || pointer || !elsewhere {
@@ -165,7 +181,8 @@ impl Walk {
         let back = ctx.input(|input| input.modifiers.shift);
         let own = copies.get(place)?;
         let next = copies.get(place + 1).filter(|_| !back);
-        // With no next copy drawn the focus waits on this one, and the next Tab goes on.
+        // With no next copy drawn the focus waits on this one until it is.
+        self.onward = (!back && next.is_none() && own.font + 1 < len).then_some((own.font + 1, frame));
         let (font, target) = next.map_or((own.font, own.show), |next| (next.font, next.tick));
         focus::request(ctx, target?).then_some((font, back))
     }
@@ -1197,7 +1214,7 @@ impl Pages<'_> {
                 // A run that only measures the page draws nothing and leaves that for the run after it.
                 if !ui.is_sizing_pass() && !measure::active(ui.ctx()) {
                     let pointer = ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
-                    let gone_on = walk.go_on(ui.ctx(), &copies, on_path, pointer);
+                    let gone_on = walk.go_on(ui.ctx(), &copies, on_path, pointer, page.list.len());
                     walk.follow(ui.ctx(), focused, &drawn, page.list.len(), pointer, gone_on);
                 }
                 if let Some(outcome) = &page.outcome {

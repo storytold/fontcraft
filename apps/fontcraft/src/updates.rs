@@ -4,6 +4,8 @@
 //! it once the app has closed. What it finds stands on Settings › About too, where the update can
 //! be started later. A version chosen in the launcher is left alone.
 
+use std::time::Duration;
+
 use craft::egui::{Context, ViewportCommand, ViewportId};
 use craft::ui::dialog::{DialogHost, DialogResult};
 use craft::ui::runtime::env::Label;
@@ -16,6 +18,9 @@ use craft::update::updater::{Action, Status, Updater};
 
 /// The version that runs.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How soon an update that waits for running work looks again whether it is over.
+const WAITS: Duration = Duration::from_millis(250);
 
 /// FontCraft as the updater knows it.
 static APP: App = App {
@@ -47,11 +52,13 @@ pub struct Updates {
     installs: Option<(String, bool)>,
     /// The app was asked to close, so the update that is ready installs.
     closes: bool,
+    /// An update was installed or is being installed, so the app is to close.
+    installing: bool,
 }
 
 impl Default for Updates {
     fn default() -> Self {
-        Updates { updater: Updater::new(&APP, VERSION), start: false, check: false, taken: None, installs: None, closes: false }
+        Updates { updater: Updater::new(&APP, VERSION), start: false, check: false, taken: None, installs: None, installing: false, closes: false }
     }
 }
 
@@ -148,6 +155,7 @@ impl Updates {
         } else if std::mem::take(&mut self.start) {
             self.updater.check_at_start();
         }
+        self.installing |= self.updater.is_installing();
         self.updater.tick(ctx);
         if let Some(release) = self.updater.available()
             && self.installs.as_ref().is_none_or(|(tag, _)| *tag != release.tag)
@@ -167,6 +175,10 @@ impl Updates {
             }
             Some(Offer::Restart) => self.updater.restart_to_update(),
             None => {}
+        }
+        if self.installing && !can_close {
+            // Not all work wakes the window as it ends, and the update waits for all of it.
+            ctx.request_repaint_after(WAITS);
         }
         match self.updater.run(dialogs, can_close) {
             Action::OpenUrl(url) => open::request_open(ctx, open::OpenRequest::url(&url, true)),

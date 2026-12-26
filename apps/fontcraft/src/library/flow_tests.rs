@@ -3337,6 +3337,7 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     assert!(!on_screen(&fx, "Fonts Already in the Library"), "the dialog is closed");
     assert!(on_screen(&fx, "1 font skipped."), "the note says the font was skipped: {:?}", seen(&fx));
     assert_eq!(before(&fonts.0), was, "the standard folder is unchanged");
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
     assert!(!working(), "the import is over");
 }
 
@@ -11651,10 +11652,12 @@ fn deactivating_many_fonts_says_so_in_the_status_bar_until_the_system_let_go_of_
     assert!(!says(&fx), "nothing is under way");
 
     // The system is slow to let go of the fonts.
+    let working = || shared.borrow().as_ref().expect("open").working();
     let gate = fake.hold();
     change(super::activation::Change::Deactivate);
     settle_until(&mut fx, says);
     assert!(says(&fx), "the status bar says what goes on: {:?}", seen(&fx));
+    assert!(working(), "an update waits for it before it closes the app");
     drop(gate);
     settle_until(&mut fx, |fx| !says(fx));
     assert!(!says(&fx), "it is over: {:?}", seen(&fx));
@@ -11724,6 +11727,35 @@ fn tab_goes_on_from_a_clicked_path_in_the_duplicates_and_back_past_the_top_of_th
         fx.key(Key::Tab, Modifiers::SHIFT).settle();
         assert_eq!(focused_copy(&fx, &order), Some(copy), "and then to its check box");
     }
+}
+
+#[test]
+fn tab_from_the_path_of_the_last_copy_drawn_goes_to_the_next_copy() {
+    let (fonts, ledger) = (temp_folder("duplicates-last"), temp_folder("duplicates-last-ledger"));
+    let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+    let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
+    let over = (Room::Window.size() / 2.0).to_pos2();
+    let shown = |fx: &Fixture, copy: usize| {
+        let path = order[copy].display().to_string();
+        fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0))
+    };
+    let last = |fx: &Fixture| (0..order.len()).rev().find(|&copy| shown(fx, copy).is_some()).expect("copies are drawn");
+    // Scrolls on until a click reaches the path of the last copy drawn.
+    let reached = (0..80).find_map(|_| {
+        fx.frame(vec![pointer::moved(over), pointer::wheel(-10.0)]).settle();
+        let copy = last(&fx);
+        let at = shown(&fx, copy)?;
+        fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+        fx.frame(vec![pointer::release(at)]).settle();
+        let tree = fx.tree();
+        let on = tree.name_of(tree.focused_key()).unwrap_or_default().to_string();
+        (on == "File" && last(&fx) == copy && copy % 2 == 1 && copy + 1 < order.len()).then_some(copy)
+    });
+    let copy = reached.expect("the last path drawn is in view");
+    fx.key(Key::Tab, Modifiers::NONE).settle();
+    assert_eq!(focused_copy(&fx, &order), Some(copy + 1), "Tab goes on at the next copy, from {copy}");
 }
 
 #[test]
