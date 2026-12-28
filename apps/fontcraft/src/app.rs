@@ -1,10 +1,10 @@
 //! The app: the services it installs (the Host, settings, the suite's appearance) and the window's shell over its views.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use craft::dialogs::service::{FilePanels, FileService};
-use craft::egui::{Context, Ui};
+use craft::egui::{Context, Ui, ViewportCommand, ViewportId};
 use craft::host::{Files, Jobs, ThreadJobs, Wake};
 use craft::i18n::{Direction, I18n, Lang};
 use craft::keymap::KeymapCommands;
@@ -12,7 +12,7 @@ use craft::prelude::{AppInfo, Host};
 use craft::settings::{SaveStatus, SharedSettings};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::fonts::EmbeddedFace;
-use craft::ui::runtime::commands::CommandInput;
+use craft::ui::runtime::commands::{CommandInput, QuitCommand};
 use craft::ui::runtime::env::{Env, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::words::CommonWords;
@@ -28,10 +28,15 @@ use crate::look::SuiteLook;
 use crate::menus::Menus;
 use crate::prefs::{self, DataPlace, Prefs};
 use crate::remote::{FontsPanelWords, install_interface_fonts};
+use crate::startup::autostart;
+use crate::tray::{self, Tray};
 use crate::words::{self, LibraryWords};
 
 /// craft-fonts' interface faces (build.rs); empty unless built with `CRAFT_FONTS_DIR`.
 static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+
+/// How soon a hidden window asks for a pass again while work or an update is under way.
+const HIDDEN_PASS: Duration = Duration::from_millis(250);
 
 /// What the window shows. The shell hands it to each region it lays out.
 pub struct Views {
@@ -82,11 +87,14 @@ pub struct FontCraft {
     /// The library commands' states, handed to the runtime each frame.
     commands: Commands,
     menus: Menus,
+    tray: Tray,
 }
 
 impl FontCraft {
-    /// Builds the app on `ctx`, where the runtime is installed already.
-    pub fn new(ctx: &Context) -> Self {
+    /// Builds the app on `ctx`, where the runtime is installed already. With `in_tray` its window
+    /// starts in the system tray, while the setting to close there is on.
+    pub fn new(ctx: &Context, in_tray: bool) -> Self {
+        autostart::renew();
         let settings = prefs::open();
         let i18n = Arc::new(words::catalogs());
         let app = AppInfo { id: prefs::SETTINGS_ID, name: crate::NAME, version: env!("CARGO_PKG_VERSION") };
@@ -97,6 +105,7 @@ impl FontCraft {
         let lang = chosen.lang();
         let parts = HostParts { app, i18n: Arc::clone(&i18n), settings: settings.clone(), jobs: Arc::new(ThreadJobs), files: Arc::new(files) };
         let host = parts.host(lang);
+        let tray = Tray::new(ctx, in_tray, host.words().set());
         let language = host.language_code().to_owned();
         let direction = parts.direction(lang);
         install_interface_fonts(ctx, &language, CRAFT_FONTS);
@@ -123,6 +132,7 @@ impl FontCraft {
             views: Views { fonts, library },
             commands,
             menus: Menus::new(i18n, lang),
+            tray,
         }
     }
 
@@ -138,6 +148,7 @@ impl FontCraft {
         self.direction = self.parts.direction(lang);
         install_interface_fonts(&self.ctx, self.host.language_code(), CRAFT_FONTS);
         self.menus.relabel(lang);
+        self.tray.relabel(self.host.words().set());
         self.views.library.set_language(self.host.language_code());
         self.ctx.request_repaint();
     }
@@ -155,7 +166,9 @@ impl ShellApp for FontCraft {
     fn output(&mut self, mut output: FrameOutput) {
         self.look.take_dropped(&mut output);
         for fired in output.fired {
-            if let Some(command) = LibraryCommand::from_ref(&fired.command) {
+            if QuitCommand::from_ref(&fired.command).is_some() {
+                self.tray.quitting(&self.ctx);
+            } else if let Some(command) = LibraryCommand::from_ref(&fired.command) {
                 self.views.library.run(&self.ctx, command, fired.source);
             } else if let Some(lang) = self.language.choose(&fired.command, &self.settings) {
                 self.switch_language(lang);
@@ -163,6 +176,20 @@ impl ShellApp for FontCraft {
         }
         // A key whose command is off runs nothing; an activation key says why.
         self.views.library.explain_declined(&output.declined);
+    }
+
+    fn logic(&mut self, ctx: &Context) {
+        if self.views.library.updates.take_close() {
+            self.tray.quitting(ctx);
+        }
+        let on = self.settings.lock().get().startup.close_to_tray;
+        self.tray.logic(ctx, on && tray::AVAILABLE);
+        // No pass runs while the window is hidden unless it is asked for, and the imports, the
+        // trash and the updater go on only in one. It holds for one frame, so it is asked each time.
+        if self.tray.hidden() && (self.views.library.working() || self.views.library.updates.pending()) {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(HIDDEN_PASS);
+        }
     }
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -182,6 +209,9 @@ impl ShellApp for FontCraft {
             log::warn!("settings not saved: {e}");
         }
         self.views.library.flush();
+        if self.tray.takes_close(&self.ctx) {
+            return CloseDecision::Hold;
+        }
         let deactivate = self.settings.lock().get().activation.deactivate_on_quit;
         if deactivate {
             self.views.library.leave_moved_fonts_off();

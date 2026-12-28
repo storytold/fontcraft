@@ -42,7 +42,7 @@ use crate::words::LibraryWords;
 const READ_WAIT: Duration = Duration::from_secs(20);
 
 /// A folder of its own under the system's temporary folder, removed when dropped.
-pub(super) struct TempFolder(pub(super) PathBuf);
+pub(crate) struct TempFolder(pub(crate) PathBuf);
 
 impl Drop for TempFolder {
     fn drop(&mut self) {
@@ -121,7 +121,7 @@ fn seen(fx: &Fixture) -> Vec<String> {
 }
 
 /// A temporary folder named for this process and `what`, empty.
-pub(super) fn temp_folder(what: &str) -> TempFolder {
+pub(crate) fn temp_folder(what: &str) -> TempFolder {
     let folder = TempFolder(std::env::temp_dir().join(format!("fontcraft-{what}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&folder.0);
     std::fs::create_dir_all(&folder.0).expect("the folder is made");
@@ -11835,6 +11835,32 @@ fn the_about_page_looks_for_an_update_and_installs_the_one_it_finds() {
     let held = shared.borrow();
     let updates = &held.as_ref().expect("open").updates;
     assert!(updates.offer().is_none(), "the update installs, and is not offered again meanwhile");
+}
+
+#[test]
+fn restarting_for_an_update_says_once_that_the_close_is_no_ordinary_one() {
+    use craft::update::release::Release;
+    use craft::update::updater::Updater;
+
+    use crate::updates::{Offer, Updates};
+
+    let (mut fx, shared, _folders) = about_with_an_update("update-restart", true);
+    let release = Release { tag: "v99.0.0".into(), version: "99.0.0".parse().ok(), ..Release::default() };
+    let updater = Updater::ready_for_tests(Updates::app(), "0.0.1", release.clone(), || Ok(()));
+    shared.borrow_mut().as_mut().expect("open").updates = Updates::scripted(updater, &release, true);
+    fx.settle();
+    let closes = || shared.borrow_mut().as_mut().expect("open").updates.take_close();
+    assert!(!closes(), "a ready update waits for the user");
+    let pending = || shared.borrow().as_ref().expect("open").updates.pending();
+    assert!(!pending(), "nothing for a hidden window to run a pass for");
+    shared.borrow_mut().as_mut().expect("open").updates.take(Offer::Restart);
+    // A window hidden in the tray runs no pass of its own, so it is asked for one.
+    assert!(pending());
+    fx.settle();
+    assert!(!pending(), "once the pass has run");
+    // The tray would keep an app that isn't told so, and the update would never install.
+    assert!(closes());
+    assert!(!closes(), "a later close by the user goes to the tray again");
 }
 
 #[test]

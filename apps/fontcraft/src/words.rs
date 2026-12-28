@@ -896,6 +896,11 @@ craft::ui::words! {
         startup_sign_in: "fontLibrary.startupSignIn" = "Start at sign-in";
         startup_sign_in_help_mac: "fontLibrary.startupSignInHelpMac" = "FontCraft opens when you log in and turns your active fonts back on.";
         startup_sign_in_help_other: "fontLibrary.startupSignInHelpOther" = "FontCraft opens when you sign in to this computer.";
+        startup_sign_in_help_tray: "fontLibrary.startupSignInHelpTray" = "FontCraft starts in the system tray when you sign in to this computer.";
+        startup_tray: "fontLibrary.startupTray" = "Close to system tray";
+        startup_tray_help: "fontLibrary.startupTrayHelp" = "Closing the window keeps FontCraft running. To quit, right-click its icon in the system tray, or use File › Quit.";
+        tray_show: "fontLibrary.trayShow" = "Show FontCraft";
+        tray_quit: "fontLibrary.trayQuit" = "Quit FontCraft";
         startup_unavailable: "fontLibrary.startupUnavailable" = "This installation of FontCraft can't start at sign-in.";
         /// `{error}` why the system refused the change.
         startup_failed: template "fontLibrary.startupFailed" = "Start at sign-in couldn't be changed: {error}";
