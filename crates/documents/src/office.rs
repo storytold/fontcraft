@@ -445,12 +445,16 @@ struct OdfFonts {
     complex: BTreeSet<String>,
 }
 
+/// The family and the name of a style: styles of different families may share a name.
+type StyleId<'a> = (&'a str, &'a str);
+
 /// The text properties of a style, and the style it is based on.
-#[derive(Default)]
-struct OdfStyle {
-    parent: Option<String>,
+struct OdfStyle<'a> {
+    parent: Option<StyleId<'a>>,
     fonts: OdfFonts,
 }
+
+type OdfStyles<'a> = HashMap<StyleId<'a>, OdfStyle<'a>>;
 
 /// OASIS OpenDocument 1.3 Part 3: the fonts (16.29.7, 20.192) of the styles the content uses and
 /// of those they are based on (19.514), through the font face declarations (16.23).
@@ -466,94 +470,109 @@ pub(crate) fn open_document(file: File) -> Result<Vec<NeededFont>, Unread> {
     let content = part(&mut package, "content.xml")?.ok_or_else(|| Unread::Damaged("it holds no content".to_owned()))?;
     let styles = part(&mut package, "styles.xml")?;
     let mut faces: HashMap<String, String> = HashMap::new();
-    let mut known: HashMap<String, OdfStyle> = HashMap::new();
     let mut defaults = Vec::new();
     let mut roots = Vec::new();
     for bytes in styles.iter().chain([&content]) {
         roots.push(Options::local().parse(bytes).map_err(damaged)?);
     }
-    // What holds text: the body, and the pages, whose headers and footers hold text of their own.
-    let mut texts: Vec<&El> = Vec::new();
     for root in &roots {
         for face in root.child("font-face-decls").into_iter().flat_map(|decls| decls.children("font-face")) {
             if let (Some(name), Some(family)) = (face.attr("name"), face.attr("font-family")) {
                 faces.insert(name.to_owned(), unquoted(family).to_owned());
             }
         }
-        for group in ["styles", "automatic-styles", "master-styles"].iter().filter_map(|group| root.child(*group)) {
-            for style in group.elements() {
-                match (style.local(), style.attr("name")) {
-                    ("default-style", _) => defaults.push(odf_fonts(style)),
-                    ("master-page", _) => texts.push(style),
-                    ("style", Some(name)) => {
-                        let parent = style.attr("parent-style-name").map(str::to_owned);
-                        known.insert(name.to_owned(), OdfStyle { parent, fonts: odf_fonts(style) });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        texts.extend(root.child("body"));
+        defaults.extend(root.child("styles").into_iter().flat_map(|styles| styles.children("default-style")).map(odf_fonts));
     }
     let mut names: BTreeSet<String> = defaults.iter().flat_map(|fonts| &fonts.western).cloned().collect();
-    let used = texts.iter().flat_map(|text| text.descendants()).filter(|el| el.local() != "style");
-    let mut todo: Vec<&str> = used.flat_map(|el| odf_styles(el).chain(el.attr(CELL_STYLE))).collect();
+    for root in &roots {
+        // Each part's automatic styles are its own; the others are for both.
+        let mut known = OdfStyles::new();
+        let common = roots.iter().flat_map(|root| root.child("styles"));
+        for style in common.chain(root.child("automatic-styles")).flat_map(|group| group.children("style")) {
+            if let (Some(family), Some(name)) = (style.attr("family"), style.attr("name")) {
+                let parent = style.attr("parent-style-name").map(|parent| (family, parent));
+                known.insert((family, name), OdfStyle { parent, fonts: odf_fonts(style) });
+            }
+        }
+        // What holds text: the body, and the pages, whose headers and footers hold text of their own.
+        let pages = root.child("master-styles").into_iter().flat_map(|styles| styles.children("master-page"));
+        let texts: Vec<&El> = pages.chain(root.child("body")).collect();
+        odf_names(&texts, &known, &defaults, &mut names);
+    }
+    Ok(names.into_iter().map(|name| NeededFont::family(faces.get(&name).cloned().unwrap_or(name))).collect())
+}
+
+/// Adds the fonts `texts` need to `names`.
+fn odf_names(texts: &[&El], known: &OdfStyles<'_>, defaults: &[OdfFonts], names: &mut BTreeSet<String>) {
+    let elements = || texts.iter().flat_map(|text| text.descendants());
+    let columns: Vec<StyleId<'_>> = elements().filter_map(|el| el.attr(CELL_STYLE)).map(|name| ("table-cell", name)).collect();
+    let mut todo: Vec<StyleId<'_>> = elements().flat_map(odf_styles).chain(columns.iter().copied()).collect();
     let mut seen = HashSet::new();
-    while let Some(name) = todo.pop() {
-        if let Some(style) = known.get(name).filter(|_| seen.insert(name)) {
+    while let Some(id) = todo.pop() {
+        if let Some(style) = known.get(&id).filter(|_| seen.insert(id)) {
             names.extend(style.fonts.western.iter().cloned());
-            todo.extend(style.parent.as_deref());
+            todo.extend(style.parent);
         }
     }
     // Files name fonts for Asian and complex text whether or not they hold any, so the text decides.
-    let (asian, complex) = (suppliers(&known, |fonts| &fonts.asian), suppliers(&known, |fonts| &fonts.complex));
+    let (asian, complex) = (suppliers(known, |fonts| &fonts.asian), suppliers(known, |fonts| &fonts.complex));
+    let mut open = Scripts::default();
     for text in texts {
-        let open = odf_text(text, &asian, &complex, &mut names);
-        // Text that has its font from no style around it has it from its column's, which stands
-        // elsewhere, or from a default style.
-        let columns = || text.descendants().filter_map(|el| el.attr(CELL_STYLE));
-        if open.asian {
-            names.extend(columns().filter_map(|name| *asian.get(name)?).chain(defaults.iter().map(|fonts| &fonts.asian)).flatten().cloned());
-        }
-        if open.complex {
-            names.extend(columns().filter_map(|name| *complex.get(name)?).chain(defaults.iter().map(|fonts| &fonts.complex)).flatten().cloned());
-        }
+        open.join(odf_text(text, &asian, &complex, names));
     }
-    Ok(names.into_iter().map(|name| NeededFont::family(faces.get(&name).cloned().unwrap_or(name))).collect())
+    // Text that has its font from no style around it has it from its column's, which stands
+    // elsewhere, or from a default style.
+    if open.asian {
+        names.extend(columns.iter().filter_map(|id| *asian.get(id)?).chain(defaults.iter().map(|fonts| &fonts.asian)).flatten().cloned());
+    }
+    if open.complex {
+        names.extend(columns.iter().filter_map(|id| *complex.get(id)?).chain(defaults.iter().map(|fonts| &fonts.complex)).flatten().cloned());
+    }
 }
 
 /// The attribute of a table's column that names the style of its cells.
 const CELL_STYLE: &str = "default-cell-style-name";
 
-/// The styles `el` names for itself.
-fn odf_styles(el: &El) -> impl Iterator<Item = &str> {
-    ["style-name", "text-style-name", "class-names"].into_iter().filter_map(|name| el.attr(name)).flat_map(|names| names.split(' '))
+/// The styles `el` has: which family an attribute means depends on the element.
+fn odf_styles(el: &El) -> Vec<StyleId<'_>> {
+    let families: &[&str] = match el.local() {
+        "p" | "h" => &["paragraph"],
+        "span" | "a" => &["text"],
+        "table-cell" | "covered-table-cell" => &["table-cell"],
+        // These set no text.
+        "table" | "table-row" | "table-column" | "section" | "list" | "page" => &[],
+        // Shapes: drawings and presentations have a family each.
+        _ => &["graphic", "presentation"],
+    };
+    let own = ["style-name", "class-names"].into_iter().filter_map(|name| el.attr(name)).flat_map(|names| names.split(' '));
+    let own = own.flat_map(|name| families.iter().map(move |family| (*family, name)));
+    own.chain(el.attr("text-style-name").map(|name| ("paragraph", name))).collect()
 }
 
 /// The fonts each style supplies for one kind of text: its own, else those of the nearest style it
 /// is based on that names some.
-type Suppliers<'a> = HashMap<&'a str, Option<&'a BTreeSet<String>>>;
+type Suppliers<'a> = HashMap<StyleId<'a>, Option<&'a BTreeSet<String>>>;
 
-fn suppliers<'a>(known: &'a HashMap<String, OdfStyle>, of: fn(&OdfFonts) -> &BTreeSet<String>) -> Suppliers<'a> {
+fn suppliers<'a>(known: &'a OdfStyles<'a>, of: fn(&OdfFonts) -> &BTreeSet<String>) -> Suppliers<'a> {
     let mut found = Suppliers::new();
-    for name in known.keys() {
+    for id in known.keys() {
         let mut based = Vec::new();
-        let mut next = Some(name);
+        let mut next = Some(*id);
         let fonts = loop {
-            let Some((name, style)) = next.and_then(|name| known.get_key_value(name)) else { break None };
-            if let Some(fonts) = found.get(name.as_str()) {
+            let Some((id, style)) = next.and_then(|id| Some((id, known.get(&id)?))) else { break None };
+            if let Some(fonts) = found.get(&id) {
                 break *fonts;
             }
             // A style based on itself in the end supplies nothing.
-            found.insert(name, None);
-            based.push(name);
+            found.insert(id, None);
+            based.push(id);
             let fonts = of(&style.fonts);
             if !fonts.is_empty() {
                 break Some(fonts);
             }
-            next = style.parent.as_ref();
+            next = style.parent;
         };
-        found.extend(based.into_iter().map(|name| (name.as_str(), fonts)));
+        found.extend(based.into_iter().map(|id| (id, fonts)));
     }
     found
 }
@@ -569,7 +588,7 @@ fn odf_text(el: &El, asian: &Suppliers<'_>, complex: &Suppliers<'_>, names: &mut
     }
     for (open, suppliers) in [(&mut open.asian, asian), (&mut open.complex, complex)] {
         if *open {
-            for fonts in odf_styles(el).filter_map(|name| *suppliers.get(name)?) {
+            for fonts in odf_styles(el).into_iter().filter_map(|id| *suppliers.get(&id)?) {
                 names.extend(fonts.iter().cloned());
                 *open = false;
             }

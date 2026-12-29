@@ -227,7 +227,7 @@ pub fn open_document_file() -> Vec<u8> {
 
 fn open_document_with(text: &str) -> Vec<u8> {
     let content = format!(
-        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P1" style:parent-style-name="Base"/></automatic-styles>
+        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P1" style:family="paragraph" style:parent-style-name="Base"/></automatic-styles>
            <body><text:p text:style-name="P1">{text}</text:p></body></d>"#
     );
     package(&[
@@ -235,8 +235,8 @@ fn open_document_with(text: &str) -> Vec<u8> {
         (
             "styles.xml",
             r#"<d xmlns:style="s" xmlns:svg="v"><font-face-decls><style:font-face style:name="F1" svg:font-family="'Body Face'"/></font-face-decls>
-               <styles><style:style style:name="Base"><style:text-properties style:font-name="F1" style:font-name-asian="Chinese Face" style:font-name-complex="Hebrew Face"/></style:style>
-               <style:style style:name="Other"><style:text-properties style:font-name="Unused Face" style:font-name-asian="Unused Face"/></style:style></styles></d>"#,
+               <styles><style:style style:name="Base" style:family="paragraph"><style:text-properties style:font-name="F1" style:font-name-asian="Chinese Face" style:font-name-complex="Hebrew Face"/></style:style>
+               <style:style style:name="Other" style:family="paragraph"><style:text-properties style:font-name="Unused Face" style:font-name-asian="Unused Face"/></style:style></styles></d>"#,
         ),
         ("content.xml", &content),
     ])
@@ -254,7 +254,7 @@ fn an_open_document_needs_the_fonts_of_the_styles_in_use() {
 fn an_open_document_s_style_needs_its_asian_font_for_asian_text_in_it() {
     let style = |name: &str| {
         format!(
-            r#"<style:style style:name="{name}"><style:text-properties style:font-name="Body Face" style:font-name-asian="{name} Face"/></style:style>"#
+            r#"<style:style style:name="{name}" style:family="paragraph"><style:text-properties style:font-name="Body Face" style:font-name-asian="{name} Face"/></style:style>"#
         )
     };
     let content = format!(
@@ -271,8 +271,8 @@ fn an_open_document_s_style_needs_its_asian_font_for_asian_text_in_it() {
 fn an_open_document_s_asian_text_has_the_font_of_the_nearest_style_that_names_one() {
     let needed = |span: &str| {
         let content = format!(
-            r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P"><style:text-properties style:font-name-asian="Outer Face"/></style:style>
-               <style:style style:name="Own"><style:text-properties style:font-name-asian="Inner Face"/></style:style><style:style style:name="Plain"/></automatic-styles>
+            r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P" style:family="paragraph"><style:text-properties style:font-name-asian="Outer Face"/></style:style>
+               <style:style style:name="Own" style:family="text"><style:text-properties style:font-name-asian="Inner Face"/></style:style><style:style style:name="Plain" style:family="text"/></automatic-styles>
                <body><text:p text:style-name="P">Text <text:span text:style-name="{span}">中文</text:span></text:p></body></d>"#
         );
         names("a.odt", &package(&[("content.xml", &content)]))
@@ -284,9 +284,30 @@ fn an_open_document_s_asian_text_has_the_font_of_the_nearest_style_that_names_on
 /// A column of a table in a page header names the style of its cells.
 #[test]
 fn an_open_document_needs_the_fonts_of_a_header_s_table() {
-    let styles = r#"<d xmlns:style="s" xmlns:table="a"><styles><style:style style:name="Cell"><style:text-properties style:font-name="Cell Face" style:font-name-asian="Chinese Face"/></style:style></styles>
+    let styles = r#"<d xmlns:style="s" xmlns:table="a"><styles><style:style style:name="Cell" style:family="table-cell"><style:text-properties style:font-name="Cell Face" style:font-name-asian="Chinese Face"/></style:style></styles>
         <master-styles><style:master-page><table:table><table:table-column table:default-cell-style-name="Cell"/><table:table-cell>中文</table:table-cell></table:table></style:master-page></master-styles></d>"#;
     assert_eq!(names("a.odt", &package(&[("styles.xml", styles), ("content.xml", "<d><body/></d>")])), ["Cell Face", "Chinese Face"]);
+}
+
+/// A cell style and a paragraph style may share a name, and so may the styles of the page headers and of the text.
+#[test]
+fn an_open_document_s_styles_of_one_name_stay_apart() {
+    let style = |family: &str, face: &str| {
+        format!(
+            r#"<style:style style:name="Same" style:family="{family}"><style:text-properties style:font-name="{face}" style:font-name-asian="{face} Asian"/></style:style>"#
+        )
+    };
+    let text = r#"<text:p text:style-name="Same">中文</text:p>"#;
+    let styles = format!(
+        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles>{}</automatic-styles><master-styles><style:master-page>{text}</style:master-page></master-styles></d>"#,
+        style("paragraph", "Header")
+    );
+    let content = format!(
+        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles>{}{}</automatic-styles><body>{text}</body></d>"#,
+        style("paragraph", "Body"),
+        style("table-cell", "Cell")
+    );
+    assert_eq!(names("a.odt", &package(&[("styles.xml", &styles), ("content.xml", &content)])), ["Body", "Body Asian", "Header", "Header Asian"]);
 }
 
 #[test]
