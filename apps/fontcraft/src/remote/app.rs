@@ -1,7 +1,7 @@
 //! The panel's model, what the host calls, and the view: the tabs and search across the top, the filters at the
 //! reading start, the family cards, the details sheet and the download consent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +28,7 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft_font_library::style_names::{Named, spelled_out_in_family};
 
+use crate::library::documents::{Downloads, NotDownloaded, Reason, Wanted, places};
 use crate::remote::browse::{FontsBrowseWords, Texts};
 use crate::remote::clash::{Clash, own_faces};
 use crate::remote::details::DetailsSheet;
@@ -367,6 +368,9 @@ pub struct FontsPanel {
     window_active: bool,
     /// The download consent as last read.
     consent: Option<bool>,
+    /// The installs running for documents, by their families' keys, and those that failed.
+    for_documents: HashSet<String>,
+    document_failures: Vec<NotDownloaded>,
 }
 
 /// A family's key in the panel's state: families of the same name can come from two sources.
@@ -477,6 +481,8 @@ impl FontsPanel {
             not_copied: HashMap::new(),
             window_active: true,
             consent: None,
+            for_documents: HashSet::new(),
+            document_failures: Vec::new(),
         }
     }
 
@@ -750,6 +756,14 @@ impl FontsPanel {
     fn poll_jobs(&mut self) {
         for (job, result) in self.jobs.poll() {
             let key = family_key(&job.source, &job.family);
+            if self.for_documents.remove(&key) {
+                let reason = match &result {
+                    Err(e) | Ok(Finished::Installed(Some(Err(e)))) => Some(Reason::Failed(e.0.clone())),
+                    Ok(Finished::Installed(Some(Ok(MadeAvailable::Refused(_))))) => Some(Reason::InTheWay),
+                    _ => None,
+                };
+                self.document_failures.extend(reason.map(|reason| NotDownloaded { family: job.family.clone(), reason }));
+            }
             match result {
                 Ok(Finished::Installed(copied)) => {
                     self.failed.remove(&key);
@@ -956,6 +970,61 @@ impl FontsPanel {
         } else {
             self.asking = Some(pending);
         }
+    }
+
+    /// What an install for a document can do, as the store's settings are now: another Craft app may have changed them.
+    pub fn downloads_for_documents(&self) -> Downloads {
+        if !self.installer.downloads_allowed() {
+            Downloads::Off
+        } else if !self.installer.available_to_all_supported() {
+            Downloads::Unsupported
+        } else if self.installer.craft_apps_only() {
+            Downloads::CraftApps
+        } else {
+            Downloads::AllApps
+        }
+    }
+
+    /// Installs `wanted` of the index for a document, with no question of the panel's: the caller has the user's
+    /// yes. `for_all` puts them in the OS user font folder whatever the panel's setting says. What fails is in
+    /// [`FontsPanel::take_document_failures`].
+    pub fn install_for_document(&mut self, ctx: &Context, host: Option<&Arc<Host>>, wanted: &[Wanted], for_all: bool) {
+        self.consent = None;
+        if !self.downloads_allowed() {
+            return;
+        }
+        let Some(index) = self.index() else { return };
+        let ctx = ctx.clone();
+        self.jobs.wake_with(|| Wake::new(move || ctx.request_repaint()));
+        self.refresh_installed();
+        let share = for_all.then_some(true);
+        for (at, want) in places(&index, wanted) {
+            let pending = Pending::Install(at, share);
+            if self.jobs.of(&want.source, &want.family).is_some() {
+                continue;
+            }
+            if self.clash(&pending).is_some() {
+                self.document_failures.push(NotDownloaded { family: want.family, reason: Reason::InTheWay });
+                continue;
+            }
+            self.for_documents.insert(family_key(&want.source, &want.family));
+            self.download(host, pending);
+        }
+    }
+
+    /// Whether installs for documents still run.
+    #[cfg(test)]
+    pub(crate) fn documents_wait(&self) -> bool {
+        !self.for_documents.is_empty()
+    }
+
+    /// The installs for documents that failed since the last call. It takes in finished jobs, so they end while
+    /// the panel doesn't show.
+    pub fn take_document_failures(&mut self) -> Vec<NotDownloaded> {
+        if !self.for_documents.is_empty() {
+            self.poll_jobs();
+        }
+        std::mem::take(&mut self.document_failures)
     }
 
     fn download(&mut self, host: Option<&Arc<Host>>, pending: Pending) {

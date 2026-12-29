@@ -1,0 +1,41 @@
+[package]
+name = "craft-font-documents"
+description = "The fonts a document names, read from its file, and the documents other apps open"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+craft = { workspace = true, default-features = false, features = [
+    # The formats' readers. Each reads untrusted bytes within limits.
+    "affinity",
+    "cdr",
+    "cfb",
+    "codepage",
+    "doc-binary",
+    "docx",
+    "indd",
+    "pdf-read",
+    "psd",
+    "rtf",
+    "wordmodel",
+    "xls",
+    "xml",
+    "zip",
+] }
+log = { workspace = true }
+# The programs that start with a document (MIT; the version craft-platform pins).
+sysinfo = { version = "=0.39.6", default-features = false, features = ["system", "user"] }
+
+# Whether Windows keeps its list of recent files.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[dev-dependencies]
+# Writers of synthetic files for the tests.
+craft = { workspace = true, default-features = false, features = ["affinity-synth", "cdr-synth", "xls-test-support"] }

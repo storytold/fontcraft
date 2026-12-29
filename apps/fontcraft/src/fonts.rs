@@ -8,10 +8,12 @@ use craft::font_manager::Catalog;
 use craft::font_manager::craft_font_catalog::Watch;
 use craft::font_manager::store::{Installer, NoStore, StoreError, SuiteStore};
 use craft::font_store::{Family as IndexFamily, Index, Network};
+use craft::host::Host;
 use craft_font_library::traits::script_codes;
 use craft_font_library::{Category, ClassHints, FamilyKey};
 
 use crate::library::Place;
+use crate::library::documents::{DocumentStore, Downloads, NotDownloaded, Wanted};
 use crate::library::sources::Collection;
 use crate::remote::{FontsPanel, FontsPanelView, Options, Tab};
 use crate::settings::OnlineStore;
@@ -122,6 +124,26 @@ impl FontsView {
     /// Fills `ui` with the panel.
     pub fn show(&mut self, ui: &mut Ui) {
         FontsPanelView::new(&mut self.panel).show(ui);
+    }
+}
+
+/// The online fonts for the documents opened in other apps, installed through the panel.
+pub struct ForDocuments<'a> {
+    pub fonts: &'a mut FontsView,
+    pub host: &'a Arc<Host>,
+}
+
+impl DocumentStore for ForDocuments<'_> {
+    fn downloads(&self) -> Downloads {
+        self.fonts.panel.downloads_for_documents()
+    }
+
+    fn install(&mut self, ctx: &Context, wanted: Vec<Wanted>, for_all: bool) {
+        self.fonts.panel.install_for_document(ctx, Some(self.host), &wanted, for_all);
+    }
+
+    fn take_failed(&mut self) -> Vec<NotDownloaded> {
+        self.fonts.panel.take_document_failures()
     }
 }
 

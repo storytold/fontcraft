@@ -50,7 +50,7 @@ impl Drop for TempFolder {
     }
 }
 
-type Shared = Rc<RefCell<Option<Library>>>;
+pub(super) type Shared = Rc<RefCell<Option<Library>>>;
 
 /// The suite's look, in memory, as the window's settings write it.
 type Look = Rc<RefCell<crate::look::SuiteLook>>;
@@ -111,12 +111,12 @@ fn window(
 }
 
 /// Whether `name` is on screen: a control's accessible name, or painted text.
-fn on_screen(fx: &Fixture, name: &str) -> bool {
+pub(super) fn on_screen(fx: &Fixture, name: &str) -> bool {
     fx.by_label(name).is_some() || fx.texts().iter().any(|painted| painted.text == name)
 }
 
 /// The painted texts, for a failure's message.
-fn seen(fx: &Fixture) -> Vec<String> {
+pub(super) fn seen(fx: &Fixture) -> Vec<String> {
     fx.texts().iter().map(|painted| painted.text.clone()).collect()
 }
 
@@ -140,12 +140,12 @@ fn open_library_over(fonts: &TempFolder, ledger: &TempFolder, fake: &Arc<Fake>, 
 }
 
 /// Settings kept in memory alone.
-fn settings() -> SharedSettings<Prefs> {
+pub(super) fn settings() -> SharedSettings<Prefs> {
     SharedSettings::new(SettingsStore::<Prefs>::open(Location::Memory).0)
 }
 
 /// [`open_library_over`] with the app's settings in `settings`.
-fn open_library_with(
+pub(super) fn open_library_with(
     fonts: &TempFolder,
     ledger: &TempFolder,
     fake: &Arc<Fake>,
@@ -945,7 +945,7 @@ fn double_clicking_a_glyph_copies_its_character_and_unencoded_glyphs_are_listed(
 
 /// A library of Hack and Ubuntu over a system with the egui icons font installed, once the installed family
 /// is listed; returns its key.
-fn open_over_installed(fonts: &TempFolder, ledger: &TempFolder, system: &TempFolder, fake: &Arc<Fake>) -> (Fixture, Shared, FamilyKey) {
+pub(super) fn open_over_installed(fonts: &TempFolder, ledger: &TempFolder, system: &TempFolder, fake: &Arc<Fake>) -> (Fixture, Shared, FamilyKey) {
     let installed = system.0.join("egui-icons.ttf");
     std::fs::write(&installed, EGUI_ICONS).expect("an installed font is written");
     let (mut fx, shared) = open_library_over(fonts, ledger, fake, vec![installed]);

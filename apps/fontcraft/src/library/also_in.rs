@@ -74,6 +74,11 @@ impl AlsoInCache {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = State::default();
     }
 
+    /// The index it looks in.
+    pub fn index(&self) -> Option<&Arc<Index>> {
+        self.index.as_ref()
+    }
+
     /// The other collections that offer `family`'s fonts, in the index's order, leaving out
     /// `own`, the ID of the collection it was downloaded from. `None` while the lookup runs.
     pub fn get(&self, snapshot: &Arc<Snapshot>, family: &Family, own: Option<&str>) -> Option<Arc<[AlsoIn]>> {

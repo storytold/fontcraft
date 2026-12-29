@@ -137,6 +137,23 @@ Damaged fonts are never activated. A font that would replace a font of the syste
 activated either, unless you choose "Activate anyway" in the dialog that asks. A folder that is
 not connected keeps its active fonts waiting, and the library says so.
 
+### Fonts of the documents you open
+
+FontCraft can activate the fonts a document needs when you open it in another app. Turn on "Activate
+fonts when a document needs them" in Settings › Activation; it is off at first. While FontCraft runs it
+then lists the document's fonts that aren't active, those in your library apart from those it can
+download, and asks. "Ask before activating" turns the question off. Fonts activated this way stay
+active like any other. Some apps show them only once you open the document again.
+
+It reads the font names of Word, Excel, PowerPoint, OpenDocument, RTF, PDF (fonts that aren't
+embedded), SVG, Photoshop, InDesign, IDML and Affinity files, CorelDRAW files of versions 7 to 15, and
+Illustrator files that list their fonts. Settings says when a document could not be read.
+
+- **Windows**: FontCraft follows the list of recently opened files, and programs started with a
+  document. With "Show recently opened items" off in Windows, only the second works.
+- **Linux**: the same, with the desktop's list of recent files. Not in a Flatpak.
+- **macOS**: not available.
+
 To deactivate everything without opening the app, for example in an uninstaller, run
 `fontcraft --deactivate-all`.
 

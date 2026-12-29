@@ -36,15 +36,19 @@ use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::style::TypeRole;
 use craft::ui::text::{SelectableText, TextField};
 
+use craft_font_documents::Sight;
 use craft_font_library::MarkId;
 
 use crate::language::{self, Language};
 use crate::library::SEARCH_GUIDE;
 use crate::library::commands::LibraryCommand;
+use crate::library::documents_ui::trouble_text;
 use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES};
 use crate::library::{Action, Library};
 use crate::look::SuiteLook;
-use crate::prefs::{FolderImport, FolderOrder, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
+use crate::prefs::{
+    DocumentFonts, FolderImport, FolderOrder, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed,
+};
 use crate::startup::StartupPage;
 use crate::words::LibraryWords;
 
@@ -320,6 +324,22 @@ impl LibraryAsk {
     }
 }
 
+/// What the Activation page shows of the fonts of opened documents.
+struct DocumentsPart {
+    mode: DocumentFonts,
+    sight: Sight,
+    /// What it says of the last document whose fonts could not all be found.
+    trouble: Option<String>,
+}
+
+impl DocumentsPart {
+    fn of(library: &mut Library, mode: DocumentFonts, words: &LibraryWords) -> DocumentsPart {
+        let sight = *library.documents.sight.get_or_insert_with(craft_font_documents::sight);
+        let trouble = library.documents.trouble.as_ref().map(|(file, trouble)| trouble_text(file, trouble, words));
+        DocumentsPart { mode, sight, trouble }
+    }
+}
+
 /// The settings pages over the suite's look, the app's settings and the font store.
 struct Pages<'a> {
     look: &'a mut SuiteLook,
@@ -328,6 +348,7 @@ struct Pages<'a> {
     quit: bool,
     /// Activation can't be changed now.
     refused: bool,
+    documents: DocumentsPart,
     online: &'a mut Online,
     store: &'a mut dyn OnlineStore,
     /// Deactivate All Now was pressed.
@@ -673,6 +694,21 @@ impl PreferencesModel for Pages<'_> {
             RowSpec::new("activation.quit", words.act_quit.as_str(), RowKind::Bool(self.quit)),
             RowSpec::new("activation.deactivate_all", words.act_deactivate_now.as_str(), RowKind::CustomRows).enabled(!self.refused),
         ];
+        let on = self.documents.mode != DocumentFonts::Off;
+        let documents = vec![
+            RowSpec::new("activation.documents", words.act_documents_on.as_str(), RowKind::Bool(on))
+                .help(words.act_documents_help.as_str())
+                .enabled(on || self.documents.sight != Sight::Nothing)
+                .keywords("automatic open file missing fonts"),
+            RowSpec::new(
+                "activation.documents_ask",
+                words.act_documents_ask.as_str(),
+                RowKind::Bool(self.documents.mode != DocumentFonts::WithoutAsking),
+            )
+            .help(words.act_documents_ask_help.as_str())
+            .enabled(on),
+            RowSpec::new("activation.documents_state", words.act_documents.as_str(), RowKind::CustomRows),
+        ];
         let (downloads, previews) = self.online.read.as_ref().map_or((false, true), |read| (read.downloads, read.previews));
         let online = vec![
             RowSpec::new("online.failed", words.online_failed.as_str(), RowKind::CustomRows).visible(self.online.failure.is_some()),
@@ -695,7 +731,9 @@ impl PreferencesModel for Pages<'_> {
             PageSpec::new("library", words.library.as_str(), library).resettable(false),
             PageSpec::custom(DUPLICATES, words.duplicates_page.as_str()).keywords("duplicate copies copy delete").resettable(false),
             self.import_page(),
-            PageSpec::new("activation", words.act_page.as_str(), activation).resettable(false),
+            PageSpec::new("activation", words.act_page.as_str(), activation)
+                .group(GroupSpec::new(Some(words.act_documents.as_str()), documents))
+                .resettable(false),
             PageSpec::new("online", words.online.as_str(), online).group(GroupSpec::new(None, advanced)).resettable(false),
             self.startup.page(words),
             PageSpec::custom(ABOUT, words.about_page.as_str()).keywords("about version help search guide documentation").resettable(false),
@@ -739,6 +777,16 @@ impl PreferencesModel for Pages<'_> {
             }
             "details.auto_open" => {
                 self.settings.lock().update(|prefs| prefs.details.auto_open = on);
+                return;
+            }
+            "activation.documents" | "activation.documents_ask" => {
+                let mode = match (key, on) {
+                    ("activation.documents", false) => DocumentFonts::Off,
+                    ("activation.documents_ask", false) => DocumentFonts::WithoutAsking,
+                    _ => DocumentFonts::Ask,
+                };
+                self.documents.mode = mode;
+                self.settings.lock().update(|prefs| prefs.activation.document_fonts = mode);
                 return;
             }
             "activation.quit" => {
@@ -797,6 +845,21 @@ impl PreferencesModel for Pages<'_> {
             "activation.about" => {
                 let about = if cfg!(target_os = "macos") { &self.words.act_about_mac } else { &self.words.act_about_other };
                 Text::new(about.clone()).show(ui);
+            }
+            "activation.documents_state" => {
+                match self.documents.sight {
+                    Sight::Full => {}
+                    Sight::StartsOnly => {
+                        Notice::new(Tone::Info, self.words.act_documents_starts_only.clone()).layout(NoticeLayout::Inline).show(ui);
+                    }
+                    Sight::Nothing => {
+                        Notice::new(Tone::Info, self.words.act_documents_unseen.clone()).layout(NoticeLayout::Inline).show(ui);
+                    }
+                }
+                if let Some(trouble) = &self.documents.trouble {
+                    Text::new(Label::from(trouble.clone())).show(ui);
+                }
+                Text::new(self.words.act_documents_kinds.clone()).shade(Shade::Muted).show(ui);
             }
             "activation.deactivate_all" => {
                 // Its state is `refused` alone, not the main window's command state, which a
@@ -1194,6 +1257,8 @@ pub fn show(
     let languages = language.options(language_words.automatic.as_str());
     let quit = settings.lock().get().activation.deactivate_on_quit;
     let refused = library.activation.state().refused.is_some();
+    let mode = settings.lock().get().activation.document_fonts;
+    let documents = DocumentsPart::of(library, mode, &words);
     let page = LibraryPage::of(library, settings);
     let duplicates = DuplicatesPage::of(library);
     let window = &mut library.activation_ui.settings;
@@ -1203,6 +1268,7 @@ pub fn show(
         settings,
         quit,
         refused,
+        documents,
         online: &mut window.online,
         store,
         deactivate: false,
@@ -1248,6 +1314,7 @@ pub fn show(
         library.duplicates.confirming = false;
     }
     if shown.closed.is_some() {
+        library.documents.sight = None;
         window.open = false;
         // The next opening reads the store again: another app may change it meanwhile.
         window.online = Online::default();

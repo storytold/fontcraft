@@ -10,6 +10,10 @@ pub mod commands;
 pub mod compare;
 pub mod copies;
 pub mod details;
+pub(crate) mod documents;
+#[cfg(test)]
+mod documents_tests;
+pub(crate) mod documents_ui;
 pub(crate) mod duplicates;
 pub mod export;
 pub mod faces;
@@ -304,6 +308,8 @@ pub struct Library {
     pub(crate) duplicates: duplicates::State,
     /// The import under way and the note of the last one.
     pub(crate) import: import::State,
+    /// The documents opened in other apps whose fonts aren't active.
+    pub(crate) documents: documents::State,
     /// Other apps' font caches being cleaned.
     caches: caches::State,
     /// The Print dialog's sheet and the print or save under way.
@@ -425,6 +431,7 @@ impl Library {
             copies: copies::State::default(),
             duplicates: duplicates::State::default(),
             import: import::State::default(),
+            documents: documents::State::default(),
             caches: caches::State::default(),
             printing: print::Printing::default(),
         }
@@ -703,6 +710,7 @@ impl Library {
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
+        documents_ui::pump(self, dialogs, words);
         smart_ui::pump(self, dialogs);
         marks_ui::pump(self, dialogs, words);
         activation_ui::pump(self, dialogs, words);

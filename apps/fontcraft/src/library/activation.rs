@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use craft::font_catalog::Source;
-use craft::font_catalog::{Catalog, FontEnv, font_store_dir};
+use craft::font_catalog::{Catalog, FaceInfo, FontEnv, font_store_dir};
 use craft::font_store::OsFontFolder;
 use craft::settings::paths;
 use craft::ui::contract::{Politeness, announce};
@@ -139,6 +139,11 @@ impl InstalledFonts {
     /// Whether the catalog's first scan has ended.
     pub fn ready(&self) -> bool {
         self.catalog.is_ready()
+    }
+
+    /// Every font file of the catalog as last scanned, those activation put in place too.
+    pub(super) fn faces(&self) -> Vec<FaceInfo> {
+        self.catalog.scanned_faces()
     }
 
     /// When the catalog's first scan was asked for.

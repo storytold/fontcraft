@@ -498,6 +498,21 @@ pub enum CompareLayout {
 pub struct ActivationPrefs {
     /// Deactivate every font when the app quits.
     pub deactivate_on_quit: bool,
+    /// What happens when a document opened in another app uses fonts that aren't active.
+    pub document_fonts: DocumentFonts,
+}
+
+/// What the app does about the fonts of documents opened in other apps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DocumentFonts {
+    /// Nothing: opened documents are not watched.
+    #[default]
+    Off,
+    /// Ask whether to activate them.
+    Ask,
+    /// Activate them without asking.
+    WithoutAsking,
 }
 
 /// How the library's families show: `[library_view]`.

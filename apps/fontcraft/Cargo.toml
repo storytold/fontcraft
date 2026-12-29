@@ -53,6 +53,7 @@ craft = { workspace = true, features = [
 eframe = { workspace = true, features = ["accesskit", "clipboard"] }
 env_logger = { workspace = true }
 craft-font-activation = { path = "../../crates/activation" }
+craft-font-documents = { path = "../../crates/documents" }
 craft-font-library = { path = "../../crates/library" }
 log = { workspace = true }
 serde = { workspace = true }

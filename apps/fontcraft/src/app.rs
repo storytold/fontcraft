@@ -20,7 +20,7 @@ use craft::ui::shell::app::ShellApp;
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, Slot, SlotSize, WindowDialogs};
 
-use crate::fonts::FontsView;
+use crate::fonts::{FontsView, ForDocuments};
 use crate::language::Language;
 use crate::library::commands::{Commands, LibraryCommand};
 use crate::library::{self, Library};
@@ -159,6 +159,13 @@ impl ShellApp for FontCraft {
         }
         // A key whose command is off runs nothing; an activation key says why.
         self.views.library.explain_declined(&output.declined);
+    }
+
+    /// Runs while the window is minimised too: that is when documents open in other apps.
+    fn logic(&mut self, ctx: &Context) {
+        let Views { fonts, library } = &mut self.views;
+        library.set_index(fonts.index());
+        library.follow_documents(ctx, &mut ForDocuments { fonts, host: &self.host });
     }
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {
