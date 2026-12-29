@@ -78,3 +78,11 @@ fn a_document_that_lists_too_many_fonts_is_not_read_in_part() {
     let many: String = (0..20_000).map(|n| format!("<text font-family=\"Face {n}\"/>")).collect();
     assert_eq!(fonts("a.svg", format!("<svg>{many}</svg>").as_bytes()), Err(Unread::TooLarge));
 }
+
+/// Looking at every source again for every name would take minutes here.
+#[test]
+fn a_font_face_rule_with_very_many_names_and_sources_ends() {
+    let rule = "font-family:Own Face;src:format(x);".repeat(100_000);
+    let drawing = format!("<svg><style>@font-face{{{rule}src:url(data:,)}} a{{font-family:Good Face}}</style></svg>");
+    assert_eq!(crate::names("a.svg", drawing.as_bytes()), ["Good Face"]);
+}

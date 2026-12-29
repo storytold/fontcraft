@@ -66,6 +66,18 @@ fn a_sheet_needs_the_fonts_its_cells_and_boxes_use() {
     assert_eq!(names("a.xlsx", &sheet_file()), ["Box Face", "Cell Face", "Inline Face", "Rich Face"]);
 }
 
+/// A sheet too large to read whole ends the reading only when rich text in it names a font.
+#[test]
+fn a_very_large_sheet_is_read_unless_its_cells_name_fonts() {
+    let sheet = |cell: &str| {
+        let cells = format!("<worksheet>{}{cell}</worksheet>", " ".repeat(65 << 20));
+        let format = r#"<styleSheet><fonts><font><name val="Cell Face"/></font></fonts><cellXfs><xf fontId="0"/></cellXfs></styleSheet>"#;
+        fonts("a.xlsx", &package(&[("xl/workbook.xml", "<workbook/>"), ("xl/styles.xml", format), ("xl/worksheets/sheet1.xml", &cells)]))
+    };
+    assert_eq!(sheet("<c/>").map(|fonts| fonts.len()), Ok(1));
+    assert_eq!(sheet(r#"<rFont val="Inline Face"/>"#), Err(Unread::TooLarge));
+}
+
 /// A workbook of one cell whose font table holds `font`: the record goes in after the first one,
 /// and the sheet's place in the stream moves by its length.
 pub fn old_sheet_file(font: &str) -> Vec<u8> {
@@ -148,6 +160,33 @@ fn slides_need_the_theme_s_asian_and_complex_fonts_for_such_text() {
     assert_eq!(extra("שלום"), ["Hebrew Face"]);
 }
 
+/// Two slides, each with a theme of its own, of which the first alone holds Chinese text.
+#[test]
+fn a_slide_s_text_calls_for_its_own_theme_s_fonts_only() {
+    let mut parts = vec![
+        ("ppt/presentation.xml".to_owned(), "<p/>".to_owned()),
+        ("ppt/_rels/presentation.xml.rels".to_owned(), relations(&[("slide", "slides/slide1.xml"), ("slide", "slides/slide2.xml")])),
+    ];
+    for (n, text) in [(1, "中文"), (2, "Text")] {
+        let theme =
+            format!(r#"<theme><themeElements><fontScheme><minorFont><ea typeface="Chinese {n}"/></minorFont></fontScheme></themeElements></theme>"#);
+        parts.extend([
+            (format!("ppt/slides/slide{n}.xml"), format!("<p><t>{text}</t></p>")),
+            (format!("ppt/slides/_rels/slide{n}.xml.rels"), relations(&[("slideLayout", &format!("../slideLayouts/slideLayout{n}.xml"))])),
+            (format!("ppt/slideLayouts/slideLayout{n}.xml"), "<p/>".to_owned()),
+            (
+                format!("ppt/slideLayouts/_rels/slideLayout{n}.xml.rels"),
+                relations(&[("slideMaster", &format!("../slideMasters/slideMaster{n}.xml"))]),
+            ),
+            (format!("ppt/slideMasters/slideMaster{n}.xml"), drawn("+mn-ea").replace("latin", "ea")),
+            (format!("ppt/slideMasters/_rels/slideMaster{n}.xml.rels"), relations(&[("theme", &format!("../theme/theme{n}.xml"))])),
+            (format!("ppt/theme/theme{n}.xml"), theme),
+        ]);
+    }
+    let parts: Vec<(&str, &str)> = parts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    assert_eq!(names("a.pptx", &package(&parts)), ["Chinese 1"]);
+}
+
 /// A record of [MS-PPT] 2.3.1.
 fn record(version: u16, kind: u16, data: &[u8]) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
@@ -205,6 +244,23 @@ fn an_open_document_needs_the_fonts_of_the_styles_in_use() {
     assert_eq!(names("a.odt", &open_document_file()), ["Body Face"]);
     assert_eq!(names("a.odt", &open_document_with("中文")), ["Body Face", "Chinese Face"]);
     assert_eq!(names("a.odt", &open_document_with("שלום")), ["Body Face", "Hebrew Face"]);
+}
+
+/// Chinese text calls for the Chinese font of its own style, not for that of another in use.
+#[test]
+fn an_open_document_s_style_needs_its_asian_font_for_asian_text_in_it() {
+    let style = |name: &str| {
+        format!(
+            r#"<style:style style:name="{name}"><style:text-properties style:font-name="Body Face" style:font-name-asian="{name} Face"/></style:style>"#
+        )
+    };
+    let content = format!(
+        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles>{}{}</automatic-styles>
+           <body><text:p text:style-name="Latin">Text</text:p><text:p text:style-name="Chinese"><text:s>中文</text:s></text:p></body></d>"#,
+        style("Latin"),
+        style("Chinese")
+    );
+    assert_eq!(names("a.odt", &package(&[("content.xml", &content)])), ["Body Face", "Chinese Face"]);
 }
 
 #[test]

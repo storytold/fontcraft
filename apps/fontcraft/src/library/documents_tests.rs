@@ -217,12 +217,13 @@ fn without_asking_fonts_are_activated_and_downloaded_at_once() {
     assert_eq!(rig.store.installed.len(), 1, "with new fonts kept in the Craft apps nothing is downloaded unasked");
 }
 
-/// An index of "Example" in Regular and Light, by weight alone, and of `many`, a family of 51 styles.
+/// An index of "Example" in some weights and an Italic, by weight alone, and of `many`, a family of one file with 51
+/// named styles.
 fn styles_index() -> Arc<craft::font_manager::index::Index> {
     let file = |name: &str, weight: u16| {
         let (sha, folder) = ("0a".repeat(32), name.split('-').next().unwrap_or_default().to_lowercase());
         format!(
-            r#"{{"path":"ofl/{folder}/{name}.ttf","size":10,"sha256":"{sha}","style":"normal","weight":{weight},"axes":[],"postscript":["{name}"]}}"#
+            r#"{{"path":"ofl/{folder}/{name}.ttf","size":10,"sha256":"{sha}","style":"normal","weight":{weight},"axes":[{{"tag":"wght","min":100,"max":900}}],"instances":[],"postscript":["{name}"]}}"#
         )
     };
     let family = |name: &str, files: Vec<String>| {
@@ -231,11 +232,14 @@ fn styles_index() -> Arc<craft::font_manager::index::Index> {
             r#"{{"family":"{name}","designer":"","categories":["SERIF"],"languages":[],"scripts":[],"license":"OFL","license_path":null,"files":[{files}]}}"#
         )
     };
-    let many = (0..=super::activation::ASK_ABOVE).map(|n| file(&format!("Many-{n}"), 400)).collect();
+    let instances: Vec<String> =
+        (0..=super::activation::ASK_ABOVE).map(|n| format!(r#"{{"name":"Style {n}","coordinates":{{"wght":400}}}}"#)).collect();
+    let many = file("Many-Regular", 400).replace(r#""instances":[]"#, &format!(r#""instances":[{}]"#, instances.join(",")));
+    let italic = file("Example-Italic", 400).replace(r#""style":"normal""#, r#""style":"italic""#);
     let families = [
-        family("Example", vec![file("Example-Regular", 400), file("Example-Light", 300), file("Example-ExtraLight", 200)]),
+        family("Example", vec![file("Example-Regular", 400), file("Example-Light", 300), file("Example-ExtraLight", 200), italic]),
         family("Hack", vec![file("Hack-Heavy", 900)]),
-        family("Many", many),
+        family("Many", vec![many]),
     ];
     let json = format!(
         r#"{{"schema":1,"version":"1.0","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://example.com/","fallback_base_url":"https://example.org/","languages":[],"scripts":[],"families":[{}]}}"#,
@@ -270,7 +274,11 @@ fn a_style_online_comes_before_another_style_of_the_family_unless_that_is_in_its
     assert_eq!(offer(&rig, &heavy), (0, vec!["Hack".to_owned()], vec![]), "the library has another style only");
     assert_eq!(offer(&rig, &[font("Example Light")]), (0, vec!["Example".to_owned()], vec![]), "found by its weight");
     assert_eq!(offer(&rig, &[font("Example Extra Light")]).1, ["Example"]);
+    assert_eq!(offer(&rig, &[font("Example Italic")]).1, ["Example"]);
     assert_eq!(offer(&rig, &[font("Example Black")]).2, ["Example Black"]);
+    let refused = (1, vec![], vec!["Hack-Heavy".to_owned()]);
+    assert_eq!(offer(&rig, &[font("Hack"), heavy[0].clone()]), refused, "the library's style would be in its way");
+    assert_eq!(offer(&rig, &[heavy[0].clone(), font("Hack")]), refused, "in either order");
 
     rig.open("a.docx", Ok(vec![font("Hack")]));
     assert_eq!(rig.active(), ["Hack"]);

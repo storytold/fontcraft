@@ -321,6 +321,8 @@ impl Library {
         let index = self.also_in.index();
         let mut offer = Offer::default();
         let mut offered = HashSet::new();
+        // Each family to download, with the names the document asks for it by.
+        let mut downloads: Vec<(FromOnline, Vec<String>)> = Vec::new();
         let on = |have: &Named<FaceId>| {
             let state = self.activation.state().face(have.value);
             matches!(state, FaceState::Active | FaceState::Implied | FaceState::Installed | FaceState::Pending)
@@ -335,12 +337,6 @@ impl Library {
                     && let Some((_, family)) = found
                     && has_style(family, font)
                 {
-                    // A family can't be downloaded beside an installed one of its name.
-                    let name = folded(&family.family);
-                    if installed.iter().any(|have| have.is(&name, false)) || library.iter().filter(|have| have.is(&name, false)).any(&on) {
-                        offer.missing.extend(font.postscript.clone());
-                        done = true;
-                    }
                     break;
                 }
                 let Some(name) = names(exact).map(folded) else { continue };
@@ -369,16 +365,30 @@ impl Library {
             match found {
                 Some((index, family)) => {
                     let wanted = Wanted { source: family.source.clone(), family: family.family.clone() };
-                    if !offer.online.iter().any(|have| have.wanted == wanted) {
-                        offer.online.push(FromOnline {
-                            wanted,
-                            source: source_label(index, family).0.to_owned(),
-                            size: family.size(),
-                            styles: family.files.len(),
-                        });
+                    let name = font.postscript.as_deref().filter(|_| has_style(family, font)).unwrap_or(font.name()).to_owned();
+                    if let Some((_, names)) = downloads.iter_mut().find(|(have, _)| have.wanted == wanted) {
+                        names.push(name);
+                        continue;
                     }
+                    let online = FromOnline {
+                        wanted,
+                        source: source_label(index, family).0.to_owned(),
+                        size: family.size(),
+                        styles: family.files.iter().map(|file| styles_of(file).len()).sum(),
+                    };
+                    downloads.push((online, vec![name]));
                 }
                 None => offer.missing.push(font.name().to_owned()),
+            }
+        }
+        // A family can't be downloaded beside one of its name that is installed, active or about to be.
+        for (online, names) in downloads {
+            let name = folded(&online.wanted.family);
+            let mut same = library.iter().filter(|have| have.is(&name, false));
+            if installed.iter().any(|have| have.is(&name, false)) || same.any(|have| on(have) || offered.contains(&have.value)) {
+                offer.missing.extend(names);
+            } else {
+                offer.online.push(online);
             }
         }
         offer
@@ -472,7 +482,11 @@ fn has_style(family: &Family, font: &NeededFont) -> bool {
 /// The names of a file's styles: its named instances', and what its weight and slant are called.
 fn styles_of(file: &FontFile) -> Vec<String> {
     let weight = weight_name(file.weight);
-    let own = if file.is_italic() { format!("{weight} Italic") } else { weight.to_owned() };
+    let own = match (file.is_italic(), weight) {
+        (true, "Regular") => "Italic".to_owned(),
+        (true, weight) => format!("{weight} Italic"),
+        (false, weight) => weight.to_owned(),
+    };
     std::iter::once(own).chain(file.instances.iter().map(|instance| instance.name.clone())).collect()
 }
 

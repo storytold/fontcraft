@@ -1024,8 +1024,13 @@ impl FontsPanel {
                 self.document_failures.push(NotDownloaded { family: want.family, reason: Reason::InTheWay });
                 continue;
             }
-            let started = self.download(host, pending);
-            self.for_documents.extend(started);
+            if let Some(id) = self.download(host, pending) {
+                self.for_documents.insert(id);
+                continue;
+            }
+            // Another Craft app may turn downloads off between two of them.
+            let reason = if self.downloads_allowed() { Reason::Unlisted } else { Reason::Off };
+            self.document_failures.push(NotDownloaded { family: want.family, reason });
         }
     }
 

@@ -29,6 +29,12 @@ fn a_drawing_s_shorthand_names_a_font_after_the_size() {
 }
 
 #[test]
+fn a_drawing_s_quoted_name_keeps_what_looks_like_a_comment() {
+    let drawing = r#"<svg><text style="font-family: 'Title/*Alt*/Face' /* ' */; fill: red">a</text></svg>"#;
+    assert_eq!(names("a.svg", drawing.as_bytes()), ["Title/*Alt*/Face"]);
+}
+
+#[test]
 fn a_drawing_that_takes_a_font_from_the_system_needs_that_font() {
     let drawing = r#"<svg><style>@font-face { font-family: Alias; src: local("Title Face") }
         @font-face { font-family: Brought; src: local("Brought"), url(data:font/woff;base64,AAAA) }

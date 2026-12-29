@@ -70,13 +70,11 @@ pub(crate) fn svg(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
             names.extend(rule.families());
             continue;
         }
-        let sources: Vec<&str> = rule.values("src").collect();
-        for family in rule.families() {
-            if sources.iter().any(|source| source.to_ascii_lowercase().contains("url(")) {
-                own.insert(family);
-            } else if let Some(name) = sources.iter().find_map(|source| local_name(source)) {
-                local.insert(family, name);
-            }
+        if rule.values("src").any(|source| source.to_ascii_lowercase().contains("url(")) {
+            own.extend(rule.families());
+        } else if let Some(name) = rule.values("src").find_map(local_name) {
+            // As in a browser, the last declaration of a rule counts.
+            local.extend(rule.families().pop().map(|family| (family, name)));
         }
     }
     let needed: BTreeSet<String> =
@@ -147,14 +145,28 @@ fn rules(css: &str) -> Vec<Rule> {
     found
 }
 
+/// `css` without its comments; what looks like one inside quotes is text.
 fn without_comments(css: &str) -> String {
     let mut kept = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some((before, comment)) = rest.split_once("/*") {
-        kept.push_str(before);
-        rest = comment.split_once("*/").map_or("", |(_, after)| after);
+    let mut chars = css.chars();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        if quote.is_none()
+            && c == '/'
+            && let Some(comment) = chars.as_str().strip_prefix('*')
+        {
+            chars = comment.split_once("*/").map_or("", |(_, after)| after).chars();
+            continue;
+        }
+        kept.push(c);
+        match (quote, c) {
+            (_, '\\') => kept.extend(chars.next()),
+            (Some(open), c) if c == open || c == '\n' => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
     }
-    kept + rest
+    kept
 }
 
 /// The family list of a `font` shorthand: what follows the size and the line height.
