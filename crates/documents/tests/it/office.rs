@@ -75,7 +75,10 @@ fn a_very_large_sheet_is_read_unless_its_cells_name_fonts() {
         fonts("a.xlsx", &package(&[("xl/workbook.xml", "<workbook/>"), ("xl/styles.xml", format), ("xl/worksheets/sheet1.xml", &cells)]))
     };
     assert_eq!(sheet("<c/>").map(|fonts| fonts.len()), Ok(1));
-    assert_eq!(sheet(r#"<rFont val="Inline Face"/>"#), Err(Unread::TooLarge));
+    let rich = r#"<rFont val="Inline Face"/>"#;
+    assert_eq!(sheet(rich), Err(Unread::TooLarge));
+    // The same tag as UTF-16 has it.
+    assert_eq!(sheet(&rich.chars().flat_map(|c| [c, '\0']).collect::<String>()), Err(Unread::TooLarge));
 }
 
 /// A workbook of one cell whose font table holds `font`: the record goes in after the first one,
@@ -261,6 +264,29 @@ fn an_open_document_s_style_needs_its_asian_font_for_asian_text_in_it() {
         style("Chinese")
     );
     assert_eq!(names("a.odt", &package(&[("content.xml", &content)])), ["Body Face", "Chinese Face"]);
+}
+
+/// A span's own Chinese font stands in for its paragraph's; without one, the paragraph's shows.
+#[test]
+fn an_open_document_s_asian_text_has_the_font_of_the_nearest_style_that_names_one() {
+    let needed = |span: &str| {
+        let content = format!(
+            r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P"><style:text-properties style:font-name-asian="Outer Face"/></style:style>
+               <style:style style:name="Own"><style:text-properties style:font-name-asian="Inner Face"/></style:style><style:style style:name="Plain"/></automatic-styles>
+               <body><text:p text:style-name="P">Text <text:span text:style-name="{span}">中文</text:span></text:p></body></d>"#
+        );
+        names("a.odt", &package(&[("content.xml", &content)]))
+    };
+    assert_eq!(needed("Own"), ["Inner Face"]);
+    assert_eq!(needed("Plain"), ["Outer Face"]);
+}
+
+/// A column of a table in a page header names the style of its cells.
+#[test]
+fn an_open_document_needs_the_fonts_of_a_header_s_table() {
+    let styles = r#"<d xmlns:style="s" xmlns:table="a"><styles><style:style style:name="Cell"><style:text-properties style:font-name="Cell Face" style:font-name-asian="Chinese Face"/></style:style></styles>
+        <master-styles><style:master-page><table:table><table:table-column table:default-cell-style-name="Cell"/><table:table-cell>中文</table:table-cell></table:table></style:master-page></master-styles></d>"#;
+    assert_eq!(names("a.odt", &package(&[("styles.xml", styles), ("content.xml", "<d><body/></d>")])), ["Cell Face", "Chinese Face"]);
 }
 
 #[test]
