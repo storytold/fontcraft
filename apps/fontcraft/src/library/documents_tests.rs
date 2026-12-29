@@ -217,6 +217,80 @@ fn without_asking_fonts_are_activated_and_downloaded_at_once() {
     assert_eq!(rig.store.installed.len(), 1, "with new fonts kept in the Craft apps nothing is downloaded unasked");
 }
 
+/// An index of "Example" in Regular and Light, by weight alone, and of `many`, a family of 51 styles.
+fn styles_index() -> Arc<craft::font_manager::index::Index> {
+    let file = |name: &str, weight: u16| {
+        let (sha, folder) = ("0a".repeat(32), name.split('-').next().unwrap_or_default().to_lowercase());
+        format!(
+            r#"{{"path":"ofl/{folder}/{name}.ttf","size":10,"sha256":"{sha}","style":"normal","weight":{weight},"axes":[],"postscript":["{name}"]}}"#
+        )
+    };
+    let family = |name: &str, files: Vec<String>| {
+        let files = files.join(",");
+        format!(
+            r#"{{"family":"{name}","designer":"","categories":["SERIF"],"languages":[],"scripts":[],"license":"OFL","license_path":null,"files":[{files}]}}"#
+        )
+    };
+    let many = (0..=super::activation::ASK_ABOVE).map(|n| file(&format!("Many-{n}"), 400)).collect();
+    let families = [
+        family("Example", vec![file("Example-Regular", 400), file("Example-Light", 300), file("Example-ExtraLight", 200)]),
+        family("Hack", vec![file("Hack-Heavy", 900)]),
+        family("Many", many),
+    ];
+    let json = format!(
+        r#"{{"schema":1,"version":"1.0","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://example.com/","fallback_base_url":"https://example.org/","languages":[],"scripts":[],"families":[{}]}}"#,
+        families.join(",")
+    );
+    Arc::new(craft::font_manager::index::Index::from_json(json.as_bytes()).expect("an index"))
+}
+
+#[test]
+fn a_download_of_very_many_styles_is_asked_about() {
+    let mut rig = Rig::new("docs-many", DocumentFonts::WithoutAsking, Downloads::AllApps);
+    if let Some(library) = rig.shared.borrow_mut().as_mut() {
+        library.set_index(Some(styles_index()));
+    }
+    rig.open("a.docx", Ok(vec![font("Many")]));
+    assert!(rig.asked());
+    assert!(rig.store.installed.is_empty());
+}
+
+#[test]
+fn a_style_online_comes_before_another_style_of_the_family_unless_that_is_in_its_way() {
+    let mut rig = Rig::new("docs-style", DocumentFonts::WithoutAsking, Downloads::AllApps);
+    let offer = |rig: &Rig, needed: &[NeededFont]| {
+        let mut held = rig.shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_index(Some(styles_index()));
+        let offer = library.offer_for(needed);
+        let online: Vec<String> = offer.online.iter().map(|font| font.wanted.family.clone()).collect();
+        (offer.library.len(), online, offer.missing)
+    };
+    let heavy = [exact("Hack-Heavy", "Hack")];
+    assert_eq!(offer(&rig, &heavy), (0, vec!["Hack".to_owned()], vec![]), "the library has another style only");
+    assert_eq!(offer(&rig, &[font("Example Light")]), (0, vec!["Example".to_owned()], vec![]), "found by its weight");
+    assert_eq!(offer(&rig, &[font("Example Extra Light")]).1, ["Example"]);
+    assert_eq!(offer(&rig, &[font("Example Black")]).2, ["Example Black"]);
+
+    rig.open("a.docx", Ok(vec![font("Hack")]));
+    assert_eq!(rig.active(), ["Hack"]);
+    assert_eq!(offer(&rig, &heavy), (0, vec![], vec!["Hack-Heavy".to_owned()]), "a download would be refused");
+}
+
+#[test]
+fn a_waiting_question_offers_no_download_once_downloads_are_off() {
+    let mut rig = Rig::new("docs-turned-off", DocumentFonts::Ask, Downloads::AllApps);
+    for file in ["a.docx", "b.docx"] {
+        rig.open(file, Ok(vec![font("Hack"), font("Noto Sans JP")]));
+    }
+    rig.store.downloads = Downloads::Off;
+    rig.pass();
+    rig.key(Key::Escape);
+    rig.pass();
+    assert!(rig.asked(), "the second document is asked about");
+    assert!(on_screen(&rig.fx, "Font downloads are turned off in Settings › Online, so these aren't downloaded."), "{:?}", seen(&rig.fx));
+}
+
 #[test]
 fn with_downloads_off_online_fonts_are_named_but_never_downloaded() {
     let mut rig = Rig::new("docs-no-net", DocumentFonts::Ask, Downloads::Off);

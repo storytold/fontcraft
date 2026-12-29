@@ -49,6 +49,8 @@ pub enum Kind {
 /// A job that has not ended.
 #[non_exhaustive]
 pub struct Running {
+    /// The job's number, as [`Jobs::start`] returned it.
+    pub id: u64,
     /// The family's source; empty for a removal, which goes by the installed files.
     pub source: String,
     /// The family's name.
@@ -158,12 +160,13 @@ impl Jobs {
     }
 
     /// Runs `request` through `installer`, then rescans `catalog` after an install, removal or replacement. An install also records
-    /// the family's choice and copies it into the OS user font folder when that is the choice.
-    pub fn start(&mut self, host: Option<&Arc<Host>>, installer: Arc<dyn Installer>, catalog: Arc<Catalog>, request: Request) {
+    /// the family's choice and copies it into the OS user font folder when that is the choice. Returns the job's number; `None`
+    /// for a family the index lacks.
+    pub fn start(&mut self, host: Option<&Arc<Host>>, installer: Arc<dyn Installer>, catalog: Arc<Catalog>, request: Request) -> Option<u64> {
         let id = self.next;
         self.next += 1;
-        let Some((source, family, kind, file, total, share)) = describe(&request) else { return };
-        self.running.insert(id, Running { source, family, kind, file, share, progress: Progress::new(0, total) });
+        let (source, family, kind, file, total, share) = describe(&request)?;
+        self.running.insert(id, Running { id, source, family, kind, file, share, progress: Progress::new(0, total) });
         let tx = self.tx.clone();
         let wake = self.waker();
         let task: Task = Box::new(move || {
@@ -220,6 +223,7 @@ impl Jobs {
                 }),
             );
         }
+        Some(id)
     }
 
     /// Takes the progress reports, and returns the jobs that ended.

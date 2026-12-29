@@ -162,7 +162,7 @@ craft::ui::words! {
     }
 }
 
-fn weight_name(weight: u16) -> &'static str {
+pub(crate) fn weight_name(weight: u16) -> &'static str {
     match weight {
         0..=149 => "Thin",
         150..=249 => "ExtraLight",

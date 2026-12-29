@@ -368,8 +368,8 @@ pub struct FontsPanel {
     window_active: bool,
     /// The download consent as last read.
     consent: Option<bool>,
-    /// The installs running for documents, by their families' keys, and those that failed.
-    for_documents: HashSet<String>,
+    /// The installs running for documents, by their jobs' numbers, and those that failed.
+    for_documents: HashSet<u64>,
     document_failures: Vec<NotDownloaded>,
 }
 
@@ -756,7 +756,7 @@ impl FontsPanel {
     fn poll_jobs(&mut self) {
         for (job, result) in self.jobs.poll() {
             let key = family_key(&job.source, &job.family);
-            if self.for_documents.remove(&key) {
+            if self.for_documents.remove(&job.id) {
                 let reason = match &result {
                     Err(e) | Ok(Finished::Installed(Some(Err(e)))) => Some(Reason::Failed(e.0.clone())),
                     Ok(Finished::Installed(Some(Ok(MadeAvailable::Refused(_))))) => Some(Reason::InTheWay),
@@ -990,25 +990,42 @@ impl FontsPanel {
     /// [`FontsPanel::take_document_failures`].
     pub fn install_for_document(&mut self, ctx: &Context, host: Option<&Arc<Host>>, wanted: &[Wanted], for_all: bool) {
         self.consent = None;
+        let refused = |wanted: &[Wanted], reason: Reason| {
+            let refuse = |want: &Wanted| NotDownloaded { family: want.family.clone(), reason: reason.clone() };
+            wanted.iter().map(refuse).collect::<Vec<_>>()
+        };
         if !self.downloads_allowed() {
+            self.document_failures.extend(refused(wanted, Reason::Off));
             return;
         }
-        let Some(index) = self.index() else { return };
+        let Some(index) = self.index() else {
+            self.document_failures.extend(refused(wanted, Reason::Unlisted));
+            return;
+        };
         let ctx = ctx.clone();
         self.jobs.wake_with(|| Wake::new(move || ctx.request_repaint()));
         self.refresh_installed();
         let share = for_all.then_some(true);
-        for (at, want) in places(&index, wanted) {
+        let listed = places(&index, wanted);
+        let gone: Vec<Wanted> = wanted.iter().filter(|want| !listed.values().any(|have| have == *want)).cloned().collect();
+        self.document_failures.extend(refused(&gone, Reason::Unlisted));
+        for (at, want) in listed {
             let pending = Pending::Install(at, share);
-            if self.jobs.of(&want.source, &want.family).is_some() {
+            // Jobs run in turn, so one that does something else with the family is no reason to leave this one out.
+            let same = self.jobs.unfinished().find(|job| {
+                let whole = job.kind == Kind::Install && job.file.is_none() && (job.share == share || job.share == Some(true));
+                whole && job.source == want.source && job.family == want.family
+            });
+            if let Some(job) = same {
+                self.for_documents.insert(job.id);
                 continue;
             }
             if self.clash(&pending).is_some() {
                 self.document_failures.push(NotDownloaded { family: want.family, reason: Reason::InTheWay });
                 continue;
             }
-            self.for_documents.insert(family_key(&want.source, &want.family));
-            self.download(host, pending);
+            let started = self.download(host, pending);
+            self.for_documents.extend(started);
         }
     }
 
@@ -1027,17 +1044,18 @@ impl FontsPanel {
         std::mem::take(&mut self.document_failures)
     }
 
-    fn download(&mut self, host: Option<&Arc<Host>>, pending: Pending) {
+    /// Starts `pending` and returns its job's number, or `None` when it can't start.
+    fn download(&mut self, host: Option<&Arc<Host>>, pending: Pending) -> Option<u64> {
         if !self.downloads_allowed() {
-            return;
+            return None;
         }
-        let Ok(c) = &self.catalogue else { return };
+        let Ok(c) = &self.catalogue else { return None };
         let index = Arc::clone(&c.index);
         if let Some(f) = index.families().get(pending.family()) {
             self.failed.remove(&family_key(&f.source, &f.family));
         }
         let request = pending.request(index);
-        self.jobs.start(host, Arc::clone(&self.installer), Arc::clone(&self.catalog), request);
+        self.jobs.start(host, Arc::clone(&self.installer), Arc::clone(&self.catalog), request)
     }
 
     /// Removes store files: a whole family, or the files of some of its styles.

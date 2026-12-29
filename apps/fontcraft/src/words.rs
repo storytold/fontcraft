@@ -335,6 +335,8 @@ craft::ui::words! {
         document_fonts_download_off: "fontLibrary.documentFontsDownloadOff" = "Font downloads are turned off in Settings › Online, so these aren't downloaded.";
         document_fonts_download_own: "fontLibrary.documentFontsDownloadOwn" = "Fonts FontCraft downloads on this computer can only be used in Craft apps, so these aren't downloaded.";
         document_fonts_in_the_way: "fontLibrary.documentFontsInTheWay" = "another font with the same name is already installed.";
+        document_fonts_turned_off: "fontLibrary.documentFontsTurnedOff" = "font downloads are turned off in Settings › Online.";
+        document_fonts_unlisted: "fontLibrary.documentFontsUnlisted" = "it is no longer available online.";
         document_fonts_activate: "fontLibrary.documentFontsActivate" = "Activate";
         document_fonts_activate_download: "fontLibrary.documentFontsActivateDownload" = "Activate and Download";
         document_fonts_download_only: "fontLibrary.documentFontsDownloadOnly" = "Download";

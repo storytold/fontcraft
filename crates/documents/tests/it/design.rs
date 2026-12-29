@@ -19,6 +19,23 @@ fn a_drawing_needs_the_first_family_it_names_unless_it_brings_it() {
     assert_eq!(names("a.svg", DRAWING.as_bytes()), ["Attribute Face", "Sheet Face", "Styled-Bold"]);
 }
 
+#[test]
+fn a_drawing_s_shorthand_names_a_font_after_the_size() {
+    for (value, name) in
+        [("16px 'Title Face', serif", "Title Face"), ("italic 700 1.5em/1.2 Title Face", "Title Face"), ("bold small / 1.2 Title-Bold", "Title-Bold")]
+    {
+        assert_eq!(names("a.svg", format!("<svg><text style=\"fill:red;font:{value}\">a</text></svg>").as_bytes()), [name], "{value}");
+    }
+}
+
+#[test]
+fn a_drawing_that_takes_a_font_from_the_system_needs_that_font() {
+    let drawing = r#"<svg><style>@font-face { font-family: Alias; src: local("Title Face") }
+        @font-face { font-family: Brought; src: local("Brought"), url(data:font/woff;base64,AAAA) }
+        a { font-family: Alias } /* b { font-family: Remark } */ b { font-family: Brought }</style></svg>"#;
+    assert_eq!(names("a.svg", drawing.as_bytes()), ["Title Face"]);
+}
+
 /// A PDF of the objects `objects`, numbered from 1; the first is the catalog.
 fn pdf_of(objects: &[&str]) -> Vec<u8> {
     let mut file = b"%PDF-1.7\n".to_vec();
@@ -45,6 +62,7 @@ pub fn pdf_file() -> Vec<u8> {
         "<< /Type /FontDescriptor /FontName /Inside-Regular /FontFile2 9 0 R >>",
         "<< /Type /FontDescriptor /FontName /Helvetica-Bold >>",
         "<< /Type /FontDescriptor /FontName /Plain#20Face,Italic >>",
+        "<< /Type /FontDescriptor /FontName /HelveticaNeue >>",
     ])
 }
 
@@ -53,7 +71,8 @@ fn a_pdf_needs_the_fonts_it_leaves_out() {
     let found = fonts("a.pdf", &pdf_file()).unwrap();
     let family = NeededFont { family: Some("Plain Face".to_owned()), postscript: None };
     let style = NeededFont { family: None, postscript: Some("Missing-Bold".to_owned()) };
-    assert_eq!(found, [style, family]);
+    let neue = NeededFont { family: None, postscript: Some("HelveticaNeue".to_owned()) };
+    assert_eq!(found, [neue, style, family], "a name that only starts like a standard font's is another font");
 }
 
 pub fn illustrator_file(list: &str) -> Vec<u8> {

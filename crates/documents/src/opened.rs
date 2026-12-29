@@ -181,12 +181,14 @@ impl Programs {
             return Vec::new();
         }
         look_at.push(own);
-        let details = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_user(UpdateKind::OnlyIfNotSet);
-        self.system.refresh_processes_specifics(ProcessesToUpdate::Some(&look_at), false, details);
+        // A record of its own, dropped with the arguments in it as this look ends.
+        let mut details = System::new();
+        details.refresh_processes_specifics(ProcessesToUpdate::Some(&look_at), false, ProcessRefreshKind::nothing().with_user(UpdateKind::Always));
         look_at.pop();
-        let user = self.system.process(own).and_then(sysinfo::Process::user_id);
-        let programs = look_at.iter().filter_map(|pid| self.system.process(*pid));
-        programs.filter(|process| process.user_id() == user).filter_map(|process| argument(process.cmd())).collect()
+        let user = details.process(own).and_then(sysinfo::Process::user_id).cloned();
+        look_at.retain(|pid| details.process(*pid).is_some_and(|process| process.user_id() == user.as_ref()));
+        details.refresh_processes_specifics(ProcessesToUpdate::Some(&look_at), false, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+        look_at.iter().filter_map(|pid| details.process(*pid)).filter_map(|process| argument(process.cmd())).collect()
     }
 }
 
@@ -195,11 +197,12 @@ impl Programs {
 fn argument(arguments: &[OsString]) -> Option<PathBuf> {
     let document = |argument: &OsString| {
         let path = argument.to_str().and_then(file_url).unwrap_or_else(|| PathBuf::from(argument.as_os_str() as &OsStr));
-        (path.is_absolute() && is_document(&path)).then_some(path)
+        is_document(&path).then_some(path)
     };
     let mut documents = arguments.iter().skip(1).filter_map(document);
     let first = documents.next()?;
-    documents.next().is_none().then_some(first)
+    // Where a relative path starts isn't known.
+    (documents.next().is_none() && first.is_absolute()).then_some(first)
 }
 
 #[cfg(test)]

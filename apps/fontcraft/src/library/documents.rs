@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft::egui::{Context, UserAttentionType, ViewportCommand};
 use craft::font_catalog::Source;
-use craft::font_manager::index::{Family, Index, source_label};
+use craft::font_manager::index::{Family, FontFile, Index, source_label};
 use craft_font_activation::FaceState;
 use craft_font_documents::{NeededFont, Opened, Sight, Unread, Watcher};
 use craft_font_library::FaceId;
@@ -18,6 +18,7 @@ use craft_font_library::FaceId;
 use super::Library;
 use super::activation::ASK_ABOVE;
 use crate::prefs::DocumentFonts;
+use crate::remote::details::weight_name;
 
 /// How many families are downloaded for one document without a question.
 const DOWNLOAD_ASK_ABOVE: usize = 10;
@@ -54,6 +55,10 @@ pub(crate) struct NotDownloaded {
 pub(crate) enum Reason {
     /// Another font with its names is installed.
     InTheWay,
+    /// Downloads were turned off after the user was asked.
+    Off,
+    /// The online index has it no longer.
+    Unlisted,
     /// What the store reported.
     Failed(String),
 }
@@ -105,6 +110,8 @@ pub(super) struct FromOnline {
     pub source: String,
     /// The download's size in bytes.
     pub size: u64,
+    /// How many styles the download brings.
+    pub styles: usize,
 }
 
 /// What can be done for a document's fonts that aren't active.
@@ -233,6 +240,11 @@ impl Library {
         while let Some(opened) = self.documents.openings.as_ref().and_then(|openings| openings.next_opened()) {
             queue(&mut self.documents.unseen, opened);
         }
+        if self.documents.unseen.is_empty() && self.documents.asking.is_empty() {
+            return;
+        }
+        // Another Craft app may change it while a document waits for its question.
+        self.documents.can_download = store.downloads();
         if self.documents.unseen.is_empty() {
             return;
         }
@@ -241,7 +253,6 @@ impl Library {
         if !self.knows_installed() || self.status.progress.is_some() || self.activation.state().refused.is_some() {
             return;
         }
-        self.documents.can_download = store.downloads();
         for opened in std::mem::take(&mut self.documents.unseen) {
             self.look_at(ctx, opened, mode);
         }
@@ -271,7 +282,9 @@ impl Library {
         }
         let faces = offer.faces();
         // As when the user turns on many fonts at once, a document with very many is asked about.
-        let many = faces.len() > ASK_ABOVE || (allowed && offer.online.len() > DOWNLOAD_ASK_ABOVE);
+        let online = if allowed { offer.online.as_slice() } else { &[] };
+        let styles = faces.len() + online.iter().map(|font| font.styles).sum::<usize>();
+        let many = styles > ASK_ABOVE || online.len() > DOWNLOAD_ASK_ABOVE;
         if mode == DocumentFonts::WithoutAsking && !many {
             self.activate_confirmed(faces, None);
             if allowed && !offer.online.is_empty() {
@@ -308,21 +321,32 @@ impl Library {
         let index = self.also_in.index();
         let mut offer = Offer::default();
         let mut offered = HashSet::new();
+        let on = |have: &Named<FaceId>| {
+            let state = self.activation.state().face(have.value);
+            matches!(state, FaceState::Active | FaceState::Implied | FaceState::Installed | FaceState::Pending)
+        };
         for font in fonts {
             let names = |exact: bool| if exact { font.postscript.as_deref() } else { font.family.as_deref() };
+            let found = index.and_then(|index| Some((index, online(index, font)?)));
             // The style the document names decides; its family stands in where no font has that name.
             let mut done = false;
             for exact in [true, false] {
+                if !exact
+                    && let Some((_, family)) = found
+                    && has_style(family, font)
+                {
+                    // A family can't be downloaded beside an installed one of its name.
+                    let name = folded(&family.family);
+                    if installed.iter().any(|have| have.is(&name, false)) || library.iter().filter(|have| have.is(&name, false)).any(&on) {
+                        offer.missing.extend(font.postscript.clone());
+                        done = true;
+                    }
+                    break;
+                }
                 let Some(name) = names(exact).map(folded) else { continue };
                 let there = installed.iter().any(|have| have.is(&name, exact));
                 let matching: Vec<&Named<FaceId>> = library.iter().filter(|have| have.is(&name, exact)).collect();
-                let on = |have: &&Named<FaceId>| {
-                    matches!(
-                        self.activation.state().face(have.value),
-                        FaceState::Active | FaceState::Implied | FaceState::Installed | FaceState::Pending
-                    )
-                };
-                if there || matching.iter().any(on) {
+                if there || matching.iter().copied().any(&on) {
                     done = true;
                     break;
                 }
@@ -342,11 +366,16 @@ impl Library {
             if done {
                 continue;
             }
-            match index.and_then(|index| Some((index, online(index, font)?))) {
+            match found {
                 Some((index, family)) => {
                     let wanted = Wanted { source: family.source.clone(), family: family.family.clone() };
                     if !offer.online.iter().any(|have| have.wanted == wanted) {
-                        offer.online.push(FromOnline { wanted, source: source_label(index, family).0.to_owned(), size: family.size() });
+                        offer.online.push(FromOnline {
+                            wanted,
+                            source: source_label(index, family).0.to_owned(),
+                            size: family.size(),
+                            styles: family.files.len(),
+                        });
                     }
                 }
                 None => offer.missing.push(font.name().to_owned()),
@@ -434,13 +463,23 @@ fn folded(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+/// Whether `family` has the very style `font` names.
+fn has_style(family: &Family, font: &NeededFont) -> bool {
+    let has = |name: &str| family.files.iter().any(|file| file.postscript.iter().any(|have| have.eq_ignore_ascii_case(name)));
+    font.postscript.as_deref().is_some_and(has)
+}
+
+/// The names of a file's styles: its named instances', and what its weight and slant are called.
+fn styles_of(file: &FontFile) -> Vec<String> {
+    let weight = weight_name(file.weight);
+    let own = if file.is_italic() { format!("{weight} Italic") } else { weight.to_owned() };
+    std::iter::once(own).chain(file.instances.iter().map(|instance| instance.name.clone())).collect()
+}
+
 /// The family of `index` that has `font`; of several sources, the index's first.
 fn online<'a>(index: &'a Index, font: &NeededFont) -> Option<&'a Family> {
-    if let Some(name) = font.postscript.as_deref() {
-        let has = |family: &&Family| family.files.iter().any(|file| file.postscript.iter().any(|have| have.eq_ignore_ascii_case(name)));
-        if let Some(found) = index.families().iter().find(has) {
-            return Some(found);
-        }
+    if let Some(found) = index.families().iter().find(|family| has_style(family, font)) {
+        return Some(found);
     }
     let name = folded(font.family.as_deref()?);
     if let Some(found) = index.families().iter().find(|family| folded(&family.family) == name) {
@@ -448,8 +487,10 @@ fn online<'a>(index: &'a Index, font: &NeededFont) -> Option<&'a Family> {
     }
     index.families().iter().find(|family| {
         let own = folded(&family.family);
-        let styles = family.files.iter().flat_map(|file| std::iter::once(&file.style).chain(file.instances.iter().map(|instance| &instance.name)));
-        name.starts_with(&own) && styles.map(|style| folded(style)).any(|style| style_families(&own, &style).contains(&name))
+        // "ExtraLight" is also written "Extra Light".
+        let joined = |name: &str| name.replace(' ', "");
+        let is_name = |style: String| style_families(&own, &folded(&style)).iter().any(|have| joined(have) == joined(&name));
+        name.starts_with(&own) && family.files.iter().flat_map(styles_of).any(is_name)
     })
 }
 

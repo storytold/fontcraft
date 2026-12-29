@@ -1,7 +1,7 @@
 //! Graphics and page layout: SVG, PDF, the XMP font list of Illustrator files, IDML, and the
 //! readers craft-libs has of the design apps' own formats.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::sync::Arc;
 
@@ -17,23 +17,38 @@ use crate::read::{NeededFont, Unread, damaged};
 
 /// The most objects of a PDF looked at.
 const MAX_OBJECTS: usize = 2_000_000;
+/// The standard 14 fonts (9.6.2.2).
+const STANDARD: [&str; 14] = [
+    "Courier",
+    "Courier-Bold",
+    "Courier-BoldOblique",
+    "Courier-Oblique",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-BoldOblique",
+    "Helvetica-Oblique",
+    "Symbol",
+    "Times-Bold",
+    "Times-BoldItalic",
+    "Times-Italic",
+    "Times-Roman",
+    "ZapfDingbats",
+];
 /// The largest XMP packet read.
 const MAX_XMP: usize = 16 << 20;
 
 // ---- SVG
 
-/// The first family of each `font-family` (SVG 2, 11.3; CSS Fonts 4, 2.1): the others stand in
-/// for it. Some programs write a style's PostScript name there, so the name counts as both.
-/// Fonts the file brings with `@font-face` are left out.
+/// The first family of each `font-family` or `font` (SVG 2, 11.3; CSS Fonts 4, 2.1 and 2.7): the
+/// others stand in for it. Some programs write a style's PostScript name there, so the name counts
+/// as both. Fonts the file brings with `@font-face` are left out.
 pub(crate) fn svg(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
     let mut names = BTreeSet::new();
-    let mut own = HashSet::new();
-    let mut sheets = String::new();
     elements(bytes, |_, attrs| {
         for (name, value) in attrs {
             match name.as_str() {
                 "font-family" => names.extend(first_family(value)),
-                "style" => names.extend(css_families(value)),
+                "style" => names.extend(rules(value).iter().flat_map(Rule::families)),
                 _ => {}
             }
         }
@@ -42,37 +57,140 @@ pub(crate) fn svg(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
     if root.local() != "svg" {
         return Err(Unread::Damaged("it is not an SVG drawing".to_owned()));
     }
+    let mut sheets = String::new();
     for style in root.descendants().filter(|el| el.local() == "style") {
         sheets.push_str(&style.text());
+        sheets.push('\n');
     }
-    // Set the `@font-face` rules apart from the ones that use a font.
-    let mut rest = sheets.as_str();
-    while let Some(at) = rest.find("@font-face") {
-        names.extend(css_families(&rest[..at]));
-        let rule = &rest[at..];
-        let end = rule.find('}').map_or(rule.len(), |end| end + 1);
-        own.extend(css_families(&rule[..end]));
-        rest = &rule[end..];
+    let mut own = HashSet::new();
+    // The installed font behind the name a rule gives it.
+    let mut local = HashMap::new();
+    for rule in rules(&sheets) {
+        if !rule.font_face {
+            names.extend(rule.families());
+            continue;
+        }
+        let sources: Vec<&str> = rule.values("src").collect();
+        for family in rule.families() {
+            if sources.iter().any(|source| source.to_ascii_lowercase().contains("url(")) {
+                own.insert(family);
+            } else if let Some(name) = sources.iter().find_map(|source| local_name(source)) {
+                local.insert(family, name);
+            }
+        }
     }
-    names.extend(css_families(rest));
-    let needed = names.into_iter().filter(|name| !own.contains(name));
-    Ok(needed.map(|name| NeededFont { family: Some(name.clone()), postscript: Some(name) }).collect())
+    let needed: BTreeSet<String> =
+        names.into_iter().filter(|name| !own.contains(name)).map(|name| local.get(&name).cloned().unwrap_or(name)).collect();
+    Ok(needed.into_iter().map(|name| NeededFont { family: Some(name.clone()), postscript: Some(name) }).collect())
 }
 
-/// The first family of each `font-family` declaration in `css`.
-fn css_families(css: &str) -> Vec<String> {
-    const PROPERTY: &str = "font-family";
-    let mut found = Vec::new();
-    // Lower-casing ASCII letters alone keeps every byte's place.
-    let lower = css.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(at) = lower.get(from..).and_then(|rest| rest.find(PROPERTY)) {
-        from += at + PROPERTY.len();
-        let Some(value) = css.get(from..).and_then(|rest| rest.trim_start().strip_prefix(':')) else { continue };
-        let end = value.find([';', '}']).unwrap_or(value.len());
-        found.extend(first_family(&value[..end]));
+/// The declarations of one CSS rule, or of a `style` attribute.
+#[derive(Default)]
+struct Rule {
+    font_face: bool,
+    /// Properties in small letters, and their values.
+    declarations: Vec<(String, String)>,
+}
+
+impl Rule {
+    fn add(&mut self, declaration: &str) {
+        if let Some((property, value)) = declaration.split_once(':') {
+            self.declarations.push((property.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
     }
+
+    fn values<'a>(&'a self, property: &'a str) -> impl Iterator<Item = &'a str> {
+        self.declarations.iter().filter(move |(have, _)| have == property).map(|(_, value)| value.as_str())
+    }
+
+    /// The first family of each declaration that sets one.
+    fn families(&self) -> Vec<String> {
+        let shorthand = self.values("font").filter_map(shorthand_families);
+        self.values("font-family").chain(shorthand).filter_map(first_family).collect()
+    }
+}
+
+/// The rules of `css` (CSS Syntax 3), read once from end to end. Text in quotes ends no
+/// declaration, and a rule inside another counts on its own.
+fn rules(css: &str) -> Vec<Rule> {
+    let css = without_comments(css);
+    let mut found = Vec::new();
+    let mut rule = Rule::default();
+    let (mut start, mut quote, mut escaped) = (0, None, false);
+    for (at, c) in css.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            // A string without its end stops at the line's.
+            (Some(open), c) if c == open || c == '\n' => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '}') => {
+                rule.add(&css[start..at]);
+                if c == '}' {
+                    found.push(std::mem::take(&mut rule));
+                }
+                start = at + 1;
+            }
+            (None, '{') => {
+                let font_face = css[start..at].trim_end().to_ascii_lowercase().ends_with("@font-face");
+                found.push(std::mem::replace(&mut rule, Rule { font_face, declarations: Vec::new() }));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    rule.add(&css[start..]);
+    found.push(rule);
     found
+}
+
+fn without_comments(css: &str) -> String {
+    let mut kept = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        kept.push_str(before);
+        rest = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    kept + rest
+}
+
+/// The family list of a `font` shorthand: what follows the size and the line height.
+fn shorthand_families(value: &str) -> Option<&str> {
+    const SIZES: [&str; 10] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger"];
+    let next = |text: &str| text.find(char::is_whitespace).unwrap_or(text.len());
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        let (word, after) = rest.split_at(next(rest));
+        let size = word.split('/').next()?;
+        rest = after.trim_start();
+        // A number alone is a weight.
+        let number = size.starts_with(|c: char| c.is_ascii_digit() || c == '.') && size.parse::<f32>().is_err();
+        if !number && !SIZES.contains(&size.to_ascii_lowercase().as_str()) {
+            if rest.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        // The line height may stand apart from its slash.
+        if word.ends_with('/') {
+            rest = &rest[next(rest)..];
+        } else if let Some(height) = rest.strip_prefix('/') {
+            let height = height.trim_start();
+            rest = &height[next(height)..];
+        }
+        return Some(rest);
+    }
+}
+
+/// The first font a `src` takes from the system.
+fn local_name(source: &str) -> Option<String> {
+    let at = source.to_ascii_lowercase().find("local(")? + "local(".len();
+    let name = source[at..].split(')').next()?.trim().trim_matches(['\'', '"']).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn first_family(list: &str) -> Option<String> {
@@ -118,8 +236,7 @@ fn missing_font(dict: &Dict<'_>) -> Option<String> {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
         _ => name,
     };
-    let standard = ["Helvetica", "Times-", "Courier"].iter().any(|start| name.starts_with(start)) || matches!(name, "Symbol" | "ZapfDingbats");
-    (!standard).then(|| name.to_owned())
+    (!STANDARD.contains(&name)).then(|| name.to_owned())
 }
 
 // ---- Illustrator

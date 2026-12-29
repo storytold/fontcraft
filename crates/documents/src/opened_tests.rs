@@ -38,6 +38,7 @@ fn only_a_program_given_one_document_opens_it() {
     let arguments = |given: &[OsString]| argument(&[&[path("app.exe")], given].concat());
     assert_eq!(arguments(&["--new".into(), path("a.docx")]), Some(folder.0.join("a.docx")));
     assert_eq!(arguments(&[path("a.docx"), path("b.docx")]), None);
+    assert_eq!(arguments(&[path("a.docx"), "b.docx".into()]), None, "one of two may be given by a relative path");
     assert_eq!(arguments(&[path("a.txt")]), None);
     assert_eq!(arguments(&["a.docx".into()]), None, "a relative path may be another folder's");
     assert_eq!(arguments(&[path("~$a.docx")]), None, "an office app's lock file");
@@ -72,6 +73,8 @@ fn a_program_started_with_a_document_is_seen() {
     });
     app.kill().and_then(|()| app.wait()).unwrap();
     assert_eq!(seen, Some(document));
+    let kept = looks.programs.system.processes().values().filter(|program| !program.cmd().is_empty()).count();
+    assert_eq!(kept, 0, "no program's arguments are kept");
 }
 
 #[test]

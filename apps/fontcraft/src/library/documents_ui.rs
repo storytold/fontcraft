@@ -40,6 +40,8 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         let lines = failed.iter().map(|font| {
             let reason = match &font.reason {
                 Reason::InTheWay => words.document_fonts_in_the_way.as_str(),
+                Reason::Off => words.document_fonts_turned_off.as_str(),
+                Reason::Unlisted => words.document_fonts_unlisted.as_str(),
                 Reason::Failed(error) => error,
             };
             Label::from(words.document_fonts_failed_line.fill(&[("family", font.family.as_str()), ("reason", reason)]).to_string())

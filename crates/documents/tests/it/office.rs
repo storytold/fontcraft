@@ -56,13 +56,14 @@ pub fn sheet_file() -> Vec<u8> {
                <cellXfs><xf fontId="0"/></cellXfs></styleSheet>"#,
         ),
         ("xl/sharedStrings.xml", r#"<sst><si><r><rPr><rFont val="Rich Face"/></rPr><t>a</t></r></si></sst>"#),
+        ("xl/worksheets/sheet1.xml", r#"<worksheet><c t="inlineStr"><is><r><rPr><rFont val="Inline Face"/></rPr><t>a</t></r></is></c></worksheet>"#),
         ("xl/drawings/drawing1.xml", r#"<wsDr xmlns:a="a"><a:latin typeface="Box Face"/><a:latin typeface="+mn-lt"/></wsDr>"#),
     ])
 }
 
 #[test]
 fn a_sheet_needs_the_fonts_its_cells_and_boxes_use() {
-    assert_eq!(names("a.xlsx", &sheet_file()), ["Box Face", "Cell Face", "Rich Face"]);
+    assert_eq!(names("a.xlsx", &sheet_file()), ["Box Face", "Cell Face", "Inline Face", "Rich Face"]);
 }
 
 /// A workbook of one cell whose font table holds `font`: the record goes in after the first one,
@@ -105,23 +106,30 @@ fn drawn(face: &str) -> String {
 }
 
 pub fn slides_file() -> Vec<u8> {
+    slides_with("Text")
+}
+
+/// One slide with `text`, whose theme names fonts for Chinese and Hebrew too.
+fn slides_with(text: &str) -> Vec<u8> {
+    let slide = drawn("Slide Face").replace("</p>", &format!("<a:t>{text}</a:t></p>"));
+    let master = drawn("Master Face").replace("</p>", "<a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/><a:t>中文</a:t></p>");
     package(&[
         ("ppt/presentation.xml", "<p/>"),
         ("ppt/_rels/presentation.xml.rels", &relations(&[("slide", "slides/slide1.xml"), ("slideMaster", "slideMasters/slideMaster1.xml")])),
-        ("ppt/slides/slide1.xml", &drawn("Slide Face")),
+        ("ppt/slides/slide1.xml", &slide),
         ("ppt/slides/_rels/slide1.xml.rels", &relations(&[("slideLayout", "../slideLayouts/slideLayout1.xml")])),
         ("ppt/slideLayouts/slideLayout1.xml", &drawn("Layout Face")),
         ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", &relations(&[("slideMaster", "../slideMasters/slideMaster1.xml")])),
         ("ppt/slideLayouts/slideLayout2.xml", &drawn("Unused Face")),
-        ("ppt/slideMasters/slideMaster1.xml", &drawn("Master Face")),
+        ("ppt/slideMasters/slideMaster1.xml", &master),
         (
             "ppt/slideMasters/_rels/slideMaster1.xml.rels",
             &relations(&[("slideLayout", "../slideLayouts/slideLayout2.xml"), ("theme", "../theme/theme1.xml")]),
         ),
         (
             "ppt/theme/theme1.xml",
-            r#"<a:theme xmlns:a="a"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Heading Face"/></a:majorFont>
-               <a:minorFont><a:latin typeface="Theme Face"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#,
+            r#"<a:theme xmlns:a="a"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Heading Face"/><a:ea typeface="Unused Face"/></a:majorFont>
+               <a:minorFont><a:latin typeface="Theme Face"/><a:ea typeface="Chinese Face"/><a:cs typeface="Hebrew Face"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#,
         ),
     ])
 }
@@ -129,6 +137,15 @@ pub fn slides_file() -> Vec<u8> {
 #[test]
 fn slides_need_their_fonts_and_those_of_what_they_are_made_from() {
     assert_eq!(names("a.pptx", &slides_file()), ["Heading Face", "Layout Face", "Master Face", "Slide Face", "Theme Face"]);
+}
+
+#[test]
+fn slides_need_the_theme_s_asian_and_complex_fonts_for_such_text() {
+    let extra = |text: &str| {
+        names("a.pptx", &slides_with(text)).into_iter().filter(|name| !names("a.pptx", &slides_file()).contains(name)).collect::<Vec<_>>()
+    };
+    assert_eq!(extra("中文"), ["Chinese Face"]);
+    assert_eq!(extra("שלום"), ["Hebrew Face"]);
 }
 
 /// A record of [MS-PPT] 2.3.1.
@@ -163,25 +180,31 @@ fn slides_with_other_records_say_their_fonts_are_not_known() {
 }
 
 pub fn open_document_file() -> Vec<u8> {
+    open_document_with("Text")
+}
+
+fn open_document_with(text: &str) -> Vec<u8> {
+    let content = format!(
+        r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P1" style:parent-style-name="Base"/></automatic-styles>
+           <body><text:p text:style-name="P1">{text}</text:p></body></d>"#
+    );
     package(&[
         ("META-INF/manifest.xml", "<manifest/>"),
         (
             "styles.xml",
             r#"<d xmlns:style="s" xmlns:svg="v"><font-face-decls><style:font-face style:name="F1" svg:font-family="'Body Face'"/></font-face-decls>
-               <styles><style:style style:name="Base"><style:text-properties style:font-name="F1"/></style:style>
-               <style:style style:name="Other"><style:text-properties style:font-name="Unused Face"/></style:style></styles></d>"#,
+               <styles><style:style style:name="Base"><style:text-properties style:font-name="F1" style:font-name-asian="Chinese Face" style:font-name-complex="Hebrew Face"/></style:style>
+               <style:style style:name="Other"><style:text-properties style:font-name="Unused Face" style:font-name-asian="Unused Face"/></style:style></styles></d>"#,
         ),
-        (
-            "content.xml",
-            r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="P1" style:parent-style-name="Base"/></automatic-styles>
-               <body><text:p text:style-name="P1">Text</text:p></body></d>"#,
-        ),
+        ("content.xml", &content),
     ])
 }
 
 #[test]
 fn an_open_document_needs_the_fonts_of_the_styles_in_use() {
     assert_eq!(names("a.odt", &open_document_file()), ["Body Face"]);
+    assert_eq!(names("a.odt", &open_document_with("中文")), ["Body Face", "Chinese Face"]);
+    assert_eq!(names("a.odt", &open_document_with("שלום")), ["Body Face", "Hebrew Face"]);
 }
 
 #[test]

@@ -66,8 +66,15 @@ fn names_that_are_no_names_are_dropped() {
     assert_eq!(crate::names("a.svg", drawing.as_bytes()), ["Good Face"]);
 }
 
+/// Each name in the quoted text once read as a declaration of its own, holding the rest of the text.
 #[test]
-fn a_document_lists_a_bounded_number_of_fonts() {
+fn a_property_named_in_quotes_is_no_declaration() {
+    let sheet = format!("a{{font-family:\"{}Inner\"}} b{{font-family:Good Face}}", "font-family:".repeat(4));
+    assert_eq!(crate::names("a.svg", format!("<svg><style>{sheet}</style></svg>").as_bytes()).len(), 2);
+}
+
+#[test]
+fn a_document_that_lists_too_many_fonts_is_not_read_in_part() {
     let many: String = (0..20_000).map(|n| format!("<text font-family=\"Face {n}\"/>")).collect();
-    assert!(crate::names("a.svg", format!("<svg>{many}</svg>").as_bytes()).len() < 1000);
+    assert_eq!(fonts("a.svg", format!("<svg>{many}</svg>").as_bytes()), Err(Unread::TooLarge));
 }

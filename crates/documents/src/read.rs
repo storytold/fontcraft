@@ -11,7 +11,7 @@ use crate::{office, print};
 
 /// The most bytes read of a document that has to be in memory whole.
 const MAX_FILE: u64 = 256 << 20;
-/// The most fonts one document lists; a real one names a few dozen.
+/// The most fonts one document may list; a real one names a few dozen.
 const MAX_FONTS: usize = 500;
 /// The longest font name kept, in bytes.
 const MAX_NAME: usize = 256;
@@ -61,7 +61,7 @@ pub enum Unread {
     NotListed,
     /// The document has a password.
     Protected,
-    /// The file is larger than what is read.
+    /// The file, or what it lists, is larger than what is read.
     TooLarge,
     /// The system didn't give the file.
     Unreachable(String),
@@ -153,7 +153,8 @@ pub fn read(path: &Path) -> Result<Vec<NeededFont>, Unread> {
     // The readers don't panic by design; one that does all the same must not end the watcher.
     let found = catch_unwind(AssertUnwindSafe(|| fonts_of(kind, path))).unwrap_or_else(|_| Err(Unread::Damaged("its reader failed".to_owned())))?;
     let fonts: BTreeSet<NeededFont> = found.into_iter().filter_map(NeededFont::clean).collect();
-    Ok(fonts.into_iter().take(MAX_FONTS).collect())
+    // Some of a document's fonts would look like all of them.
+    if fonts.len() > MAX_FONTS { Err(Unread::TooLarge) } else { Ok(fonts.into_iter().collect()) }
 }
 
 fn fonts_of(kind: Kind, path: &Path) -> Result<Vec<NeededFont>, Unread> {
