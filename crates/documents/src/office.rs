@@ -537,7 +537,7 @@ const CELL_STYLE: &str = "default-cell-style-name";
 fn odf_styles(el: &El) -> Vec<StyleId<'_>> {
     let families: &[&str] = match el.local() {
         "p" | "h" => &["paragraph"],
-        "span" | "a" => &["text"],
+        "span" | "a" | "ruby-text" => &["text"],
         "table-cell" | "covered-table-cell" => &["table-cell"],
         // These set no text.
         "table" | "table-row" | "table-column" | "section" | "list" | "page" => &[],

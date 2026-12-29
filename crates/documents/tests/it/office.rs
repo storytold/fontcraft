@@ -310,6 +310,14 @@ fn an_open_document_s_styles_of_one_name_stay_apart() {
     assert_eq!(names("a.odt", &package(&[("styles.xml", &styles), ("content.xml", &content)])), ["Body", "Body Asian", "Header", "Header Asian"]);
 }
 
+/// The reading beside a word (ruby) names a text style, as a span does.
+#[test]
+fn an_open_document_needs_the_font_of_a_word_s_reading() {
+    let content = r#"<d xmlns:style="s" xmlns:text="t"><automatic-styles><style:style style:name="Reading" style:family="text"><style:text-properties style:font-name="Reading Face" style:font-name-asian="Kana Face"/></style:style></automatic-styles>
+        <body><text:p><text:ruby><text:ruby-base>漢字</text:ruby-base><text:ruby-text text:style-name="Reading">かんじ</text:ruby-text></text:ruby></text:p></body></d>"#;
+    assert_eq!(names("a.odt", &package(&[("content.xml", content)])), ["Kana Face", "Reading Face"]);
+}
+
 #[test]
 fn a_document_with_a_password_says_so() {
     let locked = compound(&[("EncryptionInfo", &[4; 64]), ("EncryptedPackage", &[7; 64])]);
