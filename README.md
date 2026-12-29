@@ -142,7 +142,10 @@ To deactivate everything without opening the app, for example in an uninstaller,
 
 ## Network use
 
-Font downloads are allowed by default, and nothing is downloaded at startup. Turn off "Allow font
+The app looks for a newer version of itself when it starts, and when you choose Check for Updates in
+the Help menu or in Settings › About. It downloads an update only when you ask for it.
+
+Font downloads are allowed by default, and no font is downloaded at startup. Turn off "Allow font
 downloads" to stop them. The setting belongs to the suite's font store, so it holds for every
 Craft app, and a choice you make is kept. Files come from the preview service below, else from
 each collection's repositories at the commit its index records, through jsDelivr (raw GitHub as

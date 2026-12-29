@@ -26,7 +26,7 @@ use crate::library::commands::{Commands, LibraryCommand};
 use crate::library::{self, Library};
 use crate::look::SuiteLook;
 use crate::menus::Menus;
-use crate::prefs::{self, Prefs};
+use crate::prefs::{self, DataPlace, Prefs};
 use crate::remote::{FontsPanelWords, install_interface_fonts};
 use crate::words::{self, LibraryWords};
 
@@ -105,6 +105,10 @@ impl FontCraft {
         library.set_collections(fonts.collections());
         library.set_class_hints(fonts.class_hints());
         library.set_index(fonts.index());
+        // Settings that keep nothing are a test's or a trial's, which asks nothing of the network.
+        if prefs::data_place() != DataPlace::Nowhere {
+            library.updates.check_at_start();
+        }
         let mut commands = Commands::default();
         commands.language(&chosen);
         FontCraft {
@@ -183,6 +187,7 @@ impl ShellApp for FontCraft {
             self.views.library.leave_moved_fonts_off();
         }
         self.views.library.quit(deactivate);
+        self.views.library.updates.closing();
         CloseDecision::Close
     }
 

@@ -1,12 +1,13 @@
-//! Settings › Duplicates: the fonts that are in the library's folders in more than one file, and
-//! deleting the copies the user ticks. Fonts installed on the computer are not listed and never
-//! deleted. Active fonts in the ticked files are deactivated first, so the system lets go of the
-//! files, and activated again from a copy that stays once the library has read the change.
+//! Settings › Duplicates: the fonts that are in the library's folders in more than one file, exact
+//! copies ([`duplicates`]) and different versions of a style ([`versions`]), and deleting the files
+//! the user ticks. Fonts installed on the computer are not listed and never deleted. Active fonts in
+//! the ticked files are deactivated first, so the system lets go of the files, and activated again
+//! from an exact copy that stays, if one does, once the library has read the change.
 //!
 //! A file is deleted only if the user ticked that very file and it is as the library read it, a
-//! copy of every font in it stays that is as the library read it too, it is not installed on the
-//! computer (a system font folder can be a library folder too), and activation doesn't have it
-//! registered, itself or through a link, which it has to be able to tell ([`Library::file_in_use`],
+//! copy or another version of every font in it stays that is as the library read it too, it is not
+//! installed on the computer (a system font folder can be a library folder too), and activation
+//! doesn't have it registered, itself or through a link, which it has to be able to tell ([`Library::file_in_use`],
 //! [`trash::Used`]). A file on its way to the trash is no copy that stays, nor is the deleted file
 //! itself under another path, nor one whose fonts can't all be checked and found whole, unless it is
 //! the same as the deleted file byte for byte: the copy that stays is read before the deletion
@@ -17,20 +18,23 @@
 //! ([`Library::turn_off_for_deletion`]), so they are activated again in the next session when the app
 //! closes or dies before that.
 //!
-//! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
+//! The files go to the system's trash ([`trash::move_duplicates`]), and Undo puts them back.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
 use craft_font_activation::FaceState;
-use craft_font_library::{Check, FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, WebFont, check, font_bytes};
+use craft_font_library::{
+    Check, FaceCopy, FaceId, FaceRecord, FamilyKey, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, WebFont, check, font_bytes,
+};
 
 use super::import::STAGING;
 use super::{Library, trash};
@@ -42,6 +46,9 @@ pub(crate) const PAGE: &str = "duplicates";
 /// The most links followed from a file to the one it leads to.
 const MAX_LINKS: usize = 40;
 
+/// The most fonts a line names; an ellipsis stands for the rest.
+const NAMES: usize = 20;
+
 /// One copy of a font: its file and the file's stamp as the library read it, and its modification
 /// time in seconds since 1970.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,9 +58,30 @@ pub struct Copy {
     pub modified: Option<i64>,
     /// The library found the file damaged as it read it.
     pub damaged: bool,
+    /// The font's version as the file names it.
+    pub version: Option<String>,
 }
 
-/// A font in more than one file of the library's folders, its copies oldest first.
+/// The two groups the Duplicates page lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Group {
+    /// The files that hold the very same font.
+    Copies,
+    /// The files that hold different fonts of one style.
+    Versions,
+}
+
+/// The one file of each font that ticking all the others leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Oldest,
+    Newest,
+    Largest,
+    Smallest,
+}
+
+/// A font in more than one file of the library's folders, its copies oldest first; or a style in
+/// more than one version, with the files of each.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Duplicate {
     pub id: FaceId,
@@ -72,20 +100,56 @@ pub struct Outcome {
     pub refused: Option<String>,
 }
 
+/// The files ticked for deletion. Copying them is cheap, and each change gives them another
+/// `revision`, so what is worked out from them is kept until then.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ticks {
+    files: Arc<BTreeSet<PathBuf>>,
+    revision: u64,
+}
+
+impl Ticks {
+    /// Ticks `files` alone.
+    pub(crate) fn set(&mut self, files: BTreeSet<PathBuf>) {
+        **self = files;
+    }
+}
+
+impl Deref for Ticks {
+    type Target = BTreeSet<PathBuf>;
+
+    fn deref(&self) -> &BTreeSet<PathBuf> {
+        &self.files
+    }
+}
+
+impl DerefMut for Ticks {
+    fn deref_mut(&mut self) -> &mut BTreeSet<PathBuf> {
+        self.revision += 1;
+        Arc::make_mut(&mut self.files)
+    }
+}
+
 /// The ticked copies, the deletion under way and the last one's outcome.
 #[derive(Default)]
 pub struct State {
     /// The files ticked for deletion, each as the library listed it when it was ticked
     /// ([`State::follow`]).
-    pub(crate) ticked: BTreeSet<PathBuf>,
+    pub(crate) ticked: Ticks,
+    /// The ticks' revision and the list they were last compared with.
+    checked: Option<(u64, Arc<Vec<Duplicate>>)>,
+    /// The fonts whose last copy is ticked, and what they were worked out from: the ticks, the
+    /// snapshot, and the files on their way to the trash.
+    lost: RefCell<Option<(LostKey, Arc<Vec<String>>)>>,
     /// The confirmation is open.
     pub(crate) confirming: bool,
-    /// The list, the generation of the snapshot it was worked out from, and the files left out of it,
-    /// which are on their way to the trash.
-    listed: Option<(u64, BTreeSet<PathBuf>, Arc<Vec<Duplicate>>)>,
+    /// The lists of the copies and of the versions, the generation of the snapshot they were worked
+    /// out from, and the files left out of them, which are on their way to the trash.
+    listed: Option<(u64, BTreeSet<PathBuf>, Lists)>,
     /// Files whose fonts are being deactivated before they are deleted, as the library had read
     /// them when that was confirmed, and those fonts.
     waiting: Option<(Vec<FileKey>, Vec<FaceId>)>,
+    moving: Option<Moving>,
     /// The deleted files: once the library no longer lists them ([`awaited`]), the fonts deactivated
     /// for the deletion are activated again.
     reactivate: Option<Vec<FileKey>>,
@@ -95,16 +159,37 @@ pub struct State {
     pub(super) during_read: Option<Box<dyn Fn()>>,
 }
 
+/// The list of the copies and that of the versions.
+pub(crate) type Lists = [Arc<Vec<Duplicate>>; 2];
+
+/// The files of a deletion on their way to the trash.
+struct Moving {
+    files: Vec<FileKey>,
+    /// Those that were kept back, with the reason.
+    failed: Vec<(PathBuf, String)>,
+    /// Fonts were deactivated for the deletion.
+    turned_off: bool,
+}
+
+/// The ticks' revision, the snapshot's generation and the files on their way to the trash.
+type LostKey = (u64, u64, BTreeSet<PathBuf>);
+
 impl State {
+    /// Whether the list was worked out since the library opened.
+    #[cfg(test)]
+    pub(super) fn was_listed(&self) -> bool {
+        self.listed.is_some()
+    }
+
     /// A deletion is under way: its fonts are being deactivated, or activated again.
     pub(crate) fn busy(&self) -> bool {
-        self.waiting.is_some() || self.reactivate.is_some()
+        self.waiting.is_some() || self.moving.is_some() || self.reactivate.is_some()
     }
 
     /// Unticks the files the library read again or no longer has: `before` is the library the
     /// ticks were set in, `now` the one shown from here on.
     pub(super) fn follow(&mut self, before: &Snapshot, now: &Snapshot) {
-        if before.generation != now.generation {
+        if before.generation != now.generation && !self.ticked.is_empty() {
             self.ticked.retain(|path| library_file(before, path).map(|file| &file.key) == library_file(now, path).map(|file| &file.key));
         }
     }
@@ -154,20 +239,75 @@ pub fn duplicates(snapshot: &Snapshot, leaving: &BTreeSet<PathBuf>) -> Vec<Dupli
             if files.len() < 2 {
                 return None;
             }
-            let mut copies: Vec<Copy> = files
-                .into_iter()
-                .filter_map(|(copy, path)| {
-                    let (file, _) = snapshot.scanned(copy)?;
-                    let modified = file.key.stamp.modified.and_then(|nanos| i64::try_from(nanos.div_euclid(1_000_000_000)).ok());
-                    Some(Copy { path, stamp: file.key.stamp, modified, damaged: damaged(file) })
-                })
-                .collect();
-            copies.sort_by(|a, b| a.modified.unwrap_or(i64::MAX).cmp(&b.modified.unwrap_or(i64::MAX)).then_with(|| a.path.cmp(&b.path)));
+            let mut copies: Vec<Copy> = files.into_iter().filter_map(|(copy, path)| copy_at(snapshot, copy, path)).collect();
+            oldest_first(&mut copies);
             Some(Duplicate { id: face.id, name: face_name(snapshot, face), copies })
         })
         .collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    by_name(&mut list);
     list
+}
+
+/// The styles of which the library's folders hold different versions, fonts of one family and style
+/// that are not the same, by name, each with all its files that are not `leaving` the folders, the
+/// oldest version first.
+pub fn versions(snapshot: &Snapshot, leaving: &BTreeSet<PathBuf>) -> Vec<Duplicate> {
+    let mut styles: HashMap<(&FamilyKey, &str), Vec<&FaceRecord>> = HashMap::new();
+    for face in &snapshot.faces {
+        if let Some(family) = snapshot.family_of(face) {
+            styles.entry((&family.key, &face.style)).or_default().push(face);
+        }
+    }
+    let list = styles.into_values().filter(|faces| faces.len() > 1).filter_map(|faces| {
+        // Each file with its fonts of the style: a variable font can hold two.
+        let mut files: BTreeMap<PathBuf, (Copy, BTreeSet<FaceId>)> = BTreeMap::new();
+        for face in &faces {
+            for (copy, path) in files_of(snapshot, face).into_iter().filter(|(_, path)| !leaving.contains(path)) {
+                if let Some((_, held)) = files.get_mut(&path) {
+                    held.insert(face.id);
+                } else if let Some(copy) = copy_at(snapshot, copy, path.clone()) {
+                    files.insert(path, (copy, BTreeSet::from([face.id])));
+                }
+            }
+        }
+        let held: BTreeSet<&BTreeSet<FaceId>> = files.values().map(|(_, held)| held).collect();
+        let first = faces.first().filter(|_| held.len() > 1)?;
+        let mut copies: Vec<Copy> = files.into_values().map(|(copy, _)| copy).collect();
+        oldest_first(&mut copies);
+        Some(Duplicate { id: first.id, name: face_name(snapshot, first), copies })
+    });
+    let mut list: Vec<Duplicate> = list.collect();
+    by_name(&mut list);
+    list
+}
+
+/// The `copy` of a font in the file at `path`.
+fn copy_at(snapshot: &Snapshot, copy: FaceCopy, path: PathBuf) -> Option<Copy> {
+    let (file, scanned) = snapshot.scanned(copy)?;
+    let modified = file.key.stamp.modified.and_then(|nanos| i64::try_from(nanos.div_euclid(1_000_000_000)).ok());
+    Some(Copy { path, stamp: file.key.stamp, modified, damaged: damaged(file), version: scanned.version.clone() })
+}
+
+fn by_name(list: &mut [Duplicate]) {
+    list.sort_by_cached_key(|duplicate| (duplicate.name.to_lowercase(), duplicate.name.clone()));
+}
+
+/// Sorts `copies` by their fonts' versions, when each names one, then by when the files last changed.
+fn oldest_first(copies: &mut [Copy]) {
+    let version = |copy: &Copy| copy.version.as_deref().and_then(version_of);
+    let named = copies.iter().all(|copy| version(copy).is_some());
+    copies.sort_by_cached_key(|copy| (version(copy).filter(|_| named), copy.modified.unwrap_or(i64::MAX), copy.path.clone()));
+}
+
+/// The number in a font's version text, such as "Version 2.010; build 7": what is before the point,
+/// and what is after it in millionths, as 2.1 is later than 2.010.
+fn version_of(text: &str) -> Option<(u32, u32)> {
+    let number = text.get(text.find(|c: char| c.is_ascii_digit())?..)?;
+    let digits = |text: &str| text.chars().take_while(char::is_ascii_digit).collect::<String>();
+    let whole = digits(number);
+    let part = number.get(whole.len()..).and_then(|rest| rest.strip_prefix('.')).map(digits).unwrap_or_default();
+    let part: String = part.chars().chain(std::iter::repeat('0')).take(6).collect();
+    Some((whole.parse().ok()?, part.parse().ok()?))
 }
 
 /// Whether the file at `path` is on disk with the stamp `read`, the one the library read it with.
@@ -180,20 +320,44 @@ fn damaged(file: &FileEntry) -> bool {
     file.check.as_ref().is_some_and(Check::is_damaged)
 }
 
-/// Every copy of `list` that is on disk as the library read it, but each font's oldest one that
-/// is and isn't damaged, or its oldest when all are: a file that some font keeps so stays unticked.
-/// A copy whose file is gone, in a folder that was deleted, renamed or unplugged, or has changed is
-/// neither ticked nor kept.
-pub fn all_but_oldest(list: &[Duplicate]) -> BTreeSet<PathBuf> {
+/// Every copy of `list` that is on disk as the library read it, but the one of each font that `keep`
+/// names, of those that are and aren't damaged, or of all when all are: a file that some font keeps
+/// so stays unticked. Of files of one size the oldest is kept. A copy whose file is gone, in a folder
+/// that was deleted, renamed or unplugged, or has changed is neither ticked nor kept.
+pub fn all_but(list: &[Duplicate], keep: Keep) -> BTreeSet<PathBuf> {
     let present: Vec<Vec<&Copy>> =
         list.iter().map(|duplicate| duplicate.copies.iter().filter(|copy| unchanged(&copy.path, copy.stamp)).collect()).collect();
-    let oldest = |copies: &Vec<&Copy>| copies.iter().find(|copy| !copy.damaged).or(copies.first()).map(|copy| copy.path.clone());
-    let kept: BTreeSet<PathBuf> = present.iter().filter_map(oldest).collect();
+    let pick = |copies: &Vec<&Copy>| {
+        let whole = copies.iter().any(|copy| !copy.damaged);
+        let mut of = copies.iter().filter(|copy| !(whole && copy.damaged));
+        let picked = match keep {
+            Keep::Oldest => of.next(),
+            Keep::Newest => of.next_back(),
+            Keep::Largest => of.min_by_key(|copy| Reverse(copy.stamp.len)),
+            Keep::Smallest => of.min_by_key(|copy| copy.stamp.len),
+        };
+        picked.map(|copy| copy.path.clone())
+    };
+    let kept: BTreeSet<PathBuf> = present.iter().filter_map(pick).collect();
     present.iter().flatten().map(|copy| copy.path.clone()).filter(|path| !kept.contains(path)).collect()
 }
 
-/// The names of the fonts in `file` no copy of which is in a file that stays, as `stays` says. A
-/// file known to be damaged doesn't count beside one that isn't.
+/// `face` and the other versions of its style: the fonts of its family that go by the style's name.
+fn versions_of<'s>(snapshot: &'s Snapshot, face: &'s FaceRecord) -> impl Iterator<Item = &'s FaceRecord> {
+    let family = snapshot.family_of(face).map(|family| snapshot.faces_of(family)).unwrap_or_default();
+    std::iter::once(face).chain(family.iter().filter(move |other| other.id != face.id && other.style == face.style))
+}
+
+/// Whether a file that stays, as `stays` says, has the very font `face` of `file`. One known to be
+/// damaged doesn't count beside one that isn't.
+fn has_copy(snapshot: &Snapshot, face: &FaceRecord, file: &FileEntry, stays: &dyn Fn(&FileKey) -> bool) -> bool {
+    let counts = |copy: &FileEntry| !damaged(copy) || damaged(file);
+    let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
+    copies.any(|&copy| snapshot.scanned(copy).is_some_and(|(other, _)| counts(other) && stays(&other.key)))
+}
+
+/// The names of the fonts in `file` no copy or other version of which is in a file that stays, as
+/// `stays` says ([`has_copy`]).
 fn last_in(snapshot: &Snapshot, file: &FileEntry, stays: &dyn Fn(&FileKey) -> bool) -> Vec<String> {
     let mut names = Vec::new();
     for scanned in &file.faces {
@@ -201,9 +365,7 @@ fn last_in(snapshot: &Snapshot, file: &FileEntry, stays: &dyn Fn(&FileKey) -> bo
             names.push(format!("{} {}", scanned.family, scanned.style));
             continue;
         };
-        let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
-        let counts = |copy: &FileEntry| !damaged(copy) || damaged(file);
-        if !copies.any(|&copy| snapshot.scanned(copy).is_some_and(|(other, _)| counts(other) && stays(&other.key))) {
+        if !versions_of(snapshot, face).any(|version| has_copy(snapshot, version, file, stays)) {
             names.push(face_name(snapshot, face));
         }
     }
@@ -350,7 +512,10 @@ impl Drop for Probe {
 /// `listed` ones, though not on disk as listed. A folder of `away` is not looked at until it is
 /// back, so its files are not waited for.
 fn awaited<'f>(mut listed: impl Iterator<Item = &'f FileKey>, gone: &[FileKey], away: &[PathBuf]) -> bool {
-    listed.any(|key| gone.contains(key) && !away.iter().any(|root| key.path.starts_with(root)) && !unchanged(&key.path, key.stamp))
+    let gone: BTreeMap<&Path, &FileKey> = gone.iter().map(|key| (key.path.as_path(), key)).collect();
+    listed.any(|key| {
+        gone.get(key.path.as_path()) == Some(&key) && !away.iter().any(|root| key.path.starts_with(root)) && !unchanged(&key.path, key.stamp)
+    })
 }
 
 /// Why the file `key`, whose deletion was confirmed, can't be deleted now; `None` when it can.
@@ -458,22 +623,86 @@ fn holders(snapshot: &Snapshot, ticked: &BTreeSet<PathBuf>, faces: &[FaceId]) ->
 }
 
 impl Library {
-    /// The fonts in more than one file of the library's folders, without the files on their way to
-    /// the trash, worked out once for a snapshot and these files.
-    pub(crate) fn duplicates(&mut self) -> Arc<Vec<Duplicate>> {
+    /// The lists of the copies and of the versions, without the files on their way to the trash,
+    /// worked out once for a snapshot and these files.
+    pub(crate) fn duplicate_lists(&mut self) -> Lists {
         let at = self.snapshot.generation;
         let leaving = self.trash.leaving_files();
         match &self.duplicates.listed {
-            Some((of, without, list)) if *of == at && *without == leaving => Arc::clone(list),
+            Some((of, without, lists)) if *of == at && *without == leaving => lists.clone(),
             _ => {
-                let list = Arc::new(duplicates(&self.snapshot, &leaving));
-                self.duplicates.listed = Some((at, leaving, Arc::clone(&list)));
-                list
+                let lists = [Arc::new(duplicates(&self.snapshot, &leaving)), Arc::new(versions(&self.snapshot, &leaving))];
+                self.duplicates.listed = Some((at, leaving, lists.clone()));
+                lists
             }
         }
     }
 
-    /// Deletes the files `paths` for good, once their active fonts are deactivated, each if it is
+    /// The fonts in more than one file of the library's folders ([`duplicates`]).
+    #[cfg(test)]
+    pub(crate) fn duplicates(&mut self) -> Arc<Vec<Duplicate>> {
+        let [copies, _] = self.duplicate_lists();
+        copies
+    }
+
+    /// Ticks every file of `group` but the one of each font that `keep` names ([`all_but`]), and
+    /// unticks the group's others. A file with a font that no file left unticked has stays unticked.
+    pub(crate) fn tick_all_but(&mut self, group: Group, keep: Keep) {
+        let [copies, versions] = self.duplicate_lists();
+        let list = match group {
+            Group::Copies => copies,
+            Group::Versions => versions,
+        };
+        let picked = all_but(&list, keep);
+        let mut ticked: BTreeSet<PathBuf> = (*self.ticked_copies()).clone();
+        for copy in list.iter().flat_map(|duplicate| &duplicate.copies) {
+            ticked.remove(&copy.path);
+        }
+        ticked.extend(picked.iter().cloned());
+        for path in &picked {
+            let stays = |key: &FileKey| !ticked.contains(&key.path);
+            if library_file(&self.snapshot, path).is_some_and(|file| !last_in(&self.snapshot, file, &stays).is_empty()) {
+                ticked.remove(path);
+            }
+        }
+        self.duplicates.ticked.set(ticked);
+    }
+
+    /// Whether Undo has a move to the trash to take back.
+    pub(crate) fn can_undo_trash(&self) -> bool {
+        self.trash.undoable()
+    }
+
+    /// Whether a ticked file has a font of which no file that stays has an exact copy, and how many
+    /// such fonts are active.
+    pub(crate) fn lost_versions(&self) -> (bool, u64) {
+        let ticked = &self.duplicates.ticked;
+        let stays = |key: &FileKey| !ticked.contains(&key.path) && !self.trash.leaving(&key.path);
+        let mut lost: BTreeSet<FaceId> = BTreeSet::new();
+        for file in ticked.iter().filter_map(|path| library_file(&self.snapshot, path)) {
+            let faces = file.faces.iter().filter_map(|face| self.snapshot.face(face.id));
+            lost.extend(faces.filter(|face| !has_copy(&self.snapshot, face, file, &stays)).map(|face| face.id));
+        }
+        let state = self.activation.state();
+        (!lost.is_empty(), lost.iter().filter(|&&face| *state.face(face) == FaceState::Active).count() as u64)
+    }
+
+    /// The ticked files. One the list no longer has can't be ticked.
+    pub(crate) fn ticked_copies(&mut self) -> Ticks {
+        let [list, versions] = self.duplicate_lists();
+        let ticked = &mut self.duplicates.ticked;
+        if !self.duplicates.checked.as_ref().is_some_and(|(revision, with)| *revision == ticked.revision && Arc::ptr_eq(with, &list)) {
+            let listed: BTreeSet<&PathBuf> =
+                list.iter().chain(&*versions).flat_map(|duplicate| duplicate.copies.iter().map(|copy| &copy.path)).collect();
+            if ticked.iter().any(|path| !listed.contains(path)) {
+                ticked.retain(|path| listed.contains(path));
+            }
+            self.duplicates.checked = Some((ticked.revision, list));
+        }
+        self.duplicates.ticked.clone()
+    }
+
+    /// Moves the files `paths` to the trash, once their active fonts are deactivated, each if it is
     /// ticked and nothing else keeps it ([`why_it_stays`]). Refused as a whole, with the reason in
     /// the outcome, while another deletion is under way, while a path is not a file of the
     /// library's folders, while it would take the last copy of a font, or while activation can't
@@ -523,10 +752,10 @@ impl Library {
     }
 }
 
-/// Deletes the waiting files that nothing keeps ([`why_it_stays`]) once the installed fonts are
-/// listed and none of the fonts in the files waits for the activation worker, says how it went,
-/// and activates the fonts again once the library no longer lists the deleted files.
-pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format) {
+/// Moves the waiting files that nothing keeps ([`why_it_stays`]) to the trash once the installed
+/// fonts are listed and none of the fonts in the files waits for the activation worker, and
+/// activates the fonts again once the library no longer lists the deleted files.
+pub(super) fn pump(library: &mut Library, words: &LibraryWords) {
     if let Some((files, faces)) = library.duplicates.waiting.take() {
         let state = library.activation.state_arc();
         let held = files.iter().filter_map(|key| library_file(&library.snapshot, &key.path)).flat_map(|file| file.faces.iter().map(|face| face.id));
@@ -538,36 +767,24 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
             let without = &going | &library.trash.leaving_files();
             let stays = stays_without(&without);
             let used = trash::Used::of(library.activation.latest_state());
-            let mut outcome = Outcome::default();
-            let mut gone = Vec::new();
+            let (mut going, mut failed) = (Vec::new(), Vec::new());
             for key in files {
-                let kept = why_it_stays(library, &key, &stays, &used, words);
-                match kept.map_or_else(|| std::fs::remove_file(&key.path).map_err(|e| e.to_string()), Err) {
-                    Ok(()) => {
-                        outcome.deleted += 1;
-                        gone.push(key);
-                    }
-                    Err(why) => outcome.failed.push((key.path, why)),
+                match why_it_stays(library, &key, &stays, &used, words) {
+                    None => going.push(key),
+                    Some(why) => failed.push((key.path, why)),
                 }
             }
-            library.duplicates.ticked.retain(|path| !gone.iter().any(|key| key.path == *path));
-            library.service.rescan();
-            let n = outcome.deleted as u64;
-            let deleted = words.duplicates_deleted.text(n, &format.integer(n)).to_string();
-            if outcome.failed.is_empty() {
-                announce(&library.repaint, deleted, Politeness::Polite);
-            } else {
-                let failed = outcome.failed.iter().map(|(file, error)| {
-                    words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]).to_string()
-                });
-                let text = std::iter::once(deleted).chain(failed).collect::<Vec<_>>().join(" ");
-                announce(&library.repaint, text, Politeness::Assertive);
+            for key in &going {
+                library.duplicates.ticked.remove(&key.path);
             }
-            library.duplicates.outcome = Some(outcome);
-            if !faces.is_empty() {
-                library.duplicates.reactivate = Some(gone);
+            if !going.is_empty() {
+                trash::move_duplicates(library, &going);
             }
-            library.repaint.request_repaint();
+            let none = going.is_empty();
+            library.duplicates.moving = Some(Moving { files: going, failed, turned_off: !faces.is_empty() });
+            if none {
+                moved(library, 0, Vec::new(), words);
+            }
         } else {
             library.duplicates.waiting = Some((files, faces));
         }
@@ -581,22 +798,60 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
     }
 }
 
+/// Says how the deletion under way went, now that `moved` of its files are in the trash and those of
+/// `stayed` are not, each with the reason.
+pub(super) fn moved(library: &mut Library, moved: usize, stayed: Vec<(PathBuf, String)>, words: &LibraryWords) {
+    let Some(Moving { files, mut failed, turned_off }) = library.duplicates.moving.take() else { return };
+    failed.extend(stayed);
+    library.service.rescan();
+    // The move says itself how many files went.
+    if !failed.is_empty() {
+        let line = |(file, error): &(PathBuf, String)| {
+            words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]).to_string()
+        };
+        announce(&library.repaint, failed.iter().map(line).collect::<Vec<_>>().join(" "), Politeness::Assertive);
+    }
+    if turned_off {
+        let gone = |key: &FileKey| !failed.iter().any(|(path, _)| *path == key.path);
+        library.duplicates.reactivate = Some(files.into_iter().filter(gone).collect());
+    }
+    library.duplicates.outcome = Some(Outcome { deleted: moved, failed, refused: None });
+    library.repaint.request_repaint();
+}
+
 impl Library {
-    /// The names of the fonts whose last copy is among the files `ticked`: the others are ticked,
-    /// gone, changed or on their way to the trash. Read each frame, so links between copies are left
-    /// to the deletion.
-    pub(crate) fn lost_copies(&self, ticked: &BTreeSet<PathBuf>) -> Vec<String> {
-        let goes = |path: &Path| ticked.contains(path) || self.trash.leaving(path);
-        lost(&self.snapshot, ticked, &|key: &FileKey| !goes(&key.path) && unchanged(&key.path, key.stamp))
+    /// The names of the fonts whose last copy is among the ticked files: the others are ticked or
+    /// on their way to the trash. Asked for each frame, so it goes by the files as the library read
+    /// them: what changed on disk since, and links between copies, are left to the deletion, which
+    /// looks at each file.
+    fn lost_copies(&self) -> Arc<Vec<String>> {
+        let ticked = &self.duplicates.ticked;
+        if ticked.is_empty() {
+            return Arc::default();
+        }
+        let key = (ticked.revision, self.snapshot.generation, self.trash.leaving_files());
+        let mut kept = self.duplicates.lost.borrow_mut();
+        match &*kept {
+            Some((of, lost)) if *of == key => Arc::clone(lost),
+            _ => {
+                let names = Arc::new(lost(&self.snapshot, ticked, &|file: &FileKey| !ticked.contains(&file.path) && !key.2.contains(&file.path)));
+                *kept = Some((key, Arc::clone(&names)));
+                names
+            }
+        }
     }
 
     /// Why the ticked copies can't be deleted: they hold the last copy of a font.
     pub(crate) fn keep_one(&self, words: &LibraryWords) -> Option<String> {
-        if self.duplicates.ticked.is_empty() {
+        let lost = self.lost_copies();
+        if lost.is_empty() {
             return None;
         }
-        let lost = self.lost_copies(&self.duplicates.ticked);
-        (!lost.is_empty()).then(|| words.duplicates_keep_one.fill(&[("fonts", lost.join(", ").as_str())]).to_string())
+        let mut fonts = lost.iter().take(NAMES).map(String::as_str).collect::<Vec<_>>().join(", ");
+        if lost.len() > NAMES {
+            fonts.push_str(", …");
+        }
+        Some(words.duplicates_keep_one.fill(&[("fonts", fonts.as_str())]).to_string())
     }
 
     /// Opens Settings on the Duplicates page.

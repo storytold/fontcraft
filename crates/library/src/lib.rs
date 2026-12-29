@@ -11,6 +11,7 @@ pub mod face;
 pub mod facts;
 mod feature_samples;
 pub mod id;
+mod parallel;
 pub mod scan;
 pub mod service;
 pub mod snapshot;

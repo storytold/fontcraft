@@ -542,6 +542,13 @@ impl Default for State {
     }
 }
 
+impl State {
+    /// Whether a clean is under way.
+    pub(super) fn busy(&self) -> bool {
+        self.cleaning.is_some()
+    }
+}
+
 impl Library {
     /// Looks for caches under `places`, with `processes` as the programs running, and moves them
     /// with `trasher` in place of the system's trash.

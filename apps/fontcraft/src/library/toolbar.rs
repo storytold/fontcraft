@@ -235,11 +235,12 @@ fn bottom_bar(ui: &mut Ui, rect: Rect, line: f32, library: &mut Library, words: 
 }
 
 /// What the status part of the bottom bar says: how many families show, hide and are selected,
-/// how far an export has come, or how far the library has read its folders.
+/// how far an export or the activation of many fonts has come, or how far the library has read its
+/// folders.
 struct Status {
     text: String,
-    /// The share done while the library reads its folders or an export runs; `Some(None)` while
-    /// it can't tell.
+    /// The share done while the library reads its folders, an export runs or many fonts are
+    /// activated or deactivated; `Some(None)` while it can't tell.
     progress: Option<Option<f32>>,
     /// The widest counts the library can show, whose width the status keeps whatever it says, so
     /// the sample field after it stays put while the counts, the selection or the progress change.
@@ -285,14 +286,15 @@ impl Status {
     }
 }
 
-/// The status of the library's place: its counts, or how far the library has read its folders.
+/// The status of the library's place: its counts, or how far what is under way has come.
 fn status(library: &mut Library, words: &LibraryWords, format: &Format) -> Status {
     let progress = library.status().progress;
     let exporting = super::export::progress(library, words, format);
+    let activating = activating(library, words, format);
     let rescanning = rescanning(library, words);
-    let busy = progress.is_some() || exporting.is_some() || rescanning;
-    let (text, fraction) = match (exporting, progress) {
-        (Some(export), _) => export,
+    let busy = progress.is_some() || exporting.is_some() || activating.is_some() || rescanning;
+    let (text, fraction) = match (exporting.or(activating), progress) {
+        (Some(shown), _) => shown,
         (None, Some(p)) => {
             let (done, total) = (format.integer(p.done as u64), format.integer(p.total as u64));
             let text = words.reading.fill(&[("done", &done), ("total", &total)]).to_string();
@@ -302,6 +304,31 @@ fn status(library: &mut Library, words: &LibraryWords, format: &Format) -> Statu
         (None, None) => (counts(library, words, format), None),
     };
     Status { text, progress: busy.then_some(fraction), room: widest_counts(library, words, format) }
+}
+
+/// How far the activation or deactivation of many fonts has come. Its start is announced, as the
+/// status bar announces nothing while it shows progress; its result is announced on its own. A run
+/// that only measures the bar leaves that for the run after it.
+fn activating(library: &mut Library, words: &LibraryWords, format: &Format) -> Option<(String, Option<f32>)> {
+    let underway = library.activation.underway();
+    if !measure::active(&library.repaint) {
+        let said = underway.map(|underway| underway.activate);
+        if let Some(activate) = said
+            && library.underway_said != said
+        {
+            let start = if activate { &words.activating } else { &words.deactivating };
+            announce(&library.repaint, start.as_str().to_owned(), Politeness::Polite);
+        }
+        library.underway_said = said;
+    }
+    let underway = underway?;
+    let Some((done, total)) = underway.counts else {
+        let text = if underway.activate { &words.activating } else { &words.deactivating };
+        return Some((text.as_str().to_owned(), None));
+    };
+    let template = if underway.activate { &words.activating_count } else { &words.deactivating_count };
+    let text = template.fill(&[("done", &format.integer(done as u64)), ("total", &format.integer(total as u64))]).to_string();
+    Some((text, Some(done as f32 / total as f32)))
 }
 
 /// Whether Rescan Folders runs, for the status bar to say so. Its start and end are announced,

@@ -291,6 +291,31 @@ fn deactivating_everything_fails_when_a_crashed_batch_cannot_be_finished() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A batch too large for one call tells how far it has come, and each file gets its own answer.
+#[test]
+fn a_large_batch_reports_its_steps_and_keeps_the_file_the_system_holds() {
+    let root = temp_dir("large");
+    let lib = Library::new(&root, 600);
+    let data = root.join("activation");
+    let os = Fake::default();
+    let mut journal = Journal::open(&data);
+    let all: Vec<usize> = (0..lib.files.len()).collect();
+    let on = Batch { want: all.iter().map(|&i| lib.face(i)).collect(), register: all.iter().map(|&i| lib.new_file(i)).collect(), ..Batch::default() };
+    journal.apply(&os, on).unwrap();
+    assert_eq!(os.registered().len(), lib.files.len());
+
+    os.fail(&lib.files[500], OsError::Failed("in use".into()));
+    let off = Batch { unwant: all.iter().map(|&i| lib.face(i)).collect(), unregister: lib.files.clone(), ..Batch::default() };
+    let mut steps = Vec::new();
+    let applied = journal.apply_reporting(&os, off, &mut |step| steps.push(step)).unwrap();
+    assert!(steps.len() > 1 && steps.windows(2).all(|pair| pair[0].done < pair[1].done), "each step is further on: {steps:?}");
+    assert!(steps.iter().all(|step| !step.activate && step.done < step.total && step.total == lib.files.len()), "{steps:?}");
+    let failed: Vec<&PathBuf> = applied.unregistered.iter().filter(|(_, answer)| answer.is_err()).map(|(path, _)| path).collect();
+    assert_eq!(failed, [&lib.files[500]]);
+    assert_eq!(journal.ledger().files.iter().map(|file| &file.path).collect::<Vec<_>>(), [&lib.files[500]]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Fields a later version adds are written back, and a path that isn't Unicode round-trips.
 #[test]
 fn ledger_keeps_unknown_fields_and_any_path() {

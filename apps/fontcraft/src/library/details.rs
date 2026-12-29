@@ -589,7 +589,7 @@ pub(super) fn ignorable(c: char) -> bool {
 }
 
 /// A font's version string without the "Version " most fonts start it with: "1.203".
-fn version_number(version: &str) -> String {
+pub(crate) fn version_number(version: &str) -> String {
     let version = version.trim();
     let word = "version";
     match version.get(..word.len()) {

@@ -303,6 +303,10 @@ craft::ui::words! {
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
+        activating: "fontLibrary.activating" = "Activating fonts…";
+        activating_count: template "fontLibrary.activatingCount" = "Activating fonts: {done} of {total}";
+        deactivating: "fontLibrary.deactivating" = "Deactivating fonts…";
+        deactivating_count: template "fontLibrary.deactivatingCount" = "Deactivating fonts: {done} of {total}";
         act_page: "fontLibrary.actPage" = "Activation";
         appearance_page: "fontLibrary.appearancePage" = "Appearance";
         interface_language_help: "fontLibrary.interfaceLanguageHelp" = "The language of the menus, buttons and messages. Automatic follows the system's language.";
@@ -1120,18 +1124,35 @@ craft::ui::words! {
         details_auto_open: "fontLibrary.detailsAutoOpen" = "Open the details panel when a font is selected";
         details_auto_open_help: "fontLibrary.detailsAutoOpenHelp" = "Off, Show Details or a font's menu opens it.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
-        // deleting the copies the user ticks, for good.
+        // moving the ones the user ticks to the trash.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
         about_page: "fontLibrary.aboutPage" = "About";
         about_version: template "fontLibrary.aboutVersion" = "Version {version}";
+        about_updates: "fontLibrary.aboutUpdates" = "Updates";
         about_help: "fontLibrary.aboutHelp" = "Help";
         about_search_guide: "fontLibrary.aboutSearchGuide" = "How the search box works: leaving words out with -, picking among words with +, and filters such as in:, is:, style: and has:.";
-        duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: the same font in several files, for example in two project folders. Tick the copies you want to delete. Fonts installed on this computer are not listed.";
+        duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: exact copies of one font, and different versions of one style. Tick the files you want to delete: they go to the Trash. Fonts installed on this computer are not listed.";
+        duplicates_intro_windows: "fontLibrary.duplicatesIntroWindows" = "Fonts that are in your library's folders more than once: exact copies of one font, and different versions of one style. Tick the files you want to delete: they go to the Recycle Bin. Fonts installed on this computer are not listed.";
+
+        /// `{n}` how many fonts have copies.
+        duplicates_exact: template "fontLibrary.duplicatesExact" = "Exact Copies ({n})";
+        /// `{n}` how many styles come in several versions.
+        duplicates_versions: template "fontLibrary.duplicatesVersions" = "Different Versions ({n})";
+        duplicates_versions_summary: count "fontLibrary.duplicatesVersionsSummary" = "{n} style in more than one version" | "{n} styles in more than one version";
+
         duplicates_fonts: count "fontLibrary.duplicatesFonts" = "{n} font" | "{n} fonts";
         duplicates_extra: count "fontLibrary.duplicatesExtra" = "{n} extra copy" | "{n} extra copies";
         /// `{fonts}` the count of fonts, `{copies}` the count of extra copies.
         duplicates_summary: template "fontLibrary.duplicatesSummary" = "{fonts} with {copies}";
-        duplicates_tick_oldest: "fontLibrary.duplicatesTickOldest" = "Tick All but the Oldest Copy";
+        /// The menu that ticks every file of a font but one; its rows are the last four words here.
+        duplicates_tick_all_but: "fontLibrary.duplicatesTickAllBut" = "Tick All but the…";
+        /// The menu's name for each group: it starts with the words it shows.
+        duplicates_tick_copies: "fontLibrary.duplicatesTickCopies" = "Tick All but the… (Exact Copies)";
+        duplicates_tick_versions: "fontLibrary.duplicatesTickVersions" = "Tick All but the… (Different Versions)";
+        duplicates_oldest: "fontLibrary.duplicatesOldest" = "Oldest";
+        duplicates_newest: "fontLibrary.duplicatesNewest" = "Newest";
+        duplicates_largest: "fontLibrary.duplicatesLargest" = "Largest";
+        duplicates_smallest: "fontLibrary.duplicatesSmallest" = "Smallest";
         duplicates_untick: "fontLibrary.duplicatesUntick" = "Untick All";
         duplicates_delete: count "fontLibrary.duplicatesDelete" = "Delete {n} Ticked File…" | "Delete {n} Ticked Files…";
         duplicates_none: "fontLibrary.duplicatesNone" = "No font is in your library's folders more than once.";
@@ -1149,8 +1170,7 @@ craft::ui::words! {
         duplicates_not_library: template "fontLibrary.duplicatesNotLibrary" = "Nothing was deleted: these files are not fonts in your library's folders: {files}";
         duplicates_busy: "fontLibrary.duplicatesBusy" = "Nothing was deleted: the last deletion is still under way.";
         duplicates_refused: template "fontLibrary.duplicatesRefused" = "Nothing was deleted: active fonts in these files can't be deactivated now. {reason}";
-        duplicates_deleted: count "fontLibrary.duplicatesDeleted" = "Deleted {n} file." | "Deleted {n} files.";
-        /// Follows `duplicates_deleted` when some files stayed.
+        /// Follows `trash_done` when some files stayed.
         duplicates_stayed: count "fontLibrary.duplicatesStayed" = "{n} file wasn't deleted." | "{n} files weren't deleted.";
         /// Heads the list of those files at the end of the page.
         duplicates_stayed_files: "fontLibrary.duplicatesStayedFiles" = "Files that weren't deleted";
@@ -1171,9 +1191,11 @@ craft::ui::words! {
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";
         duplicates_confirm_from: count "fontLibrary.duplicatesConfirmFrom" = "From your folders: {n} file" | "From your folders: {n} files";
-        duplicates_confirm_warning: "fontLibrary.duplicatesConfirmWarning" = "These files are deleted from your disk permanently. They don't go to the Trash, and this can't be undone.";
-        duplicates_confirm_warning_windows: "fontLibrary.duplicatesConfirmWarningWindows" = "These files are deleted from your disk permanently. They don't go to the Recycle Bin, and this can't be undone.";
-        duplicates_confirm_final: count "fontLibrary.duplicatesConfirmFinal" = "{n} file will be deleted permanently. Are you sure?" | "{n} files will be deleted permanently. Are you sure?";
+        duplicates_confirm_warning: "fontLibrary.duplicatesConfirmWarning" = "These files go to the Trash. Undo can bring them back.";
+        duplicates_confirm_warning_windows: "fontLibrary.duplicatesConfirmWarningWindows" = "These files go to the Recycle Bin. Undo can bring them back.";
+        /// A ticked file holds a version of which no exact copy stays.
+        duplicates_confirm_versions: "fontLibrary.duplicatesConfirmVersions" = "Some of these files hold a version that is in no other file. The version you keep may look different or have fewer characters.";
+        duplicates_confirm_active: count "fontLibrary.duplicatesConfirmActive" = "{n} of these versions is active and will be deactivated." | "{n} of these versions are active and will be deactivated.";
         duplicates_confirm_yes: count "fontLibrary.duplicatesConfirmYes" = "Yes, Delete {n} File" | "Yes, Delete {n} Files";
         shown_styles: count "fontLibrary.shownStyles" = "{n} style" | "{n} styles";
         // Task f-caches: Fonts › Clean Font Caches….

@@ -186,6 +186,32 @@ fn a_shared_file_stays_registered_until_its_last_wanted_face_goes() {
 }
 
 #[test]
+fn a_deactivation_shows_its_progress_until_its_result_is_out() {
+    let setup = Setup::new("svc-progress");
+    let entries = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+    let faces: Vec<FaceId> = entries.iter().map(|entry| entry.faces[0].id).collect();
+    let os = Arc::new(Fake::default());
+    let service = setup.start(entries.to_vec(), &os);
+    run(&service, Request::Activate(faces.clone()));
+    assert_eq!(service.progress(), None);
+    assert!(!service.working());
+
+    let slow = os.hold();
+    service.send(Request::Deactivate(faces.clone()));
+    assert!(service.working(), "a request that waits is work");
+    wait_for(&service, |_| service.progress().is_some());
+    assert!(service.working(), "and so is one being handled");
+    let step = service.progress().expect("under way");
+    assert_eq!((step.activate, step.total), (false, faces.len()));
+    assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Pending), "the fonts wait for the system");
+    drop(slow);
+    assert!(service.wait_idle(WAIT));
+    assert!(!service.working());
+    assert_eq!(service.progress(), None);
+    assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Inactive));
+}
+
+#[test]
 fn quick_toggles_end_in_the_last_state() {
     let setup = Setup::new("svc-toggle");
     let entry = setup.font("Hack-Regular.ttf", HACK_REGULAR);

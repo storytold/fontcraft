@@ -38,7 +38,7 @@ use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceId, Family, FamilyKey, Snapshot, Stamp};
+use craft_font_library::{FaceId, Family, FamilyKey, FileKey, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
@@ -370,6 +370,8 @@ fn locked(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
 struct Confirmed {
     plan: Plan,
     log: SharedLog,
+    /// It comes from Settings › Duplicates, which says how it went.
+    duplicates: bool,
 }
 
 /// The move under way.
@@ -817,6 +819,11 @@ impl State {
         self.plans().any(|plan| plan.moves(path))
     }
 
+    /// Whether a move is under way or waits its turn.
+    pub(super) fn busy(&self) -> bool {
+        self.moving.is_some() || !self.waiting.is_empty()
+    }
+
     /// The files on their way to the trash.
     pub(super) fn leaving_files(&self) -> BTreeSet<PathBuf> {
         self.plans().flat_map(Plan::paths).map(Path::to_path_buf).collect()
@@ -1096,7 +1103,25 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     } else {
         log = record(BTreeMap::new());
     }
-    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)) });
+    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: false });
+    library.trash.tell(&mut library.activation);
+}
+
+/// Starts the move of `files`, which Settings › Duplicates found nothing to keep of. Their fonts are
+/// off already ([`Library::turn_off_for_deletion`]).
+pub(super) fn move_duplicates(library: &mut Library, files: &[FileKey]) {
+    let snapshot = &library.snapshot;
+    let faces = |key: &FileKey| {
+        let at = snapshot.files.binary_search_by(|file| file.key.path.cmp(&key.path)).ok();
+        at.and_then(|at| snapshot.files.get(at)).map(|file| file.faces.iter().map(|face| face.id).collect()).unwrap_or_default()
+    };
+    let plan = Plan {
+        files: files.iter().map(|key| (key.path.clone(), faces(key))).collect(),
+        stamps: files.iter().map(|key| (key.path.clone(), key.stamp)).collect(),
+    };
+    let paths: Vec<PathBuf> = files.iter().map(|key| key.path.clone()).collect();
+    let log = Log::start(library.trash.record.folder(), &paths, BTreeMap::new());
+    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: true });
     library.trash.tell(&mut library.activation);
 }
 
@@ -1127,7 +1152,7 @@ fn report(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords,
         Ok(done) => Some(done),
         Err(TryRecvError::Disconnected) => None,
     };
-    let Some(Moving { confirmed: Confirmed { plan, log: shared }, mut stayed, .. }) = library.trash.moving.take() else { return };
+    let Some(Moving { confirmed: Confirmed { plan, log: shared, duplicates }, mut stayed, .. }) = library.trash.moving.take() else { return };
     library.trash.tell(&mut library.activation);
     let mut log = locked(&shared);
     let moved = match result {
@@ -1158,7 +1183,9 @@ fn report(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords,
         library.trash.done = Some(Done { moved, back: reachable, name: Some(name), unsaved });
     }
     turn_on(library);
-    if !stayed.is_empty() {
+    if duplicates {
+        super::duplicates::moved(library, moved, stayed, words);
+    } else if !stayed.is_empty() {
         let count = stayed.len() as u64;
         let prompt = StandardPrompt::custom(words.trash_failed.text(count, &format.integer(count))).title(words.trash_failed_title.clone());
         let mut lines = file_lines(words, &stayed);
@@ -1362,6 +1389,7 @@ pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         }
     };
     done.take_if(|done| done.name.as_deref() == Some(log.name()));
+    library.duplicates.outcome = None;
     log.set_roots(roots);
     let (back, failed) = log.put_back(&Disk);
     let again = failed.iter().any(|(_, why)| *why != NotBack::Gone);

@@ -17,6 +17,7 @@ mod remote;
 mod settings;
 mod shortcuts;
 mod startup;
+mod updates;
 mod words;
 
 use std::process::ExitCode;
