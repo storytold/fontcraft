@@ -10475,6 +10475,181 @@ fn a_deactivation_while_fonts_move_to_a_folder_s_copies_leaves_them_off() {
 }
 
 #[test]
+fn info_deletes_one_file_of_a_style_that_is_in_several_and_no_file_of_a_style_that_is_in_one() {
+    let (fonts, ledger, bin) = (temp_folder("delete-file"), temp_folder("delete-file-ledger"), temp_folder("delete-file-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let show = |fx: &mut Fixture| {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+        drop(held);
+        // Room for the whole Info tab, so its buttons need no scrolling.
+        fx.room(vec2(1120.0, 2400.0)).settle();
+    };
+    let delete = "Delete This File…";
+    let alone = "This removes fonts that have no other copy in your library. Undo can bring them back.";
+    let hack = fonts.0.join("Hack-Regular.ttf");
+    show(&mut fx);
+    assert!(fx.by_label(delete).is_none(), "the one file of the style has no such button: {:?}", seen(&fx));
+
+    // Another version of the style, which is no copy of the first.
+    let edit = fonts.0.join("Hack-Edited.ttf");
+    std::fs::write(&edit, edited(HACK_REGULAR)).expect("another version is written");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&edit));
+    show(&mut fx);
+    let button = fx.by_label(delete).expect("each version has the button");
+    fx.click(&button).settle();
+    let asked = [&hack, &edit].into_iter().find(|path| {
+        let name = path.file_name().expect("a name").to_string_lossy().into_owned();
+        seen(&fx).iter().any(|text| text.starts_with(&format!("Move {name} to the ")))
+    });
+    let gone = asked.unwrap_or_else(|| panic!("the prompt names the file: {:?}", seen(&fx))).clone();
+    assert!(on_screen(&fx, alone), "it says that this version goes with it: {:?}", seen(&fx));
+    assert!(hack.is_file() && edit.is_file(), "nothing moves before the answer");
+    let confirm = fx.by_label(if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" }).expect("the prompt's button");
+    fx.click(&confirm).settle();
+    settle_until(&mut fx, |fx| !gone.exists() && fx.by_label("Undo").is_some());
+    assert!(!gone.exists() && [&hack, &edit].iter().filter(|path| path.is_file()).count() == 1, "that one file went");
+    settle_until(&mut fx, |fx| fx.by_label(delete).is_none());
+    assert!(fx.by_label(delete).is_none(), "the file left is the only one: {:?}", seen(&fx));
+
+    // A copy of the one left: each has the button, and the prompt doesn't say that a font goes.
+    let left = if gone == hack { &edit } else { &hack };
+    let copy = fonts.0.join("Copy.ttf");
+    std::fs::copy(left, &copy).expect("a copy is written");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&copy));
+    show(&mut fx);
+    let button = fx.by_label(delete).expect("each copy has the button");
+    fx.click(&button).settle();
+    assert!(seen(&fx).iter().any(|text| text.starts_with("Move ") && text.ends_with('?')), "it asks: {:?}", seen(&fx));
+    assert!(!on_screen(&fx, alone), "the other copy keeps the font: {:?}", seen(&fx));
+}
+
+/// Shows Hack in the Info tab, with room for all of it, and counts its Delete This File buttons.
+fn delete_buttons(fx: &mut Fixture, shared: &Shared) -> usize {
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+    }
+    fx.room(vec2(1120.0, 2400.0)).settle();
+    fx.settle();
+    let tree = fx.tree();
+    tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some("Delete This File…") && tree.role_of(key) == Some(Role::BUTTON)).count()
+}
+
+#[test]
+fn info_offers_no_deletion_of_an_installed_file_in_a_library_folder() {
+    let (fonts, ledger) = (temp_folder("delete-installed"), temp_folder("delete-installed-ledger"));
+    let installed = fonts.0.join("Hack-Regular.ttf");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![installed]);
+    let edit = fonts.0.join("Hack-Edited.ttf");
+    std::fs::write(&edit, edited(HACK_REGULAR)).expect("another version is written");
+    let copy = fonts.0.join("Hack-Copy.ttf");
+    std::fs::write(&copy, HACK_REGULAR).expect("a copy is written");
+    wait_for_files(&mut fx, &shared, &[edit, copy]);
+    settle_until(&mut fx, |_| shared.borrow().as_ref().is_some_and(Library::knows_installed));
+    assert_eq!(delete_buttons(&mut fx, &shared), 2, "the version and the copy have the button, the installed file has none: {:?}", seen(&fx));
+}
+
+#[test]
+fn info_offers_no_deletion_of_the_one_file_that_holds_a_font_twice() {
+    let (fonts, ledger) = (temp_folder("delete-twice"), temp_folder("delete-twice-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let twice = fonts.0.join("Twice.ttc");
+    std::fs::write(&twice, collection_file(&[HACK_REGULAR, HACK_REGULAR])).expect("a collection is written");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&twice));
+    assert!(delete_buttons(&mut fx, &shared) > 0, "beside another file the button shows: {:?}", seen(&fx));
+    let other = fonts.0.join("Hack-Regular.ttf");
+    std::fs::remove_file(&other).expect("the other file goes");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| !library.snapshot.files.iter().any(|file| file.key.path == other));
+    assert_eq!(delete_buttons(&mut fx, &shared), 0, "the one file left has no button: {:?}", seen(&fx));
+}
+
+#[test]
+fn asking_to_delete_a_file_counts_no_copy_that_is_on_its_way_to_the_trash() {
+    let (fonts, ledger, bin) = (temp_folder("delete-leaving"), temp_folder("delete-leaving-ledger"), temp_folder("delete-leaving-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (one, two) = (fonts.0.join("Hack-Regular.ttf"), fonts.0.join("Hack-Copy.ttf"));
+    std::fs::write(&two, HACK_REGULAR).expect("a copy is written");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&two));
+    let trash = Arc::new(HeldTrash { bin: FolderTrash(bin.0.clone()), held: true.into() });
+    shared.borrow_mut().as_mut().expect("open").set_trasher(trash.clone());
+    let alone = "This removes fonts that have no other copy in your library. Undo can bring them back.";
+    let ask = |fx: &mut Fixture, path: &PathBuf| {
+        shared.borrow_mut().as_mut().expect("open").ask(Action::AskTrashFiles(vec![path.clone()]));
+        fx.settle();
+    };
+    ask(&mut fx, &one);
+    assert!(!on_screen(&fx, alone), "the copy keeps the font: {:?}", seen(&fx));
+    let confirm = fx.by_label(if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" }).expect("the prompt's button");
+    fx.click(&confirm).settle();
+    ask(&mut fx, &two);
+    let said = on_screen(&fx, alone);
+    trash.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    settle_until(&mut fx, |_| !one.exists());
+    assert!(said, "no copy stays: {:?}", seen(&fx));
+}
+
+#[test]
+fn styles_of_one_name_go_by_their_files_in_the_style_menu_and_glyphs_names_the_file_it_shows() {
+    let (fonts, ledger) = (temp_folder("style-files"), temp_folder("style-files-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let names = |shared: &Shared| {
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        let snapshot = Arc::clone(&library.snapshot);
+        let faces: Vec<_> = snapshot.faces_of(snapshot.family(&family(library, "Hack")).expect("Hack is listed")).iter().collect();
+        let mut names = library.style_names(&snapshot, &faces, &LibraryWords::default());
+        names.sort();
+        names
+    };
+    assert_eq!(names(&shared), ["Regular"], "a name of its own needs no file");
+
+    let edit = fonts.0.join("Edited").join("Hack-Edited.ttf");
+    std::fs::create_dir_all(edit.parent().expect("a folder")).expect("the folder is made");
+    std::fs::write(&edit, edited(HACK_REGULAR)).expect("another version is written");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&edit));
+    assert_eq!(names(&shared), ["Regular · Hack-Edited.ttf", "Regular · Hack-Regular.ttf"]);
+
+    // Under one file name, the folder tells them apart.
+    let same = edit.with_file_name("Hack-Regular.ttf");
+    std::fs::rename(&edit, &same).expect("the file is renamed");
+    wait_for_files(&mut fx, &shared, std::slice::from_ref(&same));
+    let folder = |path: &std::path::Path| path.file_name().expect("a name").to_string_lossy().into_owned();
+    let mut expected = [format!("Regular · Hack-Regular.ttf · {}", folder(&fonts.0)), "Regular · Hack-Regular.ttf · Edited".to_owned()];
+    expected.sort();
+    assert_eq!(names(&shared), expected);
+
+    // The Glyphs tab names the file of the style it shows, and of the one picked next.
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
+    }
+    fx.room(vec2(1600.0, 1200.0));
+    widen_details(&mut fx, &shared);
+    settle_until(&mut fx, |fx| style_select(fx).is_some());
+    let shown = |fx: &Fixture| {
+        let files = [fonts.0.join("Hack-Regular.ttf"), same.clone()];
+        files.into_iter().find(|file| seen(fx).contains(&file.display().to_string()))
+    };
+    let first = shown(&fx).unwrap_or_else(|| panic!("the tab names the file: {:?}", seen(&fx)));
+    focus_style_select(&mut fx);
+    fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+    if shown(&fx).as_ref() == Some(&first) {
+        fx.key(Key::ArrowDown, Modifiers::NONE).key(Key::Enter, Modifiers::NONE).settle();
+    }
+    let next = shown(&fx).unwrap_or_else(|| panic!("the tab names the file: {:?}", seen(&fx)));
+    assert_ne!(next, first, "the other style is in the other file");
+}
+
+#[test]
 fn a_style_active_from_another_folder_s_copy_says_so_in_the_folder_s_info() {
     let (fonts, ledger) = (temp_folder("builds-elsewhere"), temp_folder("builds-elsewhere-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));

@@ -38,7 +38,7 @@ use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceId, Family, FamilyKey, Snapshot, Stamp};
+use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
@@ -328,7 +328,7 @@ impl Plan {
 #[derive(Default)]
 struct Found {
     plan: Plan,
-    /// The names of the families that lose a file.
+    /// The names of the families asked about that lose a file.
     families: Vec<Arc<str>>,
     /// They have installed copies outside the library's folders, which stay.
     installed: bool,
@@ -344,13 +344,22 @@ struct Found {
     elsewhere: bool,
     /// The files hold fonts of other families too.
     others: bool,
+    /// Files asked for by name hold a font that no file which stays has.
+    last: bool,
+}
+
+/// What the user asked to move to the trash.
+pub(super) enum Subject {
+    /// The files of these families, in the folder shown while one is.
+    Families(Vec<FamilyKey>),
+    /// These very files.
+    Files(Vec<PathBuf>),
 }
 
 /// The tag of the Move to Trash prompt.
 struct TrashFiles {
     plan: Plan,
-    /// The families it was asked for.
-    families: Vec<FamilyKey>,
+    subject: Subject,
     /// The active fonts it says are turned off.
     counted: BTreeSet<FaceId>,
 }
@@ -848,16 +857,25 @@ fn files_of(snapshot: &Snapshot, family: &Family) -> impl Iterator<Item = u32> {
     copies.map(|copy| copy.file)
 }
 
-/// What the families `keys` lose: their files in the library's folders, hidden copies included, or
-/// only those in `folder` and below it, the folder a view shows. Files the system goes on using
-/// stay.
-fn find(library: &Library, keys: &[FamilyKey], folder: Option<&Path>) -> Found {
+/// What `subject` loses. Families lose their files in the library's folders, hidden copies included,
+/// or only those in the folder a view shows and below it. Files the system goes on using stay.
+fn find(library: &Library, subject: &Subject) -> Found {
     let snapshot = &library.snapshot;
     let mut found = Found::default();
     let (mut files, mut moving, mut away): (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<&Path>) = Default::default();
     let reached = |path: &Path| !library.status.unavailable.iter().any(|root| path.starts_with(root));
-    let families: Vec<_> = keys.iter().filter_map(|key| snapshot.family(key)).collect();
-    for file in families.iter().flat_map(|family| files_of(snapshot, family)) {
+    let (families, asked, folder): (Vec<_>, Vec<u32>, _) = match subject {
+        Subject::Families(keys) => {
+            let families: Vec<_> = keys.iter().filter_map(|key| snapshot.family(key)).collect();
+            let files = families.iter().flat_map(|family| files_of(snapshot, family)).collect();
+            (families, files, library.shown_folder())
+        }
+        Subject::Files(paths) => {
+            let at = |path: &PathBuf| snapshot.files.binary_search_by(|file| file.key.path.cmp(path)).ok();
+            (Vec::new(), paths.iter().filter_map(at).filter_map(|at| u32::try_from(at).ok()).collect(), None)
+        }
+    };
+    for file in asked {
         let Some(entry) = snapshot.files.get(file as usize) else { continue };
         if snapshot.file_origin(file).is_some() {
             found.installed = true;
@@ -890,9 +908,24 @@ fn find(library: &Library, keys: &[FamilyKey], folder: Option<&Path>) -> Found {
     let moves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| moving.contains(entry.key.path.as_path()));
     let loses = |family: &&&Family| files_of(snapshot, family).any(moves);
     found.families = families.iter().filter(loses).map(|family| Arc::clone(&family.name)).collect();
-    let keys: HashSet<&FamilyKey> = keys.iter().collect();
-    let outside = |id: &FaceId| snapshot.face(*id).and_then(|face| snapshot.family_of(face)).is_some_and(|family| !keys.contains(&family.key));
-    found.others = plan.files.iter().any(|(_, faces)| faces.iter().any(outside));
+    let family_of = |id: &FaceId| snapshot.face(*id).and_then(|face| snapshot.family_of(face)).map(|family| &family.key);
+    match subject {
+        Subject::Families(keys) => {
+            let keys: HashSet<&FamilyKey> = keys.iter().collect();
+            let outside = |id: &FaceId| family_of(id).is_some_and(|key| !keys.contains(key));
+            found.others = plan.files.iter().any(|(_, faces)| faces.iter().any(outside));
+        }
+        Subject::Files(_) => {
+            found.others = plan.files.iter().any(|(_, faces)| faces.iter().filter_map(family_of).collect::<HashSet<_>>().len() > 1);
+            // An earlier move may still be taking another copy.
+            let leaves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| library.trash.leaving(&entry.key.path));
+            let goes = |face: &FaceRecord| {
+                let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
+                copies.all(|copy| moves(copy.file) || leaves(copy.file))
+            };
+            found.last = plan.files.iter().flat_map(|(_, faces)| faces).filter_map(|id| snapshot.face(*id)).any(goes);
+        }
+    }
     found.plan = plan;
     found
 }
@@ -967,14 +1000,14 @@ fn per_os<'a, T>(other: &'a T, windows: &'a T) -> &'a T {
     if cfg!(windows) { windows } else { other }
 }
 
-/// Asks whether to move the files of the families `keys` to the trash: in a folder's view the
+/// Asks whether to move the files of `subject` to the trash: of families, in a folder's view the
 /// files in that folder, in any other view all their files in the library's folders. The prompt
 /// names each folder that loses files, and says which files stay. It keeps the files it asks about,
 /// so a change of the view or the library while it is open moves no others. Says why instead when
 /// none of them can move, when this window can't tell what the system uses, or when active fonts
 /// among them can't be deactivated now.
-pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, keys: &[FamilyKey]) {
-    let Found { plan, families, installed, installed_here, stuck, away, moving, elsewhere, others } = find(library, keys, library.shown_folder());
+pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, subject: Subject) {
+    let Found { plan, families, installed, installed_here, stuck, away, moving, elsewhere, others, last } = find(library, &subject);
     let title = per_os(&words.trash_title, &words.trash_title_windows).clone();
     let counted = |n: usize| (n as u64, format.integer(n as u64));
     let mut stay: Vec<Label> = Vec::new();
@@ -1025,14 +1058,25 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
         dialogs.open(StandardPrompt::custom(Label::from(words.trash_refused.fill(&[("reason", why.as_str())]).to_string())).title(title));
         return;
     }
-    let what = match families.as_slice() {
-        [name] => name.to_string(),
-        names => words.trash_families.text(names.len() as u64, &format.integer(names.len() as u64)).to_string(),
-    };
     let count = plan.files.len() as u64;
     let files = words.trash_files.text(count, &format.integer(count)).to_string();
-    let question = per_os(&words.trash_question, &words.trash_question_windows).fill(&[("what", what.as_str()), ("files", files.as_str())]);
+    let question = match &subject {
+        Subject::Families(_) => {
+            let what = match families.as_slice() {
+                [name] => name.to_string(),
+                names => words.trash_families.text(names.len() as u64, &format.integer(names.len() as u64)).to_string(),
+            };
+            per_os(&words.trash_question, &words.trash_question_windows).fill(&[("what", what.as_str()), ("files", files.as_str())])
+        }
+        Subject::Files(_) => {
+            let name = plan.paths().next().filter(|_| count == 1).and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned());
+            per_os(&words.trash_files_question, &words.trash_files_question_windows).fill(&[("files", name.unwrap_or(files).as_str())])
+        }
+    };
     let mut prompt = StandardPrompt::custom(Label::from(question.to_string())).title(title.clone());
+    if last {
+        prompt = prompt.paragraph(words.trash_last_copy.clone());
+    }
     if others {
         prompt = prompt.paragraph(words.trash_note.clone());
     }
@@ -1053,7 +1097,7 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
             .button(PromptChoice::Proceed, title)
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(TrashFiles { plan, families: keys.to_vec(), counted }),
+            .tag(TrashFiles { plan, subject, counted }),
     );
 }
 
@@ -1065,7 +1109,7 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(TrashFiles { mut plan, families, counted }) = answer.take_tag::<TrashFiles>() else { return };
+    let Some(TrashFiles { mut plan, subject, counted }) = answer.take_tag::<TrashFiles>() else { return };
     // An earlier move may have been confirmed since the prompt opened.
     plan.files.retain(|(path, _)| !library.trash.leaving(path));
     if plan.files.is_empty() {
@@ -1079,7 +1123,10 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         let mut held = plan.held_faces(&state, &library.snapshot);
         let diverted = library.divert(|path| plan.moves(path), &mut held);
         if !plan.active(&state, &held).is_subset(&counted) {
-            library.ask(Action::AskTrash(families));
+            library.ask(match subject {
+                Subject::Families(keys) => Action::AskTrash(keys),
+                Subject::Files(paths) => Action::AskTrashFiles(paths),
+            });
             return;
         }
         // On the record before activation hears of them, so none is off without it.

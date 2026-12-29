@@ -80,6 +80,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let Some(family) = snapshot.family(key) else { return };
     let faces: Vec<&FaceRecord> = snapshot.faces_of(family).iter().collect();
     let Some(default) = sample_face(&snapshot, family) else { return };
+    let names = library.style_names(&snapshot, &faces, words);
     let saved = library.settings.lock().get().test.clone();
     let mut prefs = saved.clone();
     let mut size = f64::from(prefs.size);
@@ -87,7 +88,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let mut face = default;
     let mut back_to = None;
     Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
-        face = super::style_select(ui, words.waterfall_style.clone(), &faces, default, preview);
+        face = super::style_select(ui, words.waterfall_style.clone(), &faces, &names, default, preview);
         let layouts = [Entry::new(TestLayout::Waterfall, words.test_waterfall.clone()), Entry::new(TestLayout::Text, words.test_text.clone())];
         Segmented::new(words.layout.clone(), Bind::bound(&mut prefs.layout), &layouts).show(ui);
         features_ui::names_control(ui, words, ui.scope_id().with("test features"), &list, &mut preview.features);

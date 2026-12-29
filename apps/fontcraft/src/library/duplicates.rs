@@ -111,7 +111,7 @@ impl State {
 }
 
 /// The file at `path` in the library's folders, as `snapshot` has it.
-fn library_file<'s>(snapshot: &'s Snapshot, path: &Path) -> Option<&'s FileEntry> {
+pub(super) fn library_file<'s>(snapshot: &'s Snapshot, path: &Path) -> Option<&'s FileEntry> {
     let at = snapshot.files.binary_search_by(|file| file.key.path.as_path().cmp(path)).ok()?;
     let in_folders = snapshot.file_origin(u32::try_from(at).ok()?).is_none();
     snapshot.files.get(at).filter(|_| in_folders).map(|file| &**file)

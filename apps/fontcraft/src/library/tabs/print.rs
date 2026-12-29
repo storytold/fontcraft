@@ -66,6 +66,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let Some(family) = snapshot.family(key) else { return };
     let faces: Vec<&FaceRecord> = snapshot.faces_of(family).iter().collect();
     let Some(default) = sample_face(&snapshot, family) else { return };
+    let names = library.style_names(&snapshot, &faces, words);
     let env = Env::of(ui);
     let gap = env.tokens.space.gap.stack;
     let view = &library.view;
@@ -74,7 +75,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let mut sheet = saved.clone().numbered();
 
     // The style, shared with the other tabs.
-    super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview);
+    super::style_select(ui, words.glyphs_style.clone(), &faces, &names, default, preview);
     Text::new(words.print_sheet_intro.clone()).shade(Shade::Muted).show(ui);
     ui.add_space(gap);
 

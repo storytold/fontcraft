@@ -18,6 +18,7 @@ use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, ScannedFace, S
 
 use super::activation::changeable;
 use super::{Library, Place, Problem};
+use crate::words::LibraryWords;
 
 /// The fonts asked to be active: from a file named for them, until all of those have ended, or from
 /// any of their files, until each has ended.
@@ -204,6 +205,36 @@ impl Library {
     /// The file the place shown names for `face` ([`shown_file`]).
     pub(crate) fn file_shown<'s>(&self, snapshot: &'s Snapshot, face: &FaceRecord) -> Option<(&'s FileEntry, &'s ScannedFace)> {
         shown_file(snapshot, self.activation.state(), &[face], self.shown_folder())
+    }
+
+    /// The names of `faces` in a list of styles: each its style, and for styles of one name the file
+    /// shown for it too, with that file's folder where the file's name doesn't tell them apart.
+    pub(crate) fn style_names(&self, snapshot: &Snapshot, faces: &[&FaceRecord], words: &LibraryWords) -> Vec<String> {
+        let mut styles: HashMap<&str, usize> = HashMap::new();
+        for face in faces {
+            *styles.entry(&face.style).or_default() += 1;
+        }
+        let file = |face: &FaceRecord| {
+            let shared = styles.get(&*face.style).is_some_and(|&count| count > 1);
+            shared.then(|| self.file_shown(snapshot, face)).flatten().map(|(file, _)| file.key.path.as_path())
+        };
+        let listed: Vec<(&FaceRecord, Option<&Path>)> = faces.iter().map(|&face| (face, file(face))).collect();
+        let name = |&(face, path): &(&FaceRecord, Option<&Path>)| {
+            let Some(path) = path else { return face.style.to_string() };
+            let alike: Vec<&Path> = listed
+                .iter()
+                .filter(|(other, at)| other.style == face.style && *at != Some(path))
+                .filter_map(|(_, at)| at.filter(|at| at.file_name() == path.file_name()))
+                .collect();
+            let folder = path.parent().filter(|_| !alike.is_empty()).map(|folder| {
+                let same = |other: &&Path| other.parent().and_then(Path::file_name) == folder.file_name();
+                let short = folder.file_name().filter(|_| !alike.iter().any(same));
+                short.map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned())
+            });
+            let file = path.file_name().map(|name| name.to_string_lossy().into_owned());
+            [Some(face.style.to_string()), file, folder].into_iter().flatten().collect::<Vec<_>>().join(words.detail_join.as_str())
+        };
+        listed.iter().map(name).collect()
     }
 
     /// Makes the copy of `face` at `path` the one the library shows and activates, and activates

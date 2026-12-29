@@ -129,6 +129,8 @@ pub enum Action {
     Export(export::Ask),
     /// Ask whether to move the files of these families to the system's Trash, then move them.
     AskTrash(Vec<FamilyKey>),
+    /// Ask whether to move these files of the library to the system's Trash, then move them.
+    AskTrashFiles(Vec<PathBuf>),
     /// Show the details of the family a menu was opened on.
     ShowDetails(FamilyKey),
     /// Ask whether to activate these faces, more than `activation::ASK_ABOVE` of them at once,
@@ -743,7 +745,8 @@ impl Library {
                 Action::Shortcuts => crate::shortcuts::open(&self.repaint, dialogs, words),
                 Action::SearchGuide => open::request_open(&self.repaint, open::OpenRequest::url(SEARCH_GUIDE, true)),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
-                Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
+                Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, trash::Subject::Families(keys)),
+                Action::AskTrashFiles(paths) => trash::ask(self, dialogs, words, cancel, format, trash::Subject::Files(paths)),
                 Action::ShowDetails(key) => self.open_details_of(key),
                 Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
@@ -956,6 +959,12 @@ impl Library {
     /// Whether the fonts installed on the system have been listed.
     pub(crate) fn knows_installed(&self) -> bool {
         self.installed_files.is_some()
+    }
+
+    /// Whether the system lists the file at `path` among its installed fonts. Reads no disk, so it
+    /// can be asked in every pass, and knows no links: [`Library::is_installed`] does.
+    pub(crate) fn lists_installed(&self, path: &Path) -> bool {
+        self.installed_files.iter().flatten().any(|(installed, _)| installed == path)
     }
 
     /// Whether the file at `path` is one of the fonts installed on the system, itself or through a

@@ -972,6 +972,11 @@ craft::ui::words! {
         trash_question: template "fontLibrary.trashQuestion" = "Move {what} ({files}) to the Trash?";
         /// `{what}` the family's name or the number of families; `{files}` the number of files.
         trash_question_windows: template "fontLibrary.trashQuestionWindows" = "Move {what} ({files}) to the Recycle Bin?";
+        /// `{files}` the file's name, or the number of files.
+        trash_files_question: template "fontLibrary.trashFilesQuestion" = "Move {files} to the Trash?";
+        /// `{files}` the file's name, or the number of files.
+        trash_files_question_windows: template "fontLibrary.trashFilesQuestionWindows" = "Move {files} to the Recycle Bin?";
+        trash_last_copy: "fontLibrary.trashLastCopy" = "This removes fonts that have no other copy in your library. Undo can bring them back.";
         trash_families: count "fontLibrary.trashFamilies" = "{n} family" | "{n} families";
         trash_files: count "fontLibrary.trashFiles" = "{n} file" | "{n} files";
         trash_note: "fontLibrary.trashNote" = "Some of these files also hold other families' fonts, which go with them.";
@@ -1014,6 +1019,7 @@ craft::ui::words! {
         use_copy: "fontLibrary.useCopy" = "Use This Copy";
         hide_copy: "fontLibrary.hideCopy" = "Hide This Copy";
         show_copy: "fontLibrary.showCopy" = "Show";
+        delete_file: "fontLibrary.deleteFile" = "Delete This File…";
         copy_gone: count "fontLibrary.copyGone" = "{n} font wasn't activated: its file is gone." | "{n} fonts weren't activated: their files are gone.";
         copy_elsewhere: count "fontLibrary.copyElsewhere" = "{n} font is active from another of its files: the one asked for couldn't be used." | "{n} fonts are active from another of their files: the ones asked for couldn't be used.";
         /// `{folder}` the folder the copy is in.

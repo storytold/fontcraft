@@ -90,12 +90,13 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let shown = Selected { words, drawn, feature };
     let count = words.features_count.text(list.len() as u64, &Env::of(ui).format().integer(list.len() as u64));
     let title = Label::from(craft::i18n::WordTemplate::new(count).fill(&[("family", &family.name)]));
+    let names = library.style_names(&snapshot, &faces, words);
     let mut copy = None;
     let mut picked = preview.face;
     let mut style = |ui: &mut Ui| {
         let mut choice = Preview::default();
         choice.face = picked;
-        picked = Some(super::style_select(ui, words.waterfall_style.clone(), &faces, default, &mut choice).id);
+        picked = Some(super::style_select(ui, words.waterfall_style.clone(), &faces, &names, default, &mut choice).id);
     };
 
     panel::tab(

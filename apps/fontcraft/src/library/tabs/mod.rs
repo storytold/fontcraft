@@ -35,13 +35,22 @@ pub(super) fn one_choice(ui: &mut Ui, label: impl Into<Label>, value: &str, role
     });
 }
 
-/// The preview tabs' style picker: a select named `label` over `faces`, bound to the preview's
-/// style; for a family of one style, [`one_choice`]. A style picked shows at its own values. Returns
-/// the face to show.
-fn style_select<'a>(ui: &mut Ui, label: Label, faces: &[&'a FaceRecord], default: &'a FaceRecord, preview: &mut Preview) -> &'a FaceRecord {
+/// The preview tabs' style picker: a select named `label` over `faces`, which go by `names`
+/// ([`Library::style_names`]), bound to the preview's style; for a family of one style,
+/// [`one_choice`]. A style picked shows at its own values. Returns the face to show.
+///
+/// [`Library::style_names`]: crate::library::Library::style_names
+fn style_select<'a>(
+    ui: &mut Ui,
+    label: Label,
+    faces: &[&'a FaceRecord],
+    names: &[String],
+    default: &'a FaceRecord,
+    preview: &mut Preview,
+) -> &'a FaceRecord {
     let shown = shown_face(faces, default, preview);
     let mut pick: FaceId = shown.id;
-    let entries: Vec<Entry<FaceId>> = faces.iter().map(|face| Entry::new(face.id, Label::from(face.style.to_string()))).collect();
+    let entries: Vec<Entry<FaceId>> = faces.iter().zip(names).map(|(face, name)| Entry::new(face.id, Label::from(name.clone()))).collect();
     if faces.len() < 2 {
         one_choice(ui, label, &shown.style, TypeRole::Body);
         return shown;

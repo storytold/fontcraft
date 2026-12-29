@@ -1,4 +1,4 @@
-//! The details pane's Glyphs tab, from the top: the style, the print row (the glyphs' size on the
+//! The details pane's Glyphs tab, from the top: the style and the file it is in, the print row (the glyphs' size on the
 //! sheet, Print… and Save as PDF…), the search field beside the cell size, the card of the
 //! selected glyph (it large on the face's own baseline, its code point, Unicode name, glyph name
 //! and place), the block to show with how many glyphs show, and the grid of the glyphs in outlined
@@ -16,16 +16,16 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Bind, CollectionEvent, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, Trigger, announce,
 };
-use craft::ui::display::{Picture, PictureSize, Shade, Spinner, Text};
+use craft::ui::display::{Elide, Picture, PictureSize, Shade, Spinner, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
-use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::pointer::hover_point_in;
-use craft::ui::style::{DataColor, StyleCx};
+use craft::ui::style::{DataColor, StyleCx, TypeRole};
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, PictureEdge, ThumbnailSlider, Tile, TileGrid, TileGroup};
 use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot};
@@ -110,6 +110,9 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let gap = env.tokens.space.gap.stack;
     let gw = env.words::<GlyphsWords>();
 
+    let styles = library.style_names(&snapshot, &faces, words);
+    let file = library.file_shown(&snapshot, face).map(|(file, _)| file.key.path.display().to_string());
+
     // A search shows its matches, else the whole font; the block choice narrows either.
     let glyphs = &mut library.glyphs;
     glyphs.settings.category = Source::search_id(&glyphs.query).unwrap_or_else(|| ENTIRE_FONT.to_owned());
@@ -127,8 +130,14 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let mut picked = face.id;
     Row::new().fill_width().show(ui, |ui, _| {
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
-        picked = super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview).id;
+        picked = super::style_select(ui, words.glyphs_style.clone(), &faces, &styles, default, preview).id;
     });
+    if let Some(file) = file {
+        // Cut where it doesn't fit, it shows whole in its tooltip.
+        Row::new().fill_width().label(words.fact_file.clone()).show(ui, |ui, _| {
+            Text::new(Label::from(file.clone())).role(TypeRole::Caption).shade(Shade::Muted).elide(Elide::Path).show(ui);
+        });
+    }
     if picked != face.id {
         library.glyphs.target = None;
     }
