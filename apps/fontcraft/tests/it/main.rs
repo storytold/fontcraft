@@ -16,6 +16,8 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 const PROGRAM: &str = env!("CARGO_BIN_EXE_fontcraft");
 /// Longer than the app waits for an answer.
 const HANG: Duration = Duration::from_secs(60);
+/// Less than the process gives itself for a document.
+const OWN_LIMIT: Duration = Duration::from_secs(10);
 
 /// One test at a time: each may take a gigabyte, and one looks at the processes of all.
 fn alone() -> MutexGuard<'static, ()> {
@@ -200,7 +202,7 @@ fn a_stop_ends_the_process_and_so_does_the_end_of_the_app() {
         if let Some(end) = orphan.try_wait().expect("waited") {
             break end;
         }
-        assert!(started.elapsed() < HANG, "the process ends");
+        assert!(started.elapsed() < OWN_LIMIT, "the process ends with the app, not at its own limit");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(!end.success(), "it ends without reading on");
