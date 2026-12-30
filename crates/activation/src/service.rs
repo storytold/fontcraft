@@ -125,7 +125,7 @@ pub struct Answers {
 pub enum Resolution {
     /// To the finding about `face` in the file at `path`: [`Answer::Skip`] or
     /// [`Answer::ActivateAnyway`] over installed faces, [`Answer::KeepActive`] or
-    /// [`Answer::UseThis`] over active ones.
+    /// [`Answer::UseThis`] over active ones. A face with both conflicts gets one answer to each.
     Finding {
         /// The file.
         path: PathBuf,
@@ -1462,7 +1462,9 @@ impl Worker {
                 .answers
                 .iter()
                 .find_map(|r| match r {
-                    Resolution::Finding { path, face, answer } if *path == f.path && *face == f.face => Some(answer.clone()),
+                    Resolution::Finding { path, face, answer } if *path == f.path && *face == f.face && f.conflict.takes(answer) => {
+                        Some(answer.clone())
+                    }
                     _ => None,
                 })
                 .or_else(|| f.conflict.question())

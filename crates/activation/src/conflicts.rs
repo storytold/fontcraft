@@ -367,6 +367,16 @@ impl Conflict {
             Conflict::WithActive(_) => Some(Answer::KeepActive),
         }
     }
+
+    /// Whether `answer` is one to a question about this conflict. A face can have two conflicts,
+    /// each with its own question.
+    pub fn takes(&self, answer: &Answer) -> bool {
+        match self {
+            Conflict::Installed(_) | Conflict::OsShipped(_) => false,
+            Conflict::WithInstalled { .. } => matches!(answer, Answer::Skip | Answer::ActivateAnyway),
+            Conflict::WithActive(_) => matches!(answer, Answer::KeepActive | Answer::UseThis),
+        }
+    }
 }
 
 /// A conflict of one face of a file to register.

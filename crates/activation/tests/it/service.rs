@@ -112,12 +112,17 @@ fn registrations(os: &Fake) -> usize {
 /// `font` with one byte of its `glyf` table changed and the table's checksum updated, as a font
 /// editor saves it: a different face with the same names.
 fn edited(font: &[u8]) -> Vec<u8> {
+    edited_at(font, 2)
+}
+
+/// [`edited`] with the byte changed at `1 / part` of the table, so two versions can differ.
+fn edited_at(font: &[u8], part: usize) -> Vec<u8> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let mut font = font.to_vec();
     let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
     let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"glyf").unwrap();
     let (offset, len) = (be32(&font, record + 8) as usize, be32(&font, record + 12) as usize);
-    font[offset + len / 2] ^= 1;
+    font[offset + len / part] ^= 1;
     let mut table = font[offset..offset + len].to_vec();
     table.resize(len.next_multiple_of(4), 0);
     let sum = table.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(be32(w, 0)));
@@ -358,6 +363,54 @@ fn a_conflicting_file_waits_for_the_user_and_a_clean_one_goes_ahead() {
     let state = service.state();
     assert!(state.decision.is_none(), "the choice is remembered: {:?}", state.decision);
     assert_eq!(state.face(h), &FaceState::Active);
+}
+
+/// A font over an installed one and an active one asks two questions, and is activated only when
+/// both are answered so. Once the installed one is remembered, only the other question is left.
+#[test]
+fn a_font_over_an_installed_and_an_active_one_is_activated_once_both_questions_allow_it() {
+    let cases = [
+        (Answer::ActivateAnyway, Answer::UseThis, true),
+        (Answer::ActivateAnyway, Answer::KeepActive, false),
+        (Answer::Skip, Answer::UseThis, false),
+        (Answer::Skip, Answer::KeepActive, false),
+    ];
+    for (over_installed, over_active, activated) in cases {
+        let name = format!("{over_installed:?}, {over_active:?}");
+        let mut setup = Setup::new("svc-two-questions");
+        setup.install("Hack-Regular.ttf", HACK_REGULAR);
+        let a = setup.font("A.ttf", &edited(HACK_REGULAR));
+        let b = setup.font("B.ttf", &edited_at(HACK_REGULAR, 3));
+        let ([a_face, b_face], b_path) = ([&a, &b].map(|entry| entry.faces[0].id), b.key.path.clone());
+        let [a_file, b_file] = [&a, &b].map(|entry| session(&entry.key.path));
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![a.clone(), b], &os);
+        let answer = |path: &Path, face, answer| Resolution::Finding { path: path.to_path_buf(), face, answer };
+        let resolve = |answers| {
+            let decision = service.state().decision.clone().expect("a decision");
+            run(&service, Request::Resolve(Answers { decision: decision.id, answers }));
+        };
+        run(&service, Request::Activate(vec![a_face]));
+        resolve(vec![answer(&a.key.path, a_face, Answer::ActivateAnyway)]);
+        assert_eq!(service.state().face(a_face), &FaceState::Active, "{name}");
+
+        run(&service, Request::Activate(vec![b_face]));
+        let questions = service.state().decision.clone().expect("a decision").conflicts.faces.len();
+        assert_eq!(questions, 2, "{name}");
+        resolve(vec![answer(&b_path, b_face, over_installed), answer(&b_path, b_face, over_active)]);
+        assert!(service.state().decision.is_none(), "{name}");
+        assert_eq!(os.registered(), [if activated { b_file.clone() } else { a_file.clone() }].into(), "{name}");
+        if !activated {
+            continue;
+        }
+
+        run(&service, Request::Activate(vec![a_face]));
+        resolve(vec![answer(&a.key.path, a_face, Answer::UseThis)]);
+        assert_eq!(os.registered(), [a_file].into(), "back to the first");
+        run(&service, Request::Activate(vec![b_face]));
+        resolve(vec![answer(&b_path, b_face, Answer::UseThis)]);
+        assert_eq!(os.registered(), [b_file].into(), "one question: the installed font's is remembered");
+    }
 }
 
 /// A file replaced while the user decides is checked again before it is registered: the damaged
