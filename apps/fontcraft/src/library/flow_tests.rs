@@ -121,6 +121,28 @@ fn seen(fx: &Fixture) -> Vec<String> {
     fx.texts().iter().map(|painted| painted.text.clone()).collect()
 }
 
+/// The disclosures of the sections on screen, top to bottom: each one's name, whether its section
+/// is open, and where to click it.
+fn sections(fx: &Fixture) -> Vec<(String, bool, craft::ui::testing::Target)> {
+    let tree = fx.tree();
+    let keys = tree.keys();
+    let is_section = |name: &str| keys.iter().any(|&key| tree.role_of(key) == Some(Role::GROUP) && tree.name_of(key) == Some(name));
+    let mut found: Vec<_> = keys
+        .iter()
+        .filter(|&&key| tree.role_of(key) == Some(Role::BUTTON))
+        .filter_map(|&key| Some((tree.name_of(key).filter(|name| is_section(name))?.to_owned(), tree.expanded_of(key)?, fx.target(key)?)))
+        .collect();
+    found.sort_by(|(.., a), (.., b)| a.rect.top().total_cmp(&b.rect.top()));
+    found
+}
+
+/// Opens every folded style of the Info tab, as a click on each heading does.
+fn unfold_styles(fx: &mut Fixture) {
+    while let Some((.., heading)) = sections(fx).into_iter().find(|(_, open, _)| !open) {
+        fx.click(&heading).advance(MULTI_CLICK_TIME).settle();
+    }
+}
+
 /// A temporary folder named for this process and `what`, empty.
 pub(crate) fn temp_folder(what: &str) -> TempFolder {
     let folder = TempFolder(std::env::temp_dir().join(format!("fontcraft-{what}-{}", std::process::id())));
@@ -1486,11 +1508,38 @@ fn the_family_s_facts_show_at_the_top_of_the_info_tab_and_not_over_the_tabs() {
 
     shared.borrow().as_ref().expect("open").settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
     fx.settle();
+    unfold_styles(&mut fx);
     let fact = |fx: &Fixture, name: &str| fx.texts().iter().find(|painted| painted.text == name).map(|painted| painted.rect.top());
     let category = fact(&fx, "Category").unwrap_or_else(|| panic!("the Info tab lists the family's category: {:?}", seen(&fx)));
     let postscript = fact(&fx, "PostScript name").unwrap_or_else(|| panic!("the Info tab lists the file facts: {:?}", seen(&fx)));
     assert!(on_screen(&fx, "TTF"), "the family's format is listed: {:?}", seen(&fx));
     assert!(category < postscript, "the family's facts come before the files'");
+}
+
+#[test]
+fn the_styles_of_the_info_tab_start_folded_and_a_click_on_one_opens_only_that_one() {
+    let (fonts, ledger) = (temp_folder("info-folded"), temp_folder("info-folded-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // A second build of the font is a second style of its family.
+    add_fonts(&mut fx, &shared, &[fonts.0.join("Hack-Edited.ttf")], &edited(HACK_REGULAR));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+    }
+    fx.room(vec2(1120.0, 2400.0)).settle();
+    fx.settle();
+    let open = |fx: &Fixture| sections(fx).iter().map(|(_, open, _)| *open).collect::<Vec<_>>();
+    let files = |fx: &Fixture| fx.texts().iter().filter(|painted| painted.text == "File size").count();
+    assert_eq!(open(&fx), [true, false, false], "the family's facts are open, its styles aren't: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "Category"), "the family's facts show: {:?}", seen(&fx));
+    assert_eq!(files(&fx), 0, "no style's facts show: {:?}", seen(&fx));
+
+    let second = sections(&fx).remove(2).2;
+    fx.click(&second).settle();
+    assert_eq!(open(&fx), [true, false, true], "the click opens that style only: {:?}", seen(&fx));
+    assert_eq!(files(&fx), 1, "and its facts show: {:?}", seen(&fx));
 }
 
 #[test]
@@ -2359,6 +2408,15 @@ fn a_damaged_style_says_so_in_one_line_instead_of_a_sample_and_cannot_be_activat
     assert!(fx.by_label("Activate Regular").is_none(), "a damaged style has no toggle");
     assert!(!on_screen(&fx, "Installed on this computer"), "the Styles tab has no installed line");
     drop(hack);
+
+    // Its button leads to Info, where the style is open, so what is wrong can be read at once.
+    let details = {
+        let tree = fx.tree();
+        let key = tree.keys().into_iter().find(|&key| tree.name_of(key) == Some("Details") && tree.role_of(key) == Some(Role::BUTTON));
+        key.and_then(|key| fx.target(key)).unwrap_or_else(|| panic!("the damaged style's button: {:?}", seen(&fx)))
+    };
+    fx.click(&details).settle();
+    assert!(on_screen(&fx, "Integrity"), "the damaged style is open: {:?}", seen(&fx));
 }
 
 // Task tabs (E4): the Features list's room at both widths, and the Variable tab's one style choice.
@@ -3274,6 +3332,8 @@ fn a_woff2_file_without_names_is_activated_under_its_file_name_and_info_says_so(
     assert!(!craft_font_library::check(&copy).is_damaged(), "{:?}", craft_font_library::check(&copy));
     assert_eq!(craft_font_library::read_file(registered[0].file()).expect("it is read").faces[0].family, "From File");
 
+    fx.settle();
+    unfold_styles(&mut fx);
     let says = |fx: &Fixture| seen(fx).iter().any(|text| text.starts_with("The font has no family name inside."));
     settle_until(&mut fx, says);
     assert!(says(&fx), "{:?}", seen(&fx));
@@ -3316,6 +3376,7 @@ fn a_font_in_two_folders_lists_both_copies_in_info_and_use_hide_and_show_pick_th
     // Room for the whole Info tab, so its buttons need no scrolling.
     fx.room(vec2(1120.0, 2400.0));
     fx.settle();
+    unfold_styles(&mut fx);
     let folder = |path: &std::path::Path| path.parent().expect("in a folder").display().to_string();
     assert!(on_screen(&fx, &folder(&first)) && on_screen(&fx, &folder(&second)), "each copy shows its folder: {:?}", seen(&fx));
     assert!(on_screen(&fx, "Active") && on_screen(&fx, "Not in use"), "each copy says where it stands: {:?}", seen(&fx));
@@ -7937,6 +7998,7 @@ fn a_long_file_path_in_the_info_tab_wraps_inside_the_pane_instead_of_being_cut()
         library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
     }
     fx.settle();
+    unfold_styles(&mut fx);
     // The path as drawn: wider than one line would fit, it breaks into lines inside its clip.
     let drawn: Vec<(f32, f32, usize)> = fx
         .frame_clipped_shapes()
@@ -7972,6 +8034,7 @@ fn a_copy_s_long_folder_without_a_space_wraps_inside_the_narrowest_pane() {
     }
     fx.room(vec2(1120.0, 2400.0)).settle();
     fx.settle();
+    unfold_styles(&mut fx);
     let pane = fx.by_label("Details").expect("the pane shows").rect;
     let path = folder.display().to_string();
     let lines: Vec<(Rect, usize)> = fx
@@ -8008,6 +8071,7 @@ fn a_hidden_copy_s_path_and_a_copy_s_file_name_without_a_space_wrap_inside_the_n
         library.selection = Selection::single(hack);
     }
     fx.room(vec2(1120.0, 2400.0)).settle();
+    unfold_styles(&mut fx);
     settle_until(&mut fx, |fx| on_screen(fx, "Hidden copies"));
     fx.settle();
     let pane = fx.by_label("Details").expect("the pane shows").rect;
@@ -8070,6 +8134,7 @@ fn the_info_tab_shows_and_copies_a_font_s_values_as_they_are_and_leaves_out_one_
         }
         fx.room(vec2(1120.0, 2400.0)).settle();
         fx.settle();
+        unfold_styles(fx);
     };
 
     select(&mut fx, "Hack");
@@ -8244,7 +8309,8 @@ fn a_name_of_characters_that_draw_nothing_has_no_row_and_no_copy_button() {
     }
     fx.room(vec2(1120.0, 2400.0)).settle();
     fx.settle();
-    assert!(on_screen(&fx, "Format"), "the facts show: {:?}", seen(&fx));
+    unfold_styles(&mut fx);
+    assert!(on_screen(&fx, "File size"), "the facts show: {:?}", seen(&fx));
     assert!(!on_screen(&fx, "PostScript name"), "control characters have no row: {:?}", seen(&fx));
     assert!(fx.by_label("Copy PostScript Name").is_none(), "there is nothing to copy");
     assert!(!on_screen(&fx, "Designer"), "blank characters have no row: {:?}", seen(&fx));
@@ -10520,6 +10586,7 @@ fn a_font_activated_in_a_folder_is_turned_on_from_that_folder_s_copy_which_info_
     }
     fx.room(vec2(1120.0, 2400.0));
     fx.settle();
+    unfold_styles(&mut fx);
     assert!(on_screen(&fx, &new.display().to_string()), "the Info tab names the folder's file: {:?}", seen(&fx));
     assert!(!on_screen(&fx, &old.display().to_string()), "and not the other copy's");
 
@@ -10638,6 +10705,7 @@ fn the_file_a_view_shows_for_a_font_is_the_one_info_css_show_in_folder_and_activ
         if deleted.is_none() {
             fx.room(vec2(1120.0, 2400.0));
             fx.settle();
+            unfold_styles(&mut fx);
             assert!(on_screen(&fx, &shown.display().to_string()), "{name}: Info's file: {:?}", seen(&fx));
             let format = format.to_string_lossy().to_uppercase();
             let other = if format == "TTF" { "OTF" } else { "TTF" };

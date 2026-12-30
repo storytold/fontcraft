@@ -862,6 +862,9 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
                 heading.push(words.face_in_folder.as_str().to_owned());
             }
         }
+        // Many styles make a long list, so each starts folded. A damaged one starts open: Styles sends
+        // the user here to read what is wrong with it.
+        let damaged = matches!(file.check, Some(Check::Damaged(_)));
         let findings = match &file.check {
             Some(Check::Ok | Check::Warn(_)) if scanned.flags.contains(FaceFlags::FILE_NAMED) => Some(words.fact_no_name.as_str().to_owned()),
             // Only a web font has this as a warning. It is about the file, so it can be of another face.
@@ -889,7 +892,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             (&words.fact_checks, findings),
             (&words.fact_technical_notes, notes),
         ];
-        Section::new(heading.join(words.detail_join.as_str())).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
+        Section::new(heading.join(words.detail_join.as_str())).initially_open(damaged).id_salt(face.id.0).show(ui, |ui, _| {
             fact_grid(ui, &facts);
             if let Some(name) = scanned.postscript_name.as_deref().filter(|name| shows(name))
                 && Button::new(words.copy_postscript.clone()).variant(Variant::GHOST).show(ui).clicked()
