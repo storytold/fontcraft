@@ -208,11 +208,15 @@ struct Note {
 
 /// Takes in `paths` dropped on the window or picked: folders are added to the library or their
 /// fonts copied, as the settings say; font files are queued for import into `into`, else the
-/// import folder, and, with `mark`, into that collection or tag; other files are left out, and
-/// the note says so.
+/// import folder, and, with `mark`, into that collection or tag; documents have their fonts looked
+/// for; other files are left out, and the note says so.
 pub(super) fn begin(library: &mut Library, words: &LibraryWords, format: &Format, paths: Vec<PathBuf>, mark: Option<Mark>, into: Option<PathBuf>) {
     let mode = library.settings.lock().get().import.folders;
     let (mut folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| path.is_dir());
+    let (documents, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|path| super::documents::is_document(path));
+    if !documents.is_empty() {
+        library.open_documents(documents);
+    }
     if mode == FolderImport::InPlace && !folders.is_empty() {
         library.add_folders(std::mem::take(&mut folders));
     }

@@ -22,7 +22,7 @@ use craft::ui::shell::app::ShellApp;
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, Slot, SlotSize, WindowDialogs};
 
-use crate::fonts::FontsView;
+use crate::fonts::{FontsView, ForDocuments};
 use crate::language::Language;
 use crate::library::commands::{Commands, LibraryCommand};
 use crate::library::{self, Library};
@@ -300,6 +300,7 @@ impl ShellApp for FontCraft {
         if deactivate {
             self.views.library.leave_moved_fonts_off();
         }
+        self.views.library.documents.stop();
         self.views.library.quit(deactivate);
         self.views.library.updates.closing();
         CloseDecision::Close
@@ -314,6 +315,9 @@ impl ShellApp for FontCraft {
         self.views.library.sync(focused);
         // The panel reads the index again when sources change; the library follows it.
         self.views.library.set_index(self.views.fonts.index());
+        self.views.library.documents.quitting = self.tray.quits();
+        let Views { fonts: online, library } = &mut self.views;
+        library.follow_documents(ui.ctx(), &mut ForDocuments { fonts: online, host: &self.host });
         self.menus.frame(ui, &self.language);
         let settings = &self.settings;
         let menus = &self.menus;

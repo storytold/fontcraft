@@ -264,6 +264,9 @@ pub enum LibraryCommand {
     /// Ask for font files and copy them into the standard folder.
     #[command(label = "Import Fonts…", icon = "import")]
     ImportFonts,
+    /// Ask for documents and offer to activate the fonts they use.
+    #[command(label = "Activate Fonts of a Document…", icon = "file")]
+    ActivateDocumentFonts,
     // Task f-caches.
     /// Open the dialog that moves other apps' font caches to the Trash.
     #[command(label = "Clean Font Caches…", icon = "trash")]
@@ -864,6 +867,7 @@ impl Library {
                 }
             }
             LibraryCommand::ImportFonts => self.ask(Action::PickImport),
+            LibraryCommand::ActivateDocumentFonts => self.ask(Action::PickDocuments),
             LibraryCommand::CleanFontCaches => self.ask(Action::CleanCaches),
             LibraryCommand::UndoTrash => self.ask(Action::UndoTrash),
             LibraryCommand::PrintSpecimen | LibraryCommand::PrintGlyphs | LibraryCommand::PrintSheet => {

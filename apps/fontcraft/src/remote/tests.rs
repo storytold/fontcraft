@@ -1270,3 +1270,77 @@ fn a_host_s_search_field_searches_the_catalogue_in_place_of_the_panel_s_own() {
     assert!(!found.is_empty() && found.len() < all.len(), "the host's text searches the catalogue: {found:?} of {all:?}");
     assert!(rig.fx.by_label("Search").is_none(), "the panel leaves its own field out");
 }
+
+/// Installs for a document run while the panel doesn't show, reach every app though new fonts stay in the Craft apps,
+/// and what fails is handed on once.
+#[test]
+fn a_documents_fonts_install_for_every_app_while_the_panel_is_not_shown() {
+    use crate::library::documents::{Downloads, NotDownloaded, Reason, Wanted};
+    let rig = setup("for-document");
+    let ctx = rig.fx.ctx().clone();
+    let mut panel = rig.panel.borrow_mut();
+    let wanted = |family: &str| [Wanted { source: panel_source(), family: family.to_owned() }];
+    rig.store.allow_downloads(false).unwrap();
+    assert_eq!(panel.downloads_for_documents(), Downloads::Off);
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
+    assert!(!rig.store.calls().iter().any(|call| matches!(call, Call::Install(_))), "downloads are off");
+    assert_eq!(panel.take_document_failures(), [NotDownloaded { family: "Hack".into(), reason: Reason::Off }]);
+
+    rig.store.allow_downloads(true).unwrap();
+    rig.store.set_craft_apps_only(true).unwrap();
+    assert_eq!(panel.downloads_for_documents(), Downloads::CraftApps);
+    rig.store.fail_next("no connection");
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
+    let failed = |panel: &mut FontsPanel| {
+        let started = std::time::Instant::now();
+        while panel.documents_wait() && started.elapsed() < HANG {
+            let failed = panel.take_document_failures();
+            if !failed.is_empty() {
+                return failed;
+            }
+            std::thread::yield_now();
+        }
+        assert!(!panel.documents_wait(), "the install ended");
+        panel.take_document_failures()
+    };
+    assert_eq!(failed(&mut panel), [NotDownloaded { family: "Hack".into(), reason: Reason::Failed("no connection".into()) }]);
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
+    assert_eq!(failed(&mut panel), []);
+    assert!(rig.store.calls().contains(&Call::MakeAvailable("Hack".into())));
+
+    // Ubuntu is installed on the system: it can't be replaced.
+    panel.install_for_document(&ctx, None, &wanted("Ubuntu"));
+    assert_eq!(failed(&mut panel), [NotDownloaded { family: "Ubuntu".into(), reason: Reason::InTheWay }]);
+
+    // The index may lose a family while the user is asked.
+    panel.install_for_document(&ctx, None, &wanted("Gone Sans"));
+    assert_eq!(failed(&mut panel), [NotDownloaded { family: "Gone Sans".into(), reason: Reason::Unlisted }]);
+}
+
+/// Another job of the family, such as its preview, doesn't stand in for the install, nor does its end count as the
+/// install's.
+#[test]
+fn a_documents_font_installs_after_a_job_the_family_already_has() {
+    use crate::library::documents::Wanted;
+    let deferred = Arc::new(Deferred::default());
+    let rig = setup("for-document-queue");
+    let host = host_with(Arc::new(MemorySections::default()), deferred.clone());
+    let ctx = rig.fx.ctx().clone();
+    let mut panel = rig.panel.borrow_mut();
+    panel.set_downloads_allowed(true).unwrap();
+    let hack = index().families().iter().position(|family| family.family == "Hack").unwrap();
+    panel.ask_unchecked(Some(&host), crate::remote::app::Pending::Preview(hack));
+    let wanted = [Wanted { source: panel_source(), family: "Hack".to_owned() }];
+    panel.install_for_document(&ctx, Some(&host), &wanted);
+    let jobs = std::mem::take(&mut *deferred.0.lock().unwrap_or_else(PoisonError::into_inner));
+    jobs.into_iter().for_each(|(_, job)| job());
+    panel.take_document_failures();
+    assert!(!panel.documents_wait());
+    for call in [Call::Download("Hack".into()), Call::MakeAvailable("Hack".into())] {
+        assert!(rig.store.calls().contains(&call), "{call:?} is not in {:?}", rig.store.calls());
+    }
+}
+
+fn panel_source() -> String {
+    index().families()[0].source.clone()
+}

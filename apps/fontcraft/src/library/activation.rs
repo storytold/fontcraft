@@ -278,6 +278,11 @@ impl InstalledFonts {
         self.catalog.is_ready()
     }
 
+    /// The catalog, whose last scan lists the files activation put in place too.
+    pub(super) fn catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
     /// When the catalog's first scan was asked for.
     pub fn since(&self) -> Instant {
         self.since

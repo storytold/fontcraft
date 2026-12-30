@@ -34,6 +34,7 @@ use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SearchProbl
 use super::activation::{Change, Target};
 use super::cards::{self, Card, CutNames, MarkSpots, Shape};
 use super::commands::LibraryCommand;
+use super::documents::is_document;
 use super::marks_ui::{self, FamilyMarks, Request};
 use super::{Action, DraggedFaces, Library, Place, Problem, Why};
 use crate::fonts::FontsView;
@@ -45,7 +46,12 @@ use crate::words::LibraryWords;
 pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
     // Positional, so a collection or tag in the sidebar takes the files dropped on it.
-    DropVeil::new(words.drop_folders.clone()).positional().show_with_files(ui, |ui, dropped| {
+    let documents = ui.input(|input| {
+        let mut files = input.raw.hovered_files.iter().map(|file| file.path.as_deref());
+        !input.raw.hovered_files.is_empty() && files.all(|path| path.is_some_and(is_document))
+    });
+    let label = if documents { &words.document_fonts_drop } else { &words.drop_folders };
+    DropVeil::new(label.clone()).positional().show_with_files(ui, |ui, dropped| {
         if let Some(dropped) = dropped {
             let paths: Vec<_> = dropped.files.iter().filter_map(|file| file.path.clone()).collect();
             if !paths.is_empty() {
@@ -129,6 +135,7 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     super::export::notices(ui, library, words);
     search_notice(ui, library, words);
     super::import::notice(ui, library);
+    super::documents_ui::notices(ui, library, words);
     super::trash::notices(ui, library, words);
     super::print::notices(ui, library, words);
     if library.marks().read_only().is_some() {

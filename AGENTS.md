@@ -96,7 +96,8 @@ apps/fontcraft             package fontcraft, binary fontcraft
                            Show in Folder (reveal.rs), CSS and
                            collection export (export.rs), Move to Trash (trash.rs, its record
                            for Undo in trash/record.rs), copies of a font in several files
-                           (copies.rs), Import Fonts (import.rs)
+                           (copies.rs), Import Fonts (import.rs), the fonts of a document
+                           (documents.rs, its question and notices in documents_ui.rs)
   src/scrolls.rs           scrolling areas whose content keeps clear of the always-shown scroll bar
   src/look.rs              SuiteLook: the suite's theme selection as the runtime's root values
   src/menus.rs             the menu bar: craft-menu's model over the commands, native on macOS
@@ -114,6 +115,8 @@ crates/library             craft-font-library: the user's font library, no UI; W
                            files unpacked as they are read (webfont.rs)
 crates/activation          craft-font-activation: making library fonts active, no UI; web fonts
                            activated as the plain fonts they hold (unpacked.rs)
+crates/documents           craft-font-documents: the font names in a document (read.rs), over craft-libs'
+                           format readers, in a second process (child.rs, process.rs), no UI
 crates/os-macos            craft-font-os-macos-shim: the CoreText calls, the move to the Trash, and the
                            icons in the menu bar and the Dock (menu_bar.rs)
 ```

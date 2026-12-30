@@ -56,7 +56,10 @@ craft = { workspace = true, features = [
 # `clipboard`, egui keeps a copied text in the window and nothing else can paste it.
 eframe = { workspace = true, features = ["accesskit", "clipboard"] }
 env_logger = { workspace = true }
+# The memory limit of the process that reads documents (MIT or Apache-2.0).
+cap = "0.1.2"
 craft-font-activation = { path = "../../crates/activation" }
+craft-font-documents = { path = "../../crates/documents" }
 craft-font-library = { path = "../../crates/library" }
 log = { workspace = true }
 serde = { workspace = true }
@@ -95,8 +98,10 @@ tray-icon = { version = "0.26", default-features = false }
 winreg = "0.56"
 
 [dev-dependencies]
+# PDFs of packed object streams (MIT or Apache-2.0).
+flate2 = "1"
 # The headless window of the flow test, and WOFF2 files made for it.
-craft = { workspace = true, features = ["screen-testing", "font-subset", "pdf-read"] }
+craft = { workspace = true, features = ["screen-testing", "font-subset", "pdf-read", "zip"] }
 epaint_default_fonts = "0.37"
 
 [build-dependencies]

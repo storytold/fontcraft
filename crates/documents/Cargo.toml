@@ -1,0 +1,38 @@
+[package]
+name = "craft-font-documents"
+description = "The fonts a document names, read from its file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+craft = { workspace = true, default-features = false, features = [
+    # The formats' readers. Each reads untrusted bytes within limits.
+    "affinity",
+    "cdr",
+    "cfb",
+    "codepage",
+    "doc-binary",
+    "docx",
+    "pdf-read",
+    "psd",
+    "rtf",
+    "wordmodel",
+    "xls",
+    "xml",
+    "zip",
+] }
+# InDesign documents, at the revision craft-libs names: its own wrapper also reads the previews.
+indd = { git = "https://github.com/storytold/indd-utils", rev = "7f3060e5bce78d21ea70e0d5eacb96edce15dfbe" }
+log = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+# Writers of synthetic files for the tests.
+craft = { workspace = true, default-features = false, features = ["affinity-synth", "cdr-synth", "xls-test-support"] }

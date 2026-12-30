@@ -1,7 +1,7 @@
 //! The panel's model, what the host calls, and the view: the tabs and search across the top, the filters at the
 //! reading start, the family cards, the details sheet and the download consent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,6 +30,7 @@ use craft_font_library::coverage::text_chars;
 use craft_font_library::style_names::{Named, spelled_out_in_family};
 use craft_font_library::{Coverage, FacetCounts};
 
+use crate::library::documents::{Downloads, NotDownloaded, Reason, Wanted, places};
 use crate::library::faces::Missing;
 use crate::library::samples::{self, Pick};
 use crate::prefs::{Filters, LibraryView};
@@ -396,6 +397,9 @@ pub struct FontsPanel {
     window_active: bool,
     /// The download consent as last read.
     consent: Option<bool>,
+    /// The installs running for documents, by their jobs' numbers, and those that failed.
+    for_documents: HashSet<u64>,
+    document_failures: Vec<NotDownloaded>,
 }
 
 /// A family's key in the panel's state: families of the same name can come from two sources.
@@ -508,6 +512,8 @@ impl FontsPanel {
             not_copied: HashMap::new(),
             window_active: true,
             consent: None,
+            for_documents: HashSet::new(),
+            document_failures: Vec::new(),
         }
     }
 
@@ -788,6 +794,14 @@ impl FontsPanel {
     fn poll_jobs(&mut self) {
         for (job, result) in self.jobs.poll() {
             let key = family_key(&job.source, &job.family);
+            if self.for_documents.remove(&job.id) {
+                let reason = match &result {
+                    Err(e) | Ok(Finished::Installed(Some(Err(e)))) => Some(Reason::Failed(e.0.clone())),
+                    Ok(Finished::Installed(Some(Ok(MadeAvailable::Refused(_))))) => Some(Reason::InTheWay),
+                    _ => None,
+                };
+                self.document_failures.extend(reason.map(|reason| NotDownloaded { family: job.family.clone(), reason }));
+            }
             match result {
                 Ok(Finished::Installed(copied)) => {
                     self.failed.remove(&key);
@@ -1047,17 +1061,95 @@ impl FontsPanel {
         }
     }
 
-    fn download(&mut self, host: Option<&Arc<Host>>, pending: Pending) {
+    /// What an install for a document can do, as the store's settings are now: another Craft app may have changed them.
+    pub fn downloads_for_documents(&self) -> Downloads {
+        if !self.installer.downloads_allowed() {
+            Downloads::Off
+        } else if !self.installer.available_to_all_supported() {
+            Downloads::Unsupported
+        } else if self.installer.craft_apps_only() {
+            Downloads::CraftApps
+        } else {
+            Downloads::AllApps
+        }
+    }
+
+    /// Installs `wanted` of the index for a document, with no question of the panel's: the caller has the user's
+    /// yes. They go in the OS user font folder whatever the panel's setting says, as the document's app needs them.
+    /// What fails is in [`FontsPanel::take_document_failures`].
+    pub fn install_for_document(&mut self, ctx: &Context, host: Option<&Arc<Host>>, wanted: &[Wanted]) {
+        self.consent = None;
+        let refused = |wanted: &[Wanted], reason: Reason| {
+            let refuse = |want: &Wanted| NotDownloaded { family: want.family.clone(), reason: reason.clone() };
+            wanted.iter().map(refuse).collect::<Vec<_>>()
+        };
         if !self.downloads_allowed() {
+            self.document_failures.extend(refused(wanted, Reason::Off));
             return;
         }
-        let Ok(c) = &self.catalogue else { return };
+        let Some(index) = self.index() else {
+            self.document_failures.extend(refused(wanted, Reason::Unlisted));
+            return;
+        };
+        let ctx = ctx.clone();
+        self.jobs.wake_with(|| Wake::new(move || ctx.request_repaint()));
+        self.refresh_installed();
+        let share = Some(true);
+        let listed = places(&index, wanted);
+        let gone: Vec<Wanted> = wanted.iter().filter(|want| !listed.values().any(|have| have == *want)).cloned().collect();
+        self.document_failures.extend(refused(&gone, Reason::Unlisted));
+        for (at, want) in listed {
+            let pending = Pending::Install(at, share);
+            // Jobs run in turn, so one that does something else with the family is no reason to leave this one out.
+            let same = self.jobs.unfinished().find(|job| {
+                let whole = job.kind == Kind::Install && job.file.is_none() && job.share == share;
+                whole && job.source == want.source && job.family == want.family
+            });
+            if let Some(job) = same {
+                self.for_documents.insert(job.id);
+                continue;
+            }
+            if self.clash(&pending).is_some() {
+                self.document_failures.push(NotDownloaded { family: want.family, reason: Reason::InTheWay });
+                continue;
+            }
+            if let Some(id) = self.download(host, pending) {
+                self.for_documents.insert(id);
+                continue;
+            }
+            // Another Craft app may turn downloads off between two of them.
+            let reason = if self.downloads_allowed() { Reason::Unlisted } else { Reason::Off };
+            self.document_failures.push(NotDownloaded { family: want.family, reason });
+        }
+    }
+
+    /// Whether installs for documents still run.
+    #[cfg(test)]
+    pub(crate) fn documents_wait(&self) -> bool {
+        !self.for_documents.is_empty()
+    }
+
+    /// The installs for documents that failed since the last call. It takes in finished jobs, so they end while
+    /// the panel doesn't show.
+    pub fn take_document_failures(&mut self) -> Vec<NotDownloaded> {
+        if !self.for_documents.is_empty() {
+            self.poll_jobs();
+        }
+        std::mem::take(&mut self.document_failures)
+    }
+
+    /// Starts `pending` and returns its job's number, or `None` when it can't start.
+    fn download(&mut self, host: Option<&Arc<Host>>, pending: Pending) -> Option<u64> {
+        if !self.downloads_allowed() {
+            return None;
+        }
+        let Ok(c) = &self.catalogue else { return None };
         let index = Arc::clone(&c.index);
         if let Some(f) = index.families().get(pending.family()) {
             self.failed.remove(&family_key(&f.source, &f.family));
         }
         let request = pending.request(index);
-        self.jobs.start(host, Arc::clone(&self.installer), Arc::clone(&self.catalog), request);
+        self.jobs.start(host, Arc::clone(&self.installer), Arc::clone(&self.catalog), request)
     }
 
     /// Removes store files: a whole family, or the files of some of its styles.
