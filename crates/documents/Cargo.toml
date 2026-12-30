@@ -1,6 +1,6 @@
 [package]
 name = "craft-font-documents"
-description = "The fonts a document names, read from its file, and the documents other apps open"
+description = "The fonts a document names, read from its file"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,7 +19,6 @@ craft = { workspace = true, default-features = false, features = [
     "codepage",
     "doc-binary",
     "docx",
-    "indd",
     "pdf-read",
     "psd",
     "rtf",
@@ -28,13 +27,11 @@ craft = { workspace = true, default-features = false, features = [
     "xml",
     "zip",
 ] }
+# InDesign documents, at the revision craft-libs names: its own wrapper also reads the previews.
+indd = { git = "https://github.com/storytold/indd-utils", rev = "7f3060e5bce78d21ea70e0d5eacb96edce15dfbe" }
 log = { workspace = true }
-# The programs that start with a document (MIT; the version craft-platform pins).
-sysinfo = { version = "=0.39.6", default-features = false, features = ["system", "user"] }
-
-# Whether Windows keeps its list of recent files.
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+postcard = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 # Writers of synthetic files for the tests.

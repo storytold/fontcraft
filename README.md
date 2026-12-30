@@ -165,22 +165,21 @@ The font is activated only if you choose "Activate anyway". When its own PostScr
 different font that comes with the system, the app never activates it. A folder that is not connected
 keeps its active fonts waiting, and the library says so.
 
-### Fonts of the documents you open
+### Fonts of a document
 
-FontCraft can activate the fonts a document needs when you open it in another app. Turn on "Activate
-fonts when a document needs them" in Settings › Activation; it is off at first. While FontCraft runs it
-then lists the document's fonts that aren't active, those in your library apart from those it can
-download, and asks. "Ask before activating" turns the question off. Fonts activated this way stay
-active like any other. Some apps show them only once you open the document again.
+FontCraft can activate the fonts a document needs. Choose File › Activate Fonts of a Document…, or drop
+the document on the window. FontCraft lists the document's fonts that aren't active, those in your
+library apart from those it can download, and activates or downloads them once you agree. Fonts
+activated this way stay active like any other. Some apps show them only once you open the document
+again. FontCraft asks about each font of a document once until you close it; "Ask Again" asks anew.
 
 It reads the font names of Word, Excel, PowerPoint, OpenDocument, RTF, PDF (fonts that aren't
 embedded), SVG, Photoshop, InDesign, IDML and Affinity files, CorelDRAW files of versions 7 to 15, and
-Illustrator files that list their fonts. Settings says when a document could not be read.
+Illustrator files that list their fonts. Most of them may be up to 256 MB large. A file that is only in
+the cloud isn't read, so that it isn't downloaded.
 
-- **Windows**: FontCraft follows the list of recently opened files, and programs started with a
-  document. With "Show recently opened items" off in Windows, only the second works.
-- **Linux**: the same, with the desktop's list of recent files. Not in a Flatpak.
-- **macOS**: not available.
+Each document is read on this computer by a second FontCraft process, which ends after 15 seconds or
+when it needs more than 1 GB of memory, so a damaged document can't take the app down with it.
 
 To deactivate everything without opening the app, for example in an uninstaller, run
 `fontcraft --deactivate-all`.

@@ -190,6 +190,31 @@ fn a_slide_s_text_calls_for_its_own_theme_s_fonts_only() {
     assert_eq!(names("a.pptx", &package(&parts)), ["Chinese 1"]);
 }
 
+/// `count` slides of one layout, whose theme has "Theme Face" for its text and `heading` for its
+/// headings.
+pub fn slides_of_one_theme(count: usize, heading: &str) -> Vec<u8> {
+    let theme = format!(
+        r#"<theme><themeElements><fontScheme><majorFont><latin typeface="{heading}"/></majorFont><minorFont><latin typeface="Theme Face"/></minorFont></fontScheme></themeElements></theme>"#
+    );
+    let slides: Vec<String> = (1..=count).map(|n| format!("slides/slide{n}.xml")).collect();
+    let shown: Vec<(&str, &str)> = slides.iter().map(|slide| ("slide", slide.as_str())).collect();
+    let mut parts = vec![
+        ("ppt/presentation.xml".to_owned(), "<p/>".to_owned()),
+        ("ppt/_rels/presentation.xml.rels".to_owned(), relations(&shown)),
+        ("ppt/slideLayouts/slideLayout1.xml".to_owned(), "<p/>".to_owned()),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_owned(), relations(&[("slideMaster", "../slideMasters/slideMaster1.xml")])),
+        ("ppt/slideMasters/slideMaster1.xml".to_owned(), "<p/>".to_owned()),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(), relations(&[("theme", "../theme/theme1.xml")])),
+        ("ppt/theme/theme1.xml".to_owned(), theme),
+    ];
+    for n in 1..=count {
+        parts.push((format!("ppt/slides/slide{n}.xml"), "<p/>".to_owned()));
+        parts.push((format!("ppt/slides/_rels/slide{n}.xml.rels"), relations(&[("slideLayout", "../slideLayouts/slideLayout1.xml")])));
+    }
+    let parts: Vec<(&str, &str)> = parts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    package(&parts)
+}
+
 /// A record of [MS-PPT] 2.3.1.
 fn record(version: u16, kind: u16, data: &[u8]) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();

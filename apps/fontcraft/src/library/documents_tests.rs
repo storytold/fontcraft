@@ -1,41 +1,48 @@
-//! Documents opened in other apps, over a library of Hack and Ubuntu and the online index of the
-//! panel's tests (Amiri, Hack, Noto Sans JP, Ubuntu). Openings come from a list in place of the
-//! system, and downloads are recorded, not made.
+//! Documents picked or dropped on the window, over a library of Hack and Ubuntu and the online
+//! index of the panel's tests (Amiri, Hack, Noto Sans JP, Ubuntu). Their fonts come from a list in
+//! place of the second process, and downloads are recorded, not made.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use craft::egui::{Context, Key, Modifiers};
-use craft::settings::SharedSettings;
 use craft::ui::runtime::frame;
 use craft::ui::testing::Fixture;
-use craft_font_activation::{FaceState, Fake};
-use craft_font_documents::{NeededFont, Opened, Unread};
+use craft_font_activation::{FaceState, Fake, OsError};
+use craft_font_documents::{NeededFont, Unread};
 
-use super::Library;
-use super::documents::{DocumentStore, Downloads, NotDownloaded, Openings, Reason, Wanted};
-use super::flow_tests::{Shared, TempFolder, on_screen, open_library_with, open_over_installed, seen, settings, settle_library_until, temp_folder};
-use crate::prefs::{DocumentFonts, Prefs};
+use super::documents::{DocumentReading, DocumentStore, Downloads, NotDownloaded, Reason, Wanted};
+use super::flow_tests::{Shared, TempFolder, on_screen, open_library, open_over_installed, seen, settle_library_until, temp_folder};
+use super::{Action, Library};
 
 const TITLE: &str = "Activate Fonts for a Document?";
 
-type Queue = Rc<RefCell<VecDeque<Opened>>>;
+type Fonts = Result<Vec<NeededFont>, Unread>;
 
-struct Listed(Queue);
+/// The documents being read, oldest first. One without an answer is still read.
+type Desk = Rc<RefCell<Vec<(PathBuf, Option<Fonts>)>>>;
 
-impl Openings for Listed {
-    fn next_opened(&self) -> Option<Opened> {
-        self.0.borrow_mut().pop_front()
+struct Listed(Desk, PathBuf);
+
+impl DocumentReading for Listed {
+    fn poll(&self) -> Option<Fonts> {
+        self.0.borrow().iter().find(|(path, _)| *path == self.1)?.1.clone()
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.0.borrow_mut().retain(|(path, _)| *path != self.1);
     }
 }
 
 #[derive(Default)]
 struct Store {
     downloads: Downloads,
-    /// The families installed, and whether for every app.
-    installed: Vec<(String, bool)>,
+    /// The families installed.
+    installed: Vec<String>,
     failed: Vec<NotDownloaded>,
 }
 
@@ -44,8 +51,8 @@ impl DocumentStore for Store {
         self.downloads
     }
 
-    fn install(&mut self, _: &Context, wanted: Vec<Wanted>, for_all: bool) {
-        self.installed.extend(wanted.into_iter().map(|want| (want.family, for_all)));
+    fn install(&mut self, _: &Context, wanted: Vec<Wanted>) {
+        self.installed.extend(wanted.into_iter().map(|want| want.family));
     }
 
     fn take_failed(&mut self) -> Vec<NotDownloaded> {
@@ -56,34 +63,35 @@ impl DocumentStore for Store {
 struct Rig {
     fx: Fixture,
     shared: Shared,
-    prefs: SharedSettings<Prefs>,
-    openings: Queue,
-    /// How many times watching began.
-    watched: Rc<RefCell<usize>>,
+    desk: Desk,
     store: Store,
-    _folders: [TempFolder; 2],
+    fake: Arc<Fake>,
+    folders: [TempFolder; 2],
 }
 
 impl Rig {
-    fn new(name: &str, mode: DocumentFonts, downloads: Downloads) -> Rig {
+    fn new(name: &str, downloads: Downloads) -> Rig {
         let folders = [temp_folder(name), temp_folder(&format!("{name}-ledger"))];
-        let prefs = settings();
-        prefs.lock().update(|prefs| prefs.activation.document_fonts = mode);
-        let (mut fx, shared) = open_library_with(&folders[0], &folders[1], &Arc::new(Fake::default()), Vec::new(), prefs.clone());
-        let (openings, watched) = (Queue::default(), Rc::new(RefCell::new(0)));
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared) = open_library(&folders[0], &folders[1], &fake);
+        let desk = Desk::default();
         if let Some(library) = shared.borrow_mut().as_mut() {
             library.set_index(Some(Arc::new(crate::remote::tests::index())));
-            let (queue, count) = (Rc::clone(&openings), Rc::clone(&watched));
-            library.documents.set_start(Box::new(move |_| {
-                *count.borrow_mut() += 1;
-                Some(Box::new(Listed(Rc::clone(&queue))))
+            let begun = Rc::clone(&desk);
+            library.documents.set_read(Box::new(move |_, path| {
+                begun.borrow_mut().push((path.clone(), None));
+                Box::new(Listed(Rc::clone(&begun), path))
             }));
         }
         settle_library_until(&mut fx, &shared, Library::knows_installed);
-        Rig { fx, shared, prefs, openings, watched, store: Store { downloads, ..Store::default() }, _folders: folders }
+        Rig { fx, shared, desk, store: Store { downloads, ..Store::default() }, fake, folders }
     }
 
-    /// What the app does before each frame, then the frame.
+    fn library<T>(&self, with: impl FnOnce(&mut Library) -> T) -> T {
+        with(self.shared.borrow_mut().as_mut().expect("open"))
+    }
+
+    /// What the app does in each frame.
     fn pass(&mut self) {
         if let Some(library) = self.shared.borrow_mut().as_mut() {
             library.follow_documents(self.fx.ctx(), &mut self.store);
@@ -91,10 +99,32 @@ impl Rig {
         self.fx.settle();
     }
 
-    fn open(&mut self, file: &str, fonts: Result<Vec<NeededFont>, Unread>) {
-        self.openings.borrow_mut().push_back(Opened { path: std::env::temp_dir().join(file), fonts });
+    /// Drops `files` on the window.
+    fn drop(&mut self, files: &[&str]) {
+        let paths = files.iter().map(|file| std::env::temp_dir().join(file)).collect();
+        self.library(|library| library.ask(Action::Import { paths, mark: None }));
         self.pass();
+    }
+
+    /// The document being read, by its file name.
+    fn reading(&self) -> Vec<String> {
+        let name = |path: &Path| path.file_name().expect("a name").to_string_lossy().into_owned();
+        self.desk.borrow().iter().map(|(path, _)| name(path)).collect()
+    }
+
+    /// Ends the reading of the document at hand with `fonts`, and waits until they are matched.
+    fn answer(&mut self, fonts: Fonts) {
+        self.desk.borrow_mut().last_mut().expect("a document is read").1 = Some(fonts);
+        let path = self.library(|library| library.documents.current.as_ref().map(|current| current.path.clone()));
+        let done = move |library: &Library| library.documents.current.as_ref().map(|current| &current.path) != path.as_ref();
         self.pass();
+        settle_library_until(&mut self.fx, &self.shared, done);
+        self.pass();
+    }
+
+    fn open(&mut self, file: &str, fonts: Fonts) {
+        self.drop(&[file]);
+        self.answer(fonts);
     }
 
     fn key(&mut self, key: Key) {
@@ -102,19 +132,30 @@ impl Rig {
         self.pass();
     }
 
+    fn click(&mut self, name: &str) {
+        let found = self.fx.by_label(name).unwrap_or_else(|| panic!("{name} is on screen: {:?}", seen(&self.fx)));
+        self.fx.click(&found).settle();
+        self.pass();
+    }
+
     fn asked(&self) -> bool {
         on_screen(&self.fx, TITLE)
+    }
+
+    #[track_caller]
+    fn says(&self, text: &str) {
+        assert!(on_screen(&self.fx, text), "{text}: {:?}", seen(&self.fx));
     }
 
     /// The families with an active font, once activation is done with what it was asked for.
     fn active(&mut self) -> Vec<String> {
         let settled = |library: &Library| library.snapshot.faces.iter().all(|face| *library.activation.state().face(face.id) != FaceState::Pending);
         settle_library_until(&mut self.fx, &self.shared, settled);
-        let held = self.shared.borrow();
-        let library = held.as_ref().expect("open");
-        let on = |id| matches!(library.activation.state().face(id), FaceState::Active);
-        let families = library.snapshot.families.iter();
-        families.filter(|family| library.snapshot.faces_of(family).iter().any(|face| on(face.id))).map(|family| family.name.to_string()).collect()
+        self.library(|library| {
+            let on = |id| matches!(library.activation.state().face(id), FaceState::Active);
+            let families = library.snapshot.families.iter();
+            families.filter(|family| library.snapshot.faces_of(family).iter().any(|face| on(face.id))).map(|family| family.name.to_string()).collect()
+        })
     }
 }
 
@@ -127,30 +168,8 @@ fn exact(postscript: &str, family: &str) -> NeededFont {
 }
 
 #[test]
-fn documents_are_watched_only_while_the_setting_is_on() {
-    let mut rig = Rig::new("docs-off", DocumentFonts::Off, Downloads::AllApps);
-    rig.open("a.docx", Ok(vec![font("Hack")]));
-    assert_eq!(*rig.watched.borrow(), 0, "nothing is watched while the setting is off");
-    assert!(!rig.asked());
-
-    rig.prefs.lock().update(|prefs| prefs.activation.document_fonts = DocumentFonts::Ask);
-    rig.pass();
-    rig.pass();
-    assert_eq!(*rig.watched.borrow(), 1, "watching begins once");
-    let watching = Rc::strong_count(&rig.openings);
-    assert!(rig.asked(), "the dialog asks: {:?}", seen(&rig.fx));
-
-    rig.key(Key::Escape);
-    rig.prefs.lock().update(|prefs| prefs.activation.document_fonts = DocumentFonts::Off);
-    rig.pass();
-    assert!(Rc::strong_count(&rig.openings) < watching, "turning it off ends the watching");
-    rig.open("b.docx", Ok(vec![font("Ubuntu")]));
-    assert!(!rig.asked());
-}
-
-#[test]
 fn the_dialog_lists_library_and_online_fonts_apart_and_enter_activates_and_downloads() {
-    let mut rig = Rig::new("docs-ask", DocumentFonts::Ask, Downloads::CraftApps);
+    let mut rig = Rig::new("docs-ask", Downloads::AllApps);
     rig.open("a.docx", Ok(vec![font("Hack"), font("Noto Sans JP"), font("Nowhere Sans")]));
     let under = |rig: &Rig, heading: &str| {
         let texts = rig.fx.texts();
@@ -174,51 +193,134 @@ fn the_dialog_lists_library_and_online_fonts_apart_and_enter_activates_and_downl
     rig.key(Key::Enter);
     assert!(!rig.asked());
     assert_eq!(rig.active(), ["Hack"]);
-    assert_eq!(rig.store.installed, [("Noto Sans JP".to_owned(), true)], "a font kept in the Craft apps would not help the document's app");
+    assert_eq!(rig.store.installed, ["Noto Sans JP"]);
 }
 
 #[test]
 fn downloads_can_be_left_out_of_the_answer() {
-    let mut rig = Rig::new("docs-untick", DocumentFonts::Ask, Downloads::AllApps);
+    let mut rig = Rig::new("docs-untick", Downloads::AllApps);
     rig.open("a.docx", Ok(vec![font("Hack"), font("Noto Sans JP")]));
-    let tick = rig.fx.by_label("Download these fonts for all apps").expect("the choice");
-    rig.fx.click(&tick).settle();
-    let yes = rig.fx.by_label("Activate").expect("the button says what is left to do");
-    rig.fx.click(&yes).settle();
-    rig.pass();
+    rig.click("Download these fonts for all apps");
+    rig.click("Activate");
     assert_eq!(rig.active(), ["Hack"]);
     assert!(rig.store.installed.is_empty());
 }
 
 #[test]
-fn a_document_answered_with_no_changes_nothing_and_is_not_asked_about_again() {
-    let mut rig = Rig::new("docs-no", DocumentFonts::Ask, Downloads::AllApps);
-    rig.open("a.docx", Ok(vec![font("Hack"), font("Noto Sans JP")]));
-    assert!(rig.asked());
-    rig.key(Key::Escape);
-    assert!(rig.active().is_empty());
-    assert!(rig.store.installed.is_empty());
-    rig.open("a.docx", Ok(vec![font("Hack")]));
+fn a_user_who_keeps_new_fonts_in_the_craft_apps_has_to_choose_the_download() {
+    let mut rig = Rig::new("docs-craft-only", Downloads::CraftApps);
+    rig.open("a.docx", Ok(vec![font("Noto Sans JP")]));
+    rig.click("Download these fonts for all apps");
+    rig.click("Download");
+    assert_eq!(rig.store.installed, ["Noto Sans JP"]);
+    rig.open("b.docx", Ok(vec![font("Amiri")]));
+    rig.key(Key::Enter);
+    assert_eq!(rig.store.installed, ["Noto Sans JP"], "Enter alone downloads nothing");
+}
+
+/// A yes to some fonts answers about all of them, and so does one whose download then fails.
+#[test]
+fn a_document_is_asked_about_again_only_for_a_font_not_answered_about() {
+    let mut rig = Rig::new("docs-again", Downloads::AllApps);
+    let mut needed = vec![font("Hack"), font("Noto Sans JP")];
+    rig.open("a.docx", Ok(needed.clone()));
+    rig.click("Download these fonts for all apps");
+    rig.click("Activate");
+    assert_eq!(rig.active(), ["Hack"]);
+    rig.open("a.docx", Ok(needed.clone()));
     assert!(!rig.asked(), "the same document stays answered");
-    rig.open("b.docx", Ok(vec![font("Hack")]));
-    assert!(rig.asked(), "another document is asked about");
+    rig.says("You already answered about the fonts of a.docx.");
+
+    needed.push(font("Ubuntu"));
+    rig.open("a.docx", Ok(needed.clone()));
+    assert!(rig.asked(), "a font that is new in it is asked about");
+    assert!(on_screen(&rig.fx, "Activate"), "and no download with it: {:?}", seen(&rig.fx));
+    rig.key(Key::Escape);
+    assert_eq!(rig.active(), ["Hack"]);
+
+    rig.open("b.docx", Ok(vec![font("Noto Sans JP")]));
+    rig.key(Key::Enter);
+    assert_eq!(rig.store.installed, ["Noto Sans JP"], "another document is asked about on its own");
+    rig.store.failed = vec![NotDownloaded { family: "Noto Sans JP".to_owned(), reason: Reason::Failed("no connection".to_owned()) }];
+    rig.pass();
+    rig.pass();
+    rig.says("Noto Sans JP: no connection");
+    rig.key(Key::Escape);
+    rig.open("b.docx", Ok(vec![font("Noto Sans JP")]));
+    assert!(!rig.asked(), "the failure was reported, and asks nothing");
+    rig.click("Ask Again");
+    rig.answer(Ok(vec![font("Noto Sans JP")]));
+    assert!(rig.asked(), "the user can still change the answer");
 }
 
 #[test]
-fn without_asking_fonts_are_activated_and_downloaded_at_once() {
-    let mut rig = Rig::new("docs-silent", DocumentFonts::WithoutAsking, Downloads::AllApps);
-    rig.open("a.docx", Ok(vec![exact("Ubuntu-Light", "Ubuntu"), font("Noto Sans JP")]));
-    assert!(!rig.asked());
-    assert_eq!(rig.active(), ["Ubuntu"]);
-    assert_eq!(rig.store.installed, [("Noto Sans JP".to_owned(), false)]);
-
-    rig.store.downloads = Downloads::CraftApps;
-    rig.open("b.docx", Ok(vec![font("Amiri")]));
-    assert_eq!(rig.store.installed.len(), 1, "with new fonts kept in the Craft apps nothing is downloaded unasked");
+fn documents_are_read_one_at_a_time_and_a_stop_ends_the_reading() {
+    let mut rig = Rig::new("docs-queue", Downloads::AllApps);
+    rig.drop(&["a.docx", "b.pdf", "c.indd"]);
+    assert_eq!(rig.reading(), ["a.docx"]);
+    assert!(rig.library(|library| library.working()), "an update waits for the reading");
+    rig.answer(Ok(vec![font("Hack")]));
+    assert!(rig.asked());
+    assert!(rig.reading().is_empty(), "the next one waits for the answer, which may change what it needs");
+    rig.key(Key::Enter);
+    assert_eq!(rig.reading(), ["b.pdf"]);
+    std::thread::sleep(super::documents_ui::QUIET);
+    rig.pass();
+    rig.click("Stop");
+    assert!(rig.reading().is_empty(), "the process is ended, and the one that waited is not begun");
+    assert!(!rig.library(|library| library.working()));
 }
 
-/// An index of "Example" in some weights and an Italic, by weight alone, and of `many`, a family of one file with 51
-/// named styles.
+#[test]
+fn an_app_that_quits_asks_nothing_new() {
+    let mut rig = Rig::new("docs-quit", Downloads::AllApps);
+    rig.drop(&["a.docx"]);
+    rig.library(|library| library.documents.quitting = true);
+    rig.desk.borrow_mut()[0].1 = Some(Ok(vec![font("Hack")]));
+    for _ in 0..5 {
+        rig.pass();
+    }
+    assert!(!rig.asked());
+    rig.library(|library| library.documents.stop());
+    assert!(rig.reading().is_empty());
+}
+
+#[test]
+fn a_document_with_nothing_to_ask_about_says_why() {
+    let mut rig = Rig::new("docs-told", Downloads::Off);
+    rig.open("locked.pdf", Err(Unread::Protected));
+    rig.says("The fonts of locked.pdf aren't known: the document has a password.");
+    rig.open("plain.pdf", Ok(Vec::new()));
+    rig.says("plain.pdf needs no fonts besides those it contains.");
+    rig.open("a.docx", Ok(vec![font("Noto Sans JP"), font("Nowhere Sans")]));
+    assert!(!rig.asked(), "there is nothing to say yes to");
+    rig.says("Noto Sans JP: font downloads are turned off in Settings › Online.");
+    rig.says("Nowhere Sans: it isn't in your library or online.");
+    rig.open("b.docx", Ok(vec![font("Hack")]));
+    rig.key(Key::Enter);
+    assert_eq!(rig.active(), ["Hack"]);
+    rig.open("c.docx", Ok(vec![font("Hack")]));
+    assert!(!rig.asked());
+    rig.says("All fonts c.docx uses are active.");
+}
+
+#[test]
+fn a_document_that_waited_offers_no_download_once_downloads_are_off() {
+    let mut rig = Rig::new("docs-turned-off", Downloads::AllApps);
+    rig.drop(&["a.docx", "b.docx"]);
+    let needed = || Ok(vec![font("Hack"), font("Noto Sans JP")]);
+    rig.answer(needed());
+    rig.key(Key::Escape);
+    rig.store.downloads = Downloads::Off;
+    rig.answer(needed());
+    assert!(rig.asked(), "the second document is asked about");
+    rig.says("Font downloads are turned off in Settings › Online, so these aren't downloaded.");
+    rig.key(Key::Enter);
+    assert_eq!(rig.active(), ["Hack"]);
+    assert!(rig.store.installed.is_empty());
+}
+
+/// An index of "Example" in some weights and an Italic, by weight alone.
 fn styles_index() -> Arc<craft::font_manager::index::Index> {
     let file = |name: &str, weight: u16| {
         let (sha, folder) = ("0a".repeat(32), name.split('-').next().unwrap_or_default().to_lowercase());
@@ -232,14 +334,10 @@ fn styles_index() -> Arc<craft::font_manager::index::Index> {
             r#"{{"family":"{name}","designer":"","categories":["SERIF"],"languages":[],"scripts":[],"license":"OFL","license_path":null,"files":[{files}]}}"#
         )
     };
-    let instances: Vec<String> =
-        (0..=super::activation::ASK_ABOVE).map(|n| format!(r#"{{"name":"Style {n}","coordinates":{{"wght":400}}}}"#)).collect();
-    let many = file("Many-Regular", 400).replace(r#""instances":[]"#, &format!(r#""instances":[{}]"#, instances.join(",")));
     let italic = file("Example-Italic", 400).replace(r#""style":"normal""#, r#""style":"italic""#);
     let families = [
         family("Example", vec![file("Example-Regular", 400), file("Example-Light", 300), file("Example-ExtraLight", 200), italic]),
         family("Hack", vec![file("Hack-Heavy", 900)]),
-        family("Many", vec![many]),
     ];
     let json = format!(
         r#"{{"schema":1,"version":"1.0","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://example.com/","fallback_base_url":"https://example.org/","languages":[],"scripts":[],"families":[{}]}}"#,
@@ -249,76 +347,32 @@ fn styles_index() -> Arc<craft::font_manager::index::Index> {
 }
 
 #[test]
-fn a_download_of_very_many_styles_is_asked_about() {
-    let mut rig = Rig::new("docs-many", DocumentFonts::WithoutAsking, Downloads::AllApps);
-    if let Some(library) = rig.shared.borrow_mut().as_mut() {
-        library.set_index(Some(styles_index()));
-    }
-    rig.open("a.docx", Ok(vec![font("Many")]));
-    assert!(rig.asked());
-    assert!(rig.store.installed.is_empty());
-}
-
-#[test]
 fn a_style_online_comes_before_another_style_of_the_family_unless_that_is_in_its_way() {
-    let mut rig = Rig::new("docs-style", DocumentFonts::WithoutAsking, Downloads::AllApps);
+    let mut rig = Rig::new("docs-style", Downloads::AllApps);
     let offer = |rig: &Rig, needed: &[NeededFont]| {
         let mut held = rig.shared.borrow_mut();
         let library = held.as_mut().expect("open");
         library.set_index(Some(styles_index()));
-        let offer = library.offer_for(needed);
+        let offer = library.matcher().offer(needed);
         let online: Vec<String> = offer.online.iter().map(|font| font.wanted.family.clone()).collect();
-        (offer.library.len(), online, offer.missing)
+        let stuck: Vec<String> = offer.stuck.into_iter().map(|(name, why)| format!("{name}: {why:?}")).collect();
+        (offer.library.len(), online, stuck, offer.missing)
     };
     let heavy = [exact("Hack-Heavy", "Hack")];
-    assert_eq!(offer(&rig, &heavy), (0, vec!["Hack".to_owned()], vec![]), "the library has another style only");
-    assert_eq!(offer(&rig, &[font("Example Light")]), (0, vec!["Example".to_owned()], vec![]), "found by its weight");
+    assert_eq!(offer(&rig, &heavy), (0, vec!["Hack".to_owned()], vec![], vec![]), "the library has another style only");
+    assert_eq!(offer(&rig, &[font("Example Light")]), (0, vec!["Example".to_owned()], vec![], vec![]), "found by its weight");
     assert_eq!(offer(&rig, &[font("Example Extra Light")]).1, ["Example"]);
     assert_eq!(offer(&rig, &[font("Example Italic")]).1, ["Example"]);
-    assert_eq!(offer(&rig, &[font("Example Black")]).2, ["Example Black"]);
-    let refused = (1, vec![], vec!["Hack-Heavy".to_owned()]);
+    assert_eq!(offer(&rig, &[font("Example Black")]).3, ["Example Black"]);
+    let in_the_way = || vec!["Hack-Heavy: InTheWay".to_owned()];
+    let refused = (1, vec![], in_the_way(), vec![]);
     assert_eq!(offer(&rig, &[font("Hack"), heavy[0].clone()]), refused, "the library's style would be in its way");
     assert_eq!(offer(&rig, &[heavy[0].clone(), font("Hack")]), refused, "in either order");
 
     rig.open("a.docx", Ok(vec![font("Hack")]));
-    assert_eq!(rig.active(), ["Hack"]);
-    assert_eq!(offer(&rig, &heavy), (0, vec![], vec!["Hack-Heavy".to_owned()]), "a download would be refused");
-}
-
-#[test]
-fn a_waiting_question_offers_no_download_once_downloads_are_off() {
-    let mut rig = Rig::new("docs-turned-off", DocumentFonts::Ask, Downloads::AllApps);
-    for file in ["a.docx", "b.docx"] {
-        rig.open(file, Ok(vec![font("Hack"), font("Noto Sans JP")]));
-    }
-    rig.store.downloads = Downloads::Off;
-    rig.pass();
-    rig.key(Key::Escape);
-    rig.pass();
-    assert!(rig.asked(), "the second document is asked about");
-    assert!(on_screen(&rig.fx, "Font downloads are turned off in Settings › Online, so these aren't downloaded."), "{:?}", seen(&rig.fx));
-}
-
-#[test]
-fn with_downloads_off_online_fonts_are_named_but_never_downloaded() {
-    let mut rig = Rig::new("docs-no-net", DocumentFonts::Ask, Downloads::Off);
-    rig.open("a.docx", Ok(vec![font("Noto Sans JP")]));
-    assert!(!rig.asked(), "there is nothing to say yes to");
-    rig.open("b.docx", Ok(vec![font("Hack"), font("Noto Sans JP")]));
-    assert!(on_screen(&rig.fx, "Font downloads are turned off in Settings › Online, so these aren't downloaded."), "{:?}", seen(&rig.fx));
     rig.key(Key::Enter);
     assert_eq!(rig.active(), ["Hack"]);
-    assert!(rig.store.installed.is_empty());
-}
-
-#[test]
-fn a_document_whose_fonts_are_active_is_not_asked_about() {
-    let mut rig = Rig::new("docs-active", DocumentFonts::WithoutAsking, Downloads::AllApps);
-    rig.open("a.docx", Ok(vec![font("Hack")]));
-    assert_eq!(rig.active(), ["Hack"]);
-    rig.prefs.lock().update(|prefs| prefs.activation.document_fonts = DocumentFonts::Ask);
-    rig.open("b.docx", Ok(vec![font("Hack")]));
-    assert!(!rig.asked());
+    assert_eq!(offer(&rig, &heavy), (0, vec![], in_the_way(), vec![]), "a download would be refused");
 }
 
 #[test]
@@ -328,49 +382,23 @@ fn an_installed_font_is_there_and_a_weight_is_found_under_its_own_family_name() 
     let held = shared.borrow();
     let library = held.as_ref().expect("open");
     let installed = library.snapshot.family(&key).expect("listed").name.to_string();
-    let offer = library.offer_for(&[font(&installed), font("Ubuntu Light"), font("Ubuntu Black")]);
+    let offer = library.matcher().offer(&[font(&installed), font("Ubuntu Light"), font("Ubuntu Black")]);
     assert_eq!(offer.library.iter().map(|font| font.name.as_str()).collect::<Vec<_>>(), ["Ubuntu Light"]);
     assert_eq!(offer.missing, ["Ubuntu Black"], "a weight the library lacks is not said to be there");
 }
 
+/// Offline, damaged or refused: the library has the font, so "Not found" would be wrong.
 #[test]
-fn settings_say_which_document_could_not_be_read_and_which_downloads_failed() {
-    let mut rig = Rig::new("docs-unread", DocumentFonts::Ask, Downloads::AllApps);
-    rig.open("locked.pdf", Err(Unread::Protected));
-    assert!(!rig.asked());
-    if let Some(library) = rig.shared.borrow_mut().as_mut() {
-        library.activation_ui.settings.open_on("activation");
-    }
-    rig.pass();
-    assert!(on_screen(&rig.fx, "The fonts of locked.pdf aren't known: the document has a password."), "{:?}", seen(&rig.fx));
+fn a_library_font_that_can_t_be_activated_is_listed_with_its_reason() {
+    let mut rig = Rig::new("docs-stuck", Downloads::AllApps);
+    let index = styles_index();
+    rig.library(|library| library.set_index(Some(index)));
+    rig.fake.fail(rig.folders[0].0.join("Ubuntu-Light.ttf"), OsError::Damaged("the file's tables disagree".to_owned()));
+    rig.open("a.docx", Ok(vec![font("Ubuntu")]));
+    rig.key(Key::Enter);
+    assert!(rig.active().is_empty(), "the system refuses it");
     rig.key(Key::Escape);
-
-    rig.store.failed = vec![NotDownloaded { family: "Amiri".to_owned(), reason: Reason::Failed("no connection".to_owned()) }];
-    rig.pass();
-    rig.pass();
-    assert!(on_screen(&rig.fx, "Amiri: no connection"), "{:?}", seen(&rig.fx));
-}
-
-#[test]
-fn the_settings_switch_to_asking_to_activating_unasked_and_off() {
-    let mut rig = Rig::new("docs-settings", DocumentFonts::Off, Downloads::AllApps);
-    if let Some(library) = rig.shared.borrow_mut().as_mut() {
-        library.documents.sight = Some(craft_font_documents::Sight::Full);
-        library.activation_ui.settings.open_on("activation");
-    }
-    rig.pass();
-    let mode = |rig: &Rig| rig.prefs.lock().get().activation.document_fonts;
-    let press = |rig: &mut Rig, name: &str| {
-        let row = rig.fx.by_label(name).unwrap_or_else(|| panic!("{name} is in Settings: {:?}", seen(&rig.fx)));
-        rig.fx.click(&row).settle();
-        rig.pass();
-    };
-    press(&mut rig, "Ask before activating");
-    assert_eq!(mode(&rig), DocumentFonts::Off, "the question can't be turned off before the feature is on");
-    press(&mut rig, "Activate fonts when a document needs them");
-    assert_eq!(mode(&rig), DocumentFonts::Ask, "turning it on asks at first");
-    press(&mut rig, "Ask before activating");
-    assert_eq!(mode(&rig), DocumentFonts::WithoutAsking);
-    press(&mut rig, "Activate fonts when a document needs them");
-    assert_eq!(mode(&rig), DocumentFonts::Off);
+    rig.open("b.docx", Ok(vec![font("Ubuntu")]));
+    assert!(!rig.asked(), "it would only fail again");
+    rig.says("Ubuntu: its file is damaged.");
 }

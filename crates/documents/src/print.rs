@@ -1,8 +1,8 @@
 //! Graphics and page layout: SVG, PDF, the XMP font list of Illustrator files, IDML, and the
 //! readers craft-libs has of the design apps' own formats.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
 use std::sync::Arc;
 
 use craft::cdr::model::{Layer, Object};
@@ -10,10 +10,10 @@ use craft::pdf::syntax::object::{Dict, Name, Object as PdfObject};
 use craft::psd::engine_data::{self, Value};
 use craft::psd::source::{FileSource, Source};
 use craft::xml::{El, Options};
-use craft::{affinity as af, cdr, indd, pdf as portable, psd};
+use craft::{affinity as af, cdr, pdf as portable, psd};
 
 use crate::office::{Package, elements, package, part};
-use crate::read::{NeededFont, Unread, damaged};
+use crate::read::{Fonts, Held, Names, Unread, damaged, usable};
 
 /// The most objects of a PDF looked at.
 const MAX_OBJECTS: usize = 2_000_000;
@@ -42,7 +42,7 @@ const MAX_XMP: usize = 16 << 20;
 /// The first family of each `font-family` or `font` (SVG 2, 11.3; CSS Fonts 4, 2.1 and 2.7): the
 /// others stand in for it. Some programs write a style's PostScript name there, so the name counts
 /// as both. Fonts the file brings with `@font-face` are left out.
-pub(crate) fn svg(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn svg(bytes: &[u8]) -> Result<Fonts, Unread> {
     let mut names = BTreeSet::new();
     elements(bytes, |_, attrs| {
         for (name, value) in attrs {
@@ -77,9 +77,9 @@ pub(crate) fn svg(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
             local.extend(rule.families().pop().map(|family| (family, name)));
         }
     }
-    let needed: BTreeSet<String> =
-        names.into_iter().filter(|name| !own.contains(name)).map(|name| local.get(&name).cloned().unwrap_or(name)).collect();
-    Ok(needed.into_iter().map(|name| NeededFont { family: Some(name.clone()), postscript: Some(name) }).collect())
+    let mut needed = Names::default();
+    needed.extend(names.iter().filter(|name| !own.contains(*name)).map(|name| local.get(name).unwrap_or(name).as_str()));
+    Ok(needed.fonts(|name| (Some(name), Some(name))))
 }
 
 /// The declarations of one CSS rule, or of a `style` attribute.
@@ -201,39 +201,35 @@ fn shorthand_families(value: &str) -> Option<&str> {
 /// The first font a `src` takes from the system.
 fn local_name(source: &str) -> Option<String> {
     let at = source.to_ascii_lowercase().find("local(")? + "local(".len();
-    let name = source[at..].split(')').next()?.trim().trim_matches(['\'', '"']).trim();
-    (!name.is_empty()).then(|| name.to_owned())
+    usable(source[at..].split(')').next()?.trim().trim_matches(['\'', '"'])).map(str::to_owned)
 }
 
 fn first_family(list: &str) -> Option<String> {
     let first = list.split(',').next()?.split('!').next()?.trim();
-    let name = first.trim_matches(['\'', '"']).trim();
+    let name = usable(first.trim_matches(['\'', '"']))?;
     let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "inherit", "initial", "unset", "math", "emoji"];
-    (!name.is_empty() && !generic.contains(&name.to_ascii_lowercase().as_str()) && !name.starts_with("var(")).then(|| name.to_owned())
+    (!generic.contains(&name.to_ascii_lowercase().as_str()) && !name.starts_with("var(")).then(|| name.to_owned())
 }
 
 // ---- PDF
 
 /// The fonts the file leaves out: a font descriptor (ISO 32000-2, 9.8) without a font program. A
 /// font inside the file shows without being installed, and a viewer brings the standard 14.
-pub(crate) fn pdf(bytes: Vec<u8>) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn pdf(bytes: Vec<u8>) -> Result<Fonts, Unread> {
     let file = portable::open(Arc::new(bytes), None).map_err(|e| match e {
         portable::OpenError::Load(portable::syntax::LoadPdfError::Decryption(_)) => Unread::Protected,
         e => damaged(e),
     })?;
-    let mut names = BTreeSet::new();
+    let mut names = Names::default();
     for object in file.objects().into_iter().take(MAX_OBJECTS) {
         let PdfObject::Dict(dict) = object else { continue };
-        names.extend(missing_font(&dict));
+        names.extend(missing_font(&dict).as_deref());
     }
-    Ok(names
-        .into_iter()
-        .map(|name| match name.split_once(',') {
-            // "Family,Style" is how a TrueType font without a PostScript name is written (9.6.3).
-            Some((family, _)) => NeededFont::family(family),
-            None => NeededFont::postscript(name),
-        })
-        .collect())
+    Ok(names.fonts(|name| match name.split_once(',') {
+        // "Family,Style" is how a TrueType font without a PostScript name is written (9.6.3).
+        Some((family, _)) => (Some(family), None),
+        None => (None, Some(name)),
+    }))
 }
 
 fn missing_font(dict: &Dict<'_>) -> Option<String> {
@@ -248,14 +244,14 @@ fn missing_font(dict: &Dict<'_>) -> Option<String> {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
         _ => name,
     };
-    (!STANDARD.contains(&name)).then(|| name.to_owned())
+    usable(name).filter(|name| !STANDARD.contains(name)).map(str::to_owned)
 }
 
 // ---- Illustrator
 
 /// The fonts of the XMP Paged-Text schema (XMP Specification Part 2, 1.2.2.4 and 1.2.4): the
 /// packet stands in the file as plain text.
-pub(crate) fn illustrator(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn illustrator(bytes: &[u8]) -> Result<Fonts, Unread> {
     const START: &[u8] = b"<x:xmpmeta";
     const END: &[u8] = b"</x:xmpmeta>";
     let mut rest = bytes;
@@ -265,7 +261,11 @@ pub(crate) fn illustrator(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
         if let Ok(packet) = Options::local().parse(&rest[..end])
             && let Some(fonts) = packet.descendants().find(|el| el.local() == "Fonts")
         {
-            return Ok(fonts.descendants().filter(|el| el.local() == "li").map(xmp_font).collect());
+            let mut found = Fonts::default();
+            for li in fonts.descendants().filter(|el| el.local() == "li") {
+                found.add(xmp_field(li, "fontFamily").as_deref(), xmp_field(li, "fontName").as_deref());
+            }
+            return Ok(found);
         }
         rest = &rest[end..];
     }
@@ -284,43 +284,43 @@ fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
     }
 }
 
-/// A Font value of XMP, whose fields are elements or attributes.
-fn xmp_font(li: &El) -> NeededFont {
-    let field =
-        |name: &str| li.descendants().find_map(|el| if el.local() == name { Some(el.text().into_owned()) } else { el.attr(name).map(str::to_owned) });
-    NeededFont { family: field("fontFamily"), postscript: field("fontName") }
+/// A field of a Font value of XMP: an element or an attribute.
+fn xmp_field<'a>(li: &'a El, name: &str) -> Option<Cow<'a, str>> {
+    li.descendants().find_map(|el| if el.local() == name { Some(el.text()) } else { el.attr(name).map(Cow::Borrowed) })
 }
 
 // ---- InDesign
 
 /// The fonts of an IDML package (IDML File Format Specification, `Resources/Fonts.xml`).
-pub(crate) fn idml(file: File) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn idml(file: Held) -> Result<Fonts, Unread> {
     idml_fonts(&mut package(file)?)
 }
 
-fn idml_fonts(package: &mut Package) -> Result<Vec<NeededFont>, Unread> {
+fn idml_fonts(package: &mut Package) -> Result<Fonts, Unread> {
     let fonts = part(package, "Resources/Fonts.xml")?.ok_or(Unread::NotListed)?;
     font_resources(&fonts)
 }
 
-fn font_resources(xml: &[u8]) -> Result<Vec<NeededFont>, Unread> {
-    let mut found = Vec::new();
+fn font_resources(xml: &[u8]) -> Result<Fonts, Unread> {
+    let mut found = Fonts::default();
     elements(xml, |name, attrs| {
         if name == "Font" {
-            let get = |key: &str| crate::office::attr(attrs, key).filter(|value| !value.starts_with("$ID/")).map(str::to_owned);
-            found.push(NeededFont { family: get("FontFamily"), postscript: get("PostScriptName") });
+            let get = |key: &str| crate::office::attr(attrs, key).filter(|value| !value.starts_with("$ID/"));
+            found.add(get("FontFamily"), get("PostScriptName"));
         }
     })?;
     Ok(found)
 }
 
-pub(crate) fn indesign(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
-    if !indd::is_indd(bytes) {
+pub(crate) fn indesign(bytes: &[u8]) -> Result<Fonts, Unread> {
+    if !bytes.starts_with(&indd::header::SIGNATURE) {
         return Err(Unread::Damaged("it is not an InDesign document".to_owned()));
     }
-    let converted = indd::convert(bytes, "document.indd").map_err(damaged)?;
+    let mut converted = Vec::new();
+    // This conversion leaves the previews of placed pictures unread.
+    indd::convert_into(bytes, "document.indd", &mut converted).map_err(damaged)?;
     let limits = craft::zip::Limits { max_entries: 65_536, max_total_bytes: 256 << 20 };
-    let mut package = craft::zip::Archive::open(&converted.idml, limits).map_err(damaged)?;
+    let mut package = craft::zip::Archive::open(&converted, limits).map_err(damaged)?;
     let fonts = package.read("Resources/Fonts.xml", 64 << 20).map_err(damaged)?.ok_or(Unread::NotListed)?;
     font_resources(&fonts)
 }
@@ -329,20 +329,24 @@ pub(crate) fn indesign(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
 
 /// The PostScript names of the fonts the type layers' text runs use. A layer's font list also
 /// names fonts no run uses, so the runs decide.
-pub(crate) fn photoshop(file: File) -> Result<Vec<NeededFont>, Unread> {
-    let source = FileSource::new(file).map_err(|e| Unread::Unreachable(e.to_string()))?;
-    let file = psd::PsdFile::from_source(Source::new(source)).map_err(damaged)?;
-    let mut names = BTreeSet::new();
+pub(crate) fn photoshop(file: Held) -> Result<Fonts, Unread> {
+    let source = match file {
+        Held::Memory(bytes) => Source::new(bytes.into_inner()),
+        // Only the layers' records are read, so the size of the picture doesn't matter.
+        Held::File(file) => Source::new(FileSource::new(file).map_err(|e| Unread::Unreachable(e.to_string()))?),
+    };
+    let file = psd::PsdFile::from_source(source).map_err(damaged)?;
+    let mut names = Names::default();
     for layer in file.layers() {
         let Some(text) = layer.type_layer() else { continue };
         let Some(engine) = text.descriptor.get_raw_data("EngineData") else { continue };
         run_fonts(&engine_data::parse_lossy(engine), &mut names);
-        names.extend(text.style.font);
+        names.extend(text.style.font.as_deref());
     }
-    Ok(names.into_iter().map(NeededFont::postscript).collect())
+    Ok(names.fonts(|name| (None, Some(name))))
 }
 
-fn run_fonts(engine: &Value, names: &mut BTreeSet<String>) {
+fn run_fonts(engine: &Value, names: &mut Names) {
     let resources = engine.get("ResourceDict").or_else(|| engine.get("DocumentResources"));
     let Some(fonts) = resources.and_then(|resources| resources.get("FontSet")).and_then(Value::as_array) else { return };
     let runs = engine.path(&["EngineDict", "StyleRun", "RunArray"]).and_then(Value::as_array).unwrap_or_default();
@@ -350,13 +354,13 @@ fn run_fonts(engine: &Value, names: &mut BTreeSet<String>) {
         let font = run.path(&["StyleSheet", "StyleSheetData", "Font"]).and_then(Value::as_f64);
         // A negative or huge number finds no font: the cast saturates.
         let name = font.and_then(|at| fonts.get(at as usize)?.get("Name")?.as_str());
-        names.extend(name.map(str::to_owned));
+        names.extend(name);
     }
 }
 
 // ---- Affinity
 
-pub(crate) fn affinity(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn affinity(bytes: &[u8]) -> Result<Fonts, Unread> {
     // No pixels: only the text matters.
     let limits = af::Limits { max_pixel_bytes: 0, ..af::Limits::default() };
     let document = af::read(bytes, limits).map_err(|e| match e {
@@ -364,7 +368,7 @@ pub(crate) fn affinity(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
         af::Error::Limit(_) => Unread::TooLarge,
         e => damaged(e),
     })?;
-    let mut fonts = BTreeSet::new();
+    let mut fonts = Fonts::default();
     let mut todo: Vec<&af::model::Node> = document.spreads.iter().chain(&document.masters).flat_map(|spread| &spread.nodes).collect();
     while let Some(node) = todo.pop() {
         todo.extend(&node.children);
@@ -374,33 +378,34 @@ pub(crate) fn affinity(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
             _ => continue,
         };
         for run in runs.into_iter().filter(|run| !run.text.trim().is_empty()) {
-            fonts.insert(NeededFont { family: Some(run.family.clone()), postscript: Some(run.postscript.clone()) });
+            fonts.add(Some(&run.family), Some(&run.postscript));
         }
     }
-    Ok(fonts.into_iter().collect())
+    Ok(fonts)
 }
 
 // ---- CorelDRAW
 
-pub(crate) fn corel(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn corel(bytes: &[u8]) -> Result<Fonts, Unread> {
     let limits = cdr::Limits { image_bytes: 0, bitmap_bytes: 0, ..cdr::Limits::default() };
     let drawing = cdr::read(bytes, limits).map_err(damaged)?;
     let layers: Vec<&Layer> = drawing.pages.iter().flat_map(|page| &page.layers).chain(&drawing.master).collect();
-    let mut names = BTreeSet::new();
+    let mut names = Names::default();
     let mut todo: Vec<&Object> = layers.into_iter().flat_map(|layer| &layer.objects).collect();
     while let Some(object) = todo.pop() {
         match object {
             Object::Group { objects, .. } | Object::Clip { objects, .. } => todo.extend(objects),
             Object::Text(text) => {
                 let runs = text.paragraphs.iter().flat_map(|paragraph| &paragraph.runs).filter(|run| !run.text.trim().is_empty());
-                names.extend(runs.filter_map(|run| run.font.as_ref()).map(|font| font.to_string()));
+                names.extend(runs.filter_map(|run| run.font.as_deref()));
             }
             Object::Shape(_) | Object::Image(_) => {}
         }
     }
     // The text of versions before 7 and from 16 on isn't read, so its fonts are not known.
-    if names.is_empty() && drawing.left_out.text > 0 {
+    let fonts = names.families();
+    if fonts.is_empty() && drawing.left_out.text > 0 {
         return Err(Unread::NotListed);
     }
-    Ok(names.into_iter().map(NeededFont::family).collect())
+    Ok(fonts)
 }

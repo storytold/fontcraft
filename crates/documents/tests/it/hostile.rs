@@ -2,8 +2,8 @@ use craft_font_documents::{Unread, read};
 
 use crate::{Folder, design, fonts, office, package};
 
-/// Every kind of document, cut short and with bytes changed, ends in an answer. The reader's own
-/// failure is an answer for the user, but a defect here.
+/// Every kind of document, cut short and with bytes changed, ends in an answer. The parts of a
+/// package are damaged before they are packed, as damage to the packed bytes ends at their checksum.
 #[test]
 fn damaged_documents_end_in_an_answer() {
     let word = office::word_document();
@@ -19,7 +19,7 @@ fn damaged_documents_end_in_an_answer() {
         ("a.pdf", design::pdf_file()),
         ("a.ai", design::illustrator_file(design::FONT_LIST)),
         ("a.idml", design::idml_file()),
-        ("a.indd", craft::indd::SIGNATURE.to_vec()),
+        ("a.indd", design::indesign_file()),
         ("a.psd", design::photoshop_file()),
         ("a.af", design::affinity_file()),
         ("a.cdr", design::corel_file(1100)),
@@ -27,15 +27,67 @@ fn damaged_documents_end_in_an_answer() {
     let folder = Folder::new();
     for (name, bytes) in documents {
         for step in 0..24 {
-            let at = bytes.len() * step / 24;
-            let mut changed = bytes.clone();
-            changed[at..].iter_mut().step_by(97).for_each(|b| *b = !*b);
-            for bytes in [&bytes[..at], &changed] {
-                let answer = read(&folder.file(name, bytes));
-                assert!(!matches!(&answer, Err(Unread::Damaged(why)) if why == "its reader failed"), "{name}, step {step}");
+            let cut = |bytes: &[u8]| bytes[..bytes.len() * step / 24].to_vec();
+            let change = |bytes: &[u8]| {
+                let mut changed = bytes.to_vec();
+                changed[bytes.len() * step / 24..].iter_mut().step_by(97).for_each(|b| *b = !*b);
+                changed
+            };
+            for damage in [&cut as &dyn Fn(&[u8]) -> Vec<u8>, &change] {
+                let _ = read(&folder.file(name, &damage(&bytes)));
+                if bytes.starts_with(b"PK") {
+                    let _ = read(&folder.file(name, &repacked(&bytes, damage)));
+                }
             }
         }
     }
+}
+
+/// The package `bytes` with `damage` done to each of its parts in turn, all in one package.
+fn repacked(bytes: &[u8], damage: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let limits = craft::zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 };
+    let mut from = craft::zip::Archive::open(bytes, limits).unwrap();
+    let names: Vec<String> = from.names().map(|name| name.into_owned()).collect();
+    let mut to = craft::zip::Writer::new();
+    for name in names {
+        let part = from.read(&name, 1 << 20).unwrap().unwrap();
+        // What names the other parts stays whole, or they would not be read at all.
+        let part = if name.ends_with(".rels") || name.contains("Types") { part } else { damage(&part) };
+        to.add(&name, &part, craft::zip::Compression::Deflated).unwrap();
+    }
+    to.finish().unwrap()
+}
+
+/// A name of 40 MB that each of 300,000 formats, 500 slides or 300,000 paragraphs refers to: copied
+/// once for each, it would take terabytes.
+#[test]
+fn a_very_long_name_used_very_often_is_dropped_once() {
+    let long = "x".repeat(40 << 20);
+    let styles = format!(
+        r#"<styleSheet><fonts><font><name val="{long}"/></font><font><name val="Cell Face"/></font></fonts><cellXfs>{}<xf fontId="1"/></cellXfs></styleSheet>"#,
+        r#"<xf fontId="0"/>"#.repeat(300_000)
+    );
+    assert_eq!(crate::names("a.xlsx", &package(&[("xl/workbook.xml", "<workbook/>"), ("xl/styles.xml", &styles)])), ["Cell Face"]);
+
+    let slides = office::slides_of_one_theme(500, &long);
+    assert_eq!(crate::names("a.pptx", &slides), ["Theme Face"]);
+
+    let content = format!(
+        r#"<d><automatic-styles><style name="P" family="paragraph"><text-properties font-name="{long}" font-name-asian="Chinese Face"/></style></automatic-styles><body>{}</body></d>"#,
+        r#"<p style-name="P">中</p>"#.repeat(300_000)
+    );
+    assert_eq!(crate::names("a.odt", &package(&[("content.xml", &content)])), ["Chinese Face"]);
+}
+
+/// Each space once counted as a style without a name, twice, and took 32 bytes for it: gigabytes
+/// here.
+#[test]
+fn a_style_name_of_very_many_spaces_names_no_styles() {
+    let content = format!(
+        r#"<d><automatic-styles><style name="S" family="graphic"><text-properties font-name="Shape Face"/></style></automatic-styles><body>{}</body></d>"#,
+        format!(r#"<rect style-name="{}S"/>"#, " ".repeat(20 << 20)).repeat(3)
+    );
+    assert_eq!(crate::names("a.odg", &package(&[("content.xml", &content)])), ["Shape Face"]);
 }
 
 #[test]

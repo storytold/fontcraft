@@ -2,7 +2,6 @@
 //! Microsoft's Open Specifications and Rich Text Format.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
 
 use craft::wordmodel::walk::each_para;
 use craft::wordmodel::{Blocks, Document, StyleSheet};
@@ -10,7 +9,7 @@ use craft::xml::{El, Event, Options};
 use craft::zip::{SeekableArchive, SeekableLimits};
 use craft::{cfb, doc_binary, docx, rtf as rich, xls, xml, zip};
 
-use crate::read::{NeededFont, Unread, damaged};
+use crate::read::{Fonts, Held, Names, Unread, damaged, usable};
 
 /// The most bytes one part of a package unpacks to.
 const MAX_PART: u64 = 64 << 20;
@@ -18,10 +17,10 @@ const PACKAGE: SeekableLimits = SeekableLimits { max_entries: 65_536, max_metada
 /// The most slides, layouts and masters read.
 const MAX_SLIDE_PARTS: usize = 4_096;
 
-pub(crate) type Package = SeekableArchive<File>;
+pub(crate) type Package = SeekableArchive<Held>;
 
 /// The ZIP package in `file`. A protected Office document is a compound file instead.
-pub(crate) fn package(mut file: File) -> Result<Package, Unread> {
+pub(crate) fn package(mut file: Held) -> Result<Package, Unread> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut head = Vec::new();
     file.by_ref().take(8).read_to_end(&mut head).map_err(|e| Unread::Unreachable(e.to_string()))?;
@@ -85,14 +84,14 @@ pub(crate) fn parts_in(package: &Package, folder: &str, extension: &str) -> Vec<
 
 // ---- Word processing
 
-pub(crate) fn word(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn word(bytes: &[u8]) -> Result<Fonts, Unread> {
     if docx::is_encrypted(bytes) {
         return Err(Unread::Protected);
     }
     docx::read(bytes).map(|document| document_fonts(&document)).map_err(damaged)
 }
 
-pub(crate) fn old_word(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn old_word(bytes: &[u8]) -> Result<Fonts, Unread> {
     // Word also opens its newer format and rich text under this extension.
     if rich::is_rtf(bytes) {
         return rtf(bytes);
@@ -106,25 +105,26 @@ pub(crate) fn old_word(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
     doc_binary::read(bytes).map(|document| document_fonts(&document)).map_err(damaged)
 }
 
-pub(crate) fn rtf(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn rtf(bytes: &[u8]) -> Result<Fonts, Unread> {
     let document = rich::read(bytes).map_err(|_| Unread::Damaged("it is not rich text".to_owned()))?;
     let runs = document.paras().flat_map(|para| &para.runs).filter(|run| !run.text.trim().is_empty());
-    let names: BTreeSet<&str> = runs.filter_map(|run| run.fmt.font.as_deref()).collect();
-    Ok(names.into_iter().map(NeededFont::family).collect())
+    let mut names = Names::default();
+    names.extend(runs.filter_map(|run| run.fmt.font.as_deref()));
+    Ok(names.families())
 }
 
 /// The fonts the text of `document` shows in, its headers, footers, notes and text boxes too: a
 /// style or a font table entry nothing uses is left out.
-fn document_fonts(document: &Document) -> Vec<NeededFont> {
-    let mut names = BTreeSet::new();
+fn document_fonts(document: &Document) -> Fonts {
+    let mut names = Names::default();
     block_fonts(&document.styles, &document.body, &mut names);
     for part in document.parts.values() {
         block_fonts(&document.styles, &part.blocks, &mut names);
     }
-    names.into_iter().map(NeededFont::family).collect()
+    names.families()
 }
 
-fn block_fonts(styles: &StyleSheet, blocks: &Blocks, names: &mut BTreeSet<String>) {
+fn block_fonts(styles: &StyleSheet, blocks: &Blocks, names: &mut Names) {
     // Documents repeat a few formats over many runs; each is resolved once.
     let mut last = None;
     for block in blocks {
@@ -151,7 +151,7 @@ fn block_fonts(styles: &StyleSheet, blocks: &Blocks, names: &mut BTreeSet<String
                         &look.font
                     };
                     if !names.contains(font) {
-                        names.insert(font.clone());
+                        names.add(font);
                     }
                 }
             }
@@ -168,36 +168,35 @@ fn is_east_asian(c: char) -> bool {
 
 /// ECMA-376 Part 1, 18.8: the fonts the cell formats of the style sheet use, and those of rich
 /// text in the shared strings and the drawings.
-pub(crate) fn sheet(file: File) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn sheet(file: Held) -> Result<Fonts, Unread> {
     let mut package = package(file)?;
-    let mut names = BTreeSet::new();
+    let mut names = Names::default();
     let styles = part(&mut package, "xl/styles.xml")?;
     if styles.is_none() && !package.contains("xl/workbook.xml") {
         return Err(Unread::Damaged("it holds no workbook".to_owned()));
     }
     if let Some(styles) = styles {
         let root = Options::local().parse(&styles).map_err(damaged)?;
-        let fonts: Vec<Option<&str>> =
-            root.child("fonts").map(|fonts| fonts.children("font").map(|font| font.child_attr("name", "val")).collect()).unwrap_or_default();
+        // Any number of formats may name one font, so a name too long goes here.
+        let named = root.child("fonts").into_iter().flat_map(|fonts| fonts.children("font"));
+        let fonts: Vec<Option<&str>> = named.map(|font| font.child_attr("name", "val").and_then(usable)).collect();
         for format in root.child("cellXfs").into_iter().flat_map(|formats| formats.children("xf")) {
             let font = format.attr_u32("fontId").unwrap_or(0) as usize;
-            names.extend(fonts.get(font).copied().flatten().map(str::to_owned));
+            names.extend(fonts.get(font).copied().flatten());
         }
     }
     if let Some(strings) = part(&mut package, "xl/sharedStrings.xml")? {
         elements(&strings, |name, attrs| {
             if name == "rFont" {
-                names.extend(attr(attrs, "val").map(str::to_owned));
+                names.extend(attr(attrs, "val"));
             }
         })?;
     }
-    let mut drawn = Drawn::default();
     for drawing in parts_in(&package, "xl/drawings/drawing", ".xml") {
         if let Some(drawing) = part(&mut package, &drawing)? {
-            typefaces(&drawing, &mut drawn)?;
+            typefaces(&drawing, &mut names, &mut BTreeSet::new())?;
         }
     }
-    names.append(&mut drawn.names);
     // Rich text may stand in the cells too (18.3.1.53), which few programs write: cells too large to
     // read whole matter only when they hold some.
     for name in parts_in(&package, "xl/worksheets/", ".xml") {
@@ -208,14 +207,14 @@ pub(crate) fn sheet(file: File) -> Result<Vec<NeededFont>, Unread> {
         let Some(cells) = cells else { continue };
         elements(&cells, |name, attrs| {
             if name == "rFont" {
-                names.extend(attr(attrs, "val").map(str::to_owned));
+                names.extend(attr(attrs, "val"));
             }
         })?;
     }
-    Ok(names.into_iter().map(NeededFont::family).collect())
+    Ok(names.families())
 }
 
-pub(crate) fn old_sheet(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn old_sheet(bytes: &[u8]) -> Result<Fonts, Unread> {
     if bytes.starts_with(b"PK") {
         return Err(Unread::NotListed);
     }
@@ -223,9 +222,10 @@ pub(crate) fn old_sheet(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
         return Err(Unread::Protected);
     }
     let book = xls::read(bytes).map_err(damaged)?.workbook;
-    let names: BTreeSet<String> =
-        book.normal_font.into_iter().chain(book.formats.into_iter().map(|format| format.font)).filter_map(|font| font.name).collect();
-    Ok(names.into_iter().map(NeededFont::family).collect())
+    let mut names = Names::default();
+    let fonts = book.normal_font.iter().chain(book.formats.iter().map(|format| &format.font));
+    names.extend(fonts.filter_map(|font| font.name.as_deref()));
+    Ok(names.families())
 }
 
 // ---- Slides
@@ -257,17 +257,10 @@ fn is_complex(c: char) -> bool {
     matches!(u32::from(c), 0x0590..=0x109F | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE)
 }
 
-/// What the DrawingML text of some parts names.
-#[derive(Default)]
-struct Drawn {
-    names: BTreeSet<String>,
-    /// The fonts of the theme it refers to, such as `+mn-ea`.
-    slots: BTreeSet<String>,
-}
-
 /// A slide, layout, master or theme.
 #[derive(Default)]
 struct SlidePart {
+    /// The fonts of the theme its text refers to, such as `+mn-ea`.
     slots: BTreeSet<String>,
     scripts: Scripts,
     /// The part it is made from.
@@ -276,18 +269,22 @@ struct SlidePart {
     theme: Vec<(String, String)>,
 }
 
-/// Adds the typefaces DrawingML text in `bytes` names (ECMA-376 Part 1, 21.1.2.3); one that
-/// starts with `+` stands for a font of the theme. Returns the scripts of the text.
-fn typefaces(bytes: &[u8], drawn: &mut Drawn) -> Result<Scripts, Unread> {
+/// Adds the typefaces DrawingML text in `bytes` names (ECMA-376 Part 1, 21.1.2.3) to `names`; one
+/// that starts with `+` stands for a font of the theme and goes to `slots`. Returns the scripts of
+/// the text.
+fn typefaces(bytes: &[u8], names: &mut Names, slots: &mut BTreeSet<String>) -> Result<Scripts, Unread> {
     let text = xml::to_utf8(bytes);
     let mut events = Options::local().events(&text);
     let mut scripts = Scripts::default();
     while let Some(event) = events.next().map_err(damaged)? {
         match event {
             Event::Start { name, attrs } if matches!(name.as_str(), "latin" | "ea" | "cs" | "sym" | "buFont") => {
-                let Some(face) = attr(&attrs, "typeface").filter(|face| !face.is_empty()) else { continue };
-                let place = if face.starts_with('+') { &mut drawn.slots } else { &mut drawn.names };
-                place.insert(face.to_owned());
+                let Some(face) = attr(&attrs, "typeface").and_then(usable) else { continue };
+                if !face.starts_with('+') {
+                    names.add(face);
+                } else if !slots.contains(face) {
+                    slots.insert(face.to_owned());
+                }
             }
             Event::Text(text) | Event::CData(text) => scripts.add(&text),
             _ => {}
@@ -332,7 +329,7 @@ fn joined(folder: &str, target: &str) -> String {
 
 /// The fonts of the slides, and of the layouts, masters and themes they are made from. Layouts
 /// no slide uses are left out.
-pub(crate) fn slides(file: File) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn slides(file: Held) -> Result<Fonts, Unread> {
     let mut package = package(file)?;
     let mut todo = related(&mut package, "ppt/presentation.xml", &["slide"])?;
     if todo.is_empty() && !package.contains("ppt/presentation.xml") {
@@ -340,7 +337,7 @@ pub(crate) fn slides(file: File) -> Result<Vec<NeededFont>, Unread> {
     }
     let shown = todo.clone();
     let mut read: HashMap<String, SlidePart> = HashMap::new();
-    let mut names = BTreeSet::new();
+    let mut names = Names::default();
     while let Some(name) = todo.pop() {
         if read.contains_key(&name) {
             continue;
@@ -353,10 +350,7 @@ pub(crate) fn slides(file: File) -> Result<Vec<NeededFont>, Unread> {
             if name.contains("/theme/") {
                 found.theme = theme_fonts(&bytes)?;
             } else {
-                let mut drawn = Drawn::default();
-                found.scripts = typefaces(&bytes, &mut drawn)?;
-                names.append(&mut drawn.names);
-                found.slots = drawn.slots;
+                found.scripts = typefaces(&bytes, &mut names, &mut found.slots)?;
                 // A master names every layout made from it; only its theme matters here.
                 let next: &[&str] = if name.contains("/slideMasters/") { &["theme"] } else { &["slideLayout", "slideMaster"] };
                 // A slide is made from one layout, that from one master, and that has one theme.
@@ -377,9 +371,9 @@ pub(crate) fn slides(file: File) -> Result<Vec<NeededFont>, Unread> {
             _ => true,
         };
         let faces = made_from.iter().flat_map(|part| &part.theme).filter(|(slot, _)| shows(slot));
-        names.extend(faces.map(|(_, face)| face.clone()));
+        names.extend(faces.map(|(_, face)| face.as_str()));
     }
-    Ok(names.into_iter().map(NeededFont::family).collect())
+    Ok(names.families())
 }
 
 /// The heading and body fonts of a theme (ECMA-376 Part 1, 20.1.4.1.18), each with the name text
@@ -391,7 +385,7 @@ fn theme_fonts(bytes: &[u8]) -> Result<Vec<(String, String)>, Unread> {
     for (group, short) in [("majorFont", "mj"), ("minorFont", "mn")] {
         let Some(fonts) = scheme.child(group) else { continue };
         for (element, script) in [("latin", "lt"), ("ea", "ea"), ("cs", "cs")] {
-            let face = fonts.child_attr(element, "typeface").filter(|face| !face.is_empty());
+            let face = fonts.child_attr(element, "typeface").and_then(usable);
             found.extend(face.map(|face| (format!("+{short}-{script}"), face.to_owned())));
         }
     }
@@ -400,7 +394,7 @@ fn theme_fonts(bytes: &[u8]) -> Result<Vec<(String, String)>, Unread> {
 
 /// The font entities of a PowerPoint 97 to 2003 file ([MS-PPT] 2.9.8), found by walking the
 /// records ([MS-PPT] 2.3.1) of its document stream.
-pub(crate) fn old_slides(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn old_slides(bytes: &[u8]) -> Result<Fonts, Unread> {
     /// `recType` of a DocumentContainer, and of a FontEntityAtom.
     const DOCUMENT: u16 = 0x03E8;
     const FONT_ENTITY: u16 = 0x0FB7;
@@ -412,7 +406,7 @@ pub(crate) fn old_slides(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
         return Err(Unread::Protected);
     }
     let stream = file.read_path_capped("PowerPoint Document", cap).map_err(damaged)?;
-    let mut names = BTreeSet::new();
+    let mut names = Names::default();
     let mut document = false;
     let mut at = 0_usize;
     while let Some(&[v0, v1, k0, k1, l0, l1, l2, l3]) = stream.get(at..at.saturating_add(8)) {
@@ -427,22 +421,22 @@ pub(crate) fn old_slides(bytes: &[u8]) -> Result<Vec<NeededFont>, Unread> {
         let Some(data) = stream.get(at..at.saturating_add(len)) else { break };
         if kind == FONT_ENTITY {
             let units = data.as_chunks::<2>().0.iter().take(32).map(|pair| u16::from_le_bytes(*pair));
-            names.insert(String::from_utf16_lossy(&units.take_while(|&unit| unit != 0).collect::<Vec<_>>()));
+            names.add(&String::from_utf16_lossy(&units.take_while(|&unit| unit != 0).collect::<Vec<_>>()));
         }
         at += len;
     }
     // An older file has other records.
-    if document { Ok(names.into_iter().map(NeededFont::family).collect()) } else { Err(Unread::NotListed) }
+    if document { Ok(names.families()) } else { Err(Unread::NotListed) }
 }
 
 // ---- OpenDocument
 
 /// The fonts OpenDocument text properties name for Western, Asian and complex text.
 #[derive(Default)]
-struct OdfFonts {
-    western: BTreeSet<String>,
-    asian: BTreeSet<String>,
-    complex: BTreeSet<String>,
+struct OdfFonts<'a> {
+    western: Option<&'a str>,
+    asian: Option<&'a str>,
+    complex: Option<&'a str>,
 }
 
 /// The family and the name of a style: styles of different families may share a name.
@@ -451,14 +445,14 @@ type StyleId<'a> = (&'a str, &'a str);
 /// The text properties of a style, and the style it is based on.
 struct OdfStyle<'a> {
     parent: Option<StyleId<'a>>,
-    fonts: OdfFonts,
+    fonts: OdfFonts<'a>,
 }
 
 type OdfStyles<'a> = HashMap<StyleId<'a>, OdfStyle<'a>>;
 
 /// OASIS OpenDocument 1.3 Part 3: the fonts (16.29.7, 20.192) of the styles the content uses and
 /// of those they are based on (19.514), through the font face declarations (16.23).
-pub(crate) fn open_document(file: File) -> Result<Vec<NeededFont>, Unread> {
+pub(crate) fn open_document(file: Held) -> Result<Fonts, Unread> {
     let mut package = package(file)?;
     if let Some(manifest) = part(&mut package, "META-INF/manifest.xml")? {
         let mut protected = false;
@@ -469,7 +463,7 @@ pub(crate) fn open_document(file: File) -> Result<Vec<NeededFont>, Unread> {
     }
     let content = part(&mut package, "content.xml")?.ok_or_else(|| Unread::Damaged("it holds no content".to_owned()))?;
     let styles = part(&mut package, "styles.xml")?;
-    let mut faces: HashMap<String, String> = HashMap::new();
+    let mut faces: HashMap<&str, &str> = HashMap::new();
     let mut defaults = Vec::new();
     let mut roots = Vec::new();
     for bytes in styles.iter().chain([&content]) {
@@ -478,12 +472,12 @@ pub(crate) fn open_document(file: File) -> Result<Vec<NeededFont>, Unread> {
     for root in &roots {
         for face in root.child("font-face-decls").into_iter().flat_map(|decls| decls.children("font-face")) {
             if let (Some(name), Some(family)) = (face.attr("name"), face.attr("font-family")) {
-                faces.insert(name.to_owned(), unquoted(family).to_owned());
+                faces.insert(name, unquoted(family));
             }
         }
         defaults.extend(root.child("styles").into_iter().flat_map(|styles| styles.children("default-style")).map(odf_fonts));
     }
-    let mut names: BTreeSet<String> = defaults.iter().flat_map(|fonts| &fonts.western).cloned().collect();
+    let mut used: BTreeSet<&str> = defaults.iter().filter_map(|fonts| fonts.western).collect();
     for root in &roots {
         // Each part's automatic styles are its own; the others are for both.
         let mut known = OdfStyles::new();
@@ -497,25 +491,27 @@ pub(crate) fn open_document(file: File) -> Result<Vec<NeededFont>, Unread> {
         // What holds text: the body, and the pages, whose headers and footers hold text of their own.
         let pages = root.child("master-styles").into_iter().flat_map(|styles| styles.children("master-page"));
         let texts: Vec<&El> = pages.chain(root.child("body")).collect();
-        odf_names(&texts, &known, &defaults, &mut names);
+        odf_names(&texts, &known, &defaults, &mut used);
     }
-    Ok(names.into_iter().map(|name| NeededFont::family(faces.get(&name).cloned().unwrap_or(name))).collect())
+    let mut names = Names::default();
+    names.extend(used.into_iter().map(|name| faces.get(name).copied().unwrap_or(name)));
+    Ok(names.families())
 }
 
 /// Adds the fonts `texts` need to `names`.
-fn odf_names(texts: &[&El], known: &OdfStyles<'_>, defaults: &[OdfFonts], names: &mut BTreeSet<String>) {
+fn odf_names<'a>(texts: &[&'a El], known: &OdfStyles<'a>, defaults: &[OdfFonts<'a>], names: &mut BTreeSet<&'a str>) {
     let elements = || texts.iter().flat_map(|text| text.descendants());
     let columns: Vec<StyleId<'_>> = elements().filter_map(|el| el.attr(CELL_STYLE)).map(|name| ("table-cell", name)).collect();
     let mut todo: Vec<StyleId<'_>> = elements().flat_map(odf_styles).chain(columns.iter().copied()).collect();
     let mut seen = HashSet::new();
     while let Some(id) = todo.pop() {
         if let Some(style) = known.get(&id).filter(|_| seen.insert(id)) {
-            names.extend(style.fonts.western.iter().cloned());
+            names.extend(style.fonts.western);
             todo.extend(style.parent);
         }
     }
     // Files name fonts for Asian and complex text whether or not they hold any, so the text decides.
-    let (asian, complex) = (suppliers(known, |fonts| &fonts.asian), suppliers(known, |fonts| &fonts.complex));
+    let (asian, complex) = (suppliers(known, |fonts| fonts.asian), suppliers(known, |fonts| fonts.complex));
     let mut open = Scripts::default();
     for text in texts {
         open.join(odf_text(text, &asian, &complex, names));
@@ -523,15 +519,18 @@ fn odf_names(texts: &[&El], known: &OdfStyles<'_>, defaults: &[OdfFonts], names:
     // Text that has its font from no style around it has it from its column's, which stands
     // elsewhere, or from a default style.
     if open.asian {
-        names.extend(columns.iter().filter_map(|id| *asian.get(id)?).chain(defaults.iter().map(|fonts| &fonts.asian)).flatten().cloned());
+        names.extend(columns.iter().filter_map(|id| *asian.get(id)?).chain(defaults.iter().filter_map(|fonts| fonts.asian)));
     }
     if open.complex {
-        names.extend(columns.iter().filter_map(|id| *complex.get(id)?).chain(defaults.iter().map(|fonts| &fonts.complex)).flatten().cloned());
+        names.extend(columns.iter().filter_map(|id| *complex.get(id)?).chain(defaults.iter().filter_map(|fonts| fonts.complex)));
     }
 }
 
 /// The attribute of a table's column that names the style of its cells.
 const CELL_STYLE: &str = "default-cell-style-name";
+
+/// The most styles of one element looked at.
+const MAX_STYLES: usize = 64;
 
 /// The styles `el` has: which family an attribute means depends on the element.
 fn odf_styles(el: &El) -> Vec<StyleId<'_>> {
@@ -544,35 +543,35 @@ fn odf_styles(el: &El) -> Vec<StyleId<'_>> {
         // Shapes: drawings and presentations have a family each.
         _ => &["graphic", "presentation"],
     };
-    let own = ["style-name", "class-names"].into_iter().filter_map(|name| el.attr(name)).flat_map(|names| names.split(' '));
+    let own = ["style-name", "class-names"].into_iter().filter_map(|name| el.attr(name)).flat_map(str::split_ascii_whitespace).take(MAX_STYLES);
     let own = own.flat_map(|name| families.iter().map(move |family| (*family, name)));
     own.chain(el.attr("text-style-name").map(|name| ("paragraph", name))).collect()
 }
 
-/// The fonts each style supplies for one kind of text: its own, else those of the nearest style it
-/// is based on that names some.
-type Suppliers<'a> = HashMap<StyleId<'a>, Option<&'a BTreeSet<String>>>;
+/// The font each style supplies for one kind of text: its own, else that of the nearest style it is
+/// based on that names one.
+type Suppliers<'a> = HashMap<StyleId<'a>, Option<&'a str>>;
 
-fn suppliers<'a>(known: &'a OdfStyles<'a>, of: fn(&OdfFonts) -> &BTreeSet<String>) -> Suppliers<'a> {
+fn suppliers<'a>(known: &OdfStyles<'a>, of: fn(&OdfFonts<'a>) -> Option<&'a str>) -> Suppliers<'a> {
     let mut found = Suppliers::new();
     for id in known.keys() {
         let mut based = Vec::new();
         let mut next = Some(*id);
-        let fonts = loop {
+        let font = loop {
             let Some((id, style)) = next.and_then(|id| Some((id, known.get(&id)?))) else { break None };
-            if let Some(fonts) = found.get(&id) {
-                break *fonts;
+            if let Some(font) = found.get(&id) {
+                break *font;
             }
             // A style based on itself in the end supplies nothing.
             found.insert(id, None);
             based.push(id);
-            let fonts = of(&style.fonts);
-            if !fonts.is_empty() {
-                break Some(fonts);
+            let font = of(&style.fonts);
+            if font.is_some() {
+                break font;
             }
             next = style.parent;
         };
-        found.extend(based.into_iter().map(|id| (id, fonts)));
+        found.extend(based.into_iter().map(|id| (id, font)));
     }
     found
 }
@@ -580,7 +579,7 @@ fn suppliers<'a>(known: &'a OdfStyles<'a>, of: fn(&OdfFonts) -> &BTreeSet<String
 /// Adds the fonts the Asian and complex text in `el` has from the nearest style around it to
 /// `names`, and returns the scripts of the text no style in `el` has a font for. The reader limits
 /// how deep elements nest.
-fn odf_text(el: &El, asian: &Suppliers<'_>, complex: &Suppliers<'_>, names: &mut BTreeSet<String>) -> Scripts {
+fn odf_text<'a>(el: &El, asian: &Suppliers<'a>, complex: &Suppliers<'a>, names: &mut BTreeSet<&'a str>) -> Scripts {
     let mut open = Scripts::default();
     open.add(&el.text());
     for inner in el.elements() {
@@ -588,8 +587,8 @@ fn odf_text(el: &El, asian: &Suppliers<'_>, complex: &Suppliers<'_>, names: &mut
     }
     for (open, suppliers) in [(&mut open.asian, asian), (&mut open.complex, complex)] {
         if *open {
-            for fonts in odf_styles(el).into_iter().filter_map(|id| *suppliers.get(&id)?) {
-                names.extend(fonts.iter().cloned());
+            for font in odf_styles(el).into_iter().filter_map(|id| *suppliers.get(&id)?) {
+                names.insert(font);
                 *open = false;
             }
         }
@@ -597,12 +596,11 @@ fn odf_text(el: &El, asian: &Suppliers<'_>, complex: &Suppliers<'_>, names: &mut
     open
 }
 
-/// The fonts a style's text properties name for each kind of script: the declared face, else the
+/// The font a style's text properties name for each kind of script: the declared face, else the
 /// family.
-fn odf_fonts(style: &El) -> OdfFonts {
+fn odf_fonts(style: &El) -> OdfFonts<'_> {
     let named = |name: &str, family: &str| {
-        let of = |el: &El| el.attr(name).map(str::to_owned).or_else(|| el.attr(family).map(|family| unquoted(family).to_owned()));
-        style.children("text-properties").filter_map(of).collect()
+        style.children("text-properties").find_map(|el| el.attr(name).or_else(|| el.attr(family).map(unquoted)).and_then(usable))
     };
     OdfFonts {
         western: named("font-name", "font-family"),

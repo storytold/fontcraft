@@ -79,6 +79,8 @@ pub const SEARCH_GUIDE: &str = "https://github.com/storytold/fontcraft/blob/main
 const PICK_PURPOSE: &str = "library-folder";
 /// The file picker's purpose for font files to import, under which it remembers its folder.
 const IMPORT_PURPOSE: &str = "library-import";
+/// The file picker's memory of the folder documents were last picked in.
+const DOCUMENT_PURPOSE: &str = "document-fonts";
 /// How often the window looks whether the installed fonts' first scan has ended, at first and
 /// after `INSTALLED_QUICK`, when the scan is a long one.
 const INSTALLED_WAIT: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(1));
@@ -151,6 +153,8 @@ pub enum Action {
     ImportInto { paths: Vec<PathBuf>, folder: PathBuf },
     /// Ask for font files to import with the file picker.
     PickImport,
+    /// Ask with the file picker for documents whose fonts to activate.
+    PickDocuments,
     /// Open the Clean Font Caches dialog.
     CleanCaches,
     /// Put back the files of the last move to the Trash.
@@ -198,6 +202,8 @@ enum PickFor {
     Standard,
     /// Font files to import.
     Import,
+    /// Documents whose fonts to activate.
+    Documents,
 }
 
 /// What a drag of library families carries: the faces of the dragged families, in order.
@@ -323,7 +329,7 @@ pub struct Library {
     pub(crate) duplicates: duplicates::State,
     /// The import under way and the note of the last one.
     pub(crate) import: import::State,
-    /// The documents opened in other apps whose fonts aren't active.
+    /// The documents whose fonts the user wants active.
     pub(crate) documents: documents::State,
     /// Other apps' font caches being cleaned.
     caches: caches::State,
@@ -699,7 +705,7 @@ impl Library {
     /// Whether something is under way that closing the app would cut short, so an update waits for it.
     pub(crate) fn working(&self) -> bool {
         let reading = self.service.rescanning() || self.service.status().progress.is_some();
-        let files = self.exports.busy() || self.printing.busy() || self.import.busy(reading) || self.trash.busy();
+        let files = self.exports.busy() || self.printing.busy() || self.import.busy(reading) || self.trash.busy() || self.documents.busy();
         // An import that ends late in a pass leaves its follow-up actions for the next one.
         let queued = !self.actions.is_empty();
         queued || files || self.duplicates.busy() || self.caches.busy() || self.activation.working() || self.fonts_busy
@@ -715,6 +721,7 @@ impl Library {
             match picked {
                 Picked::Paths(paths) if purpose == PickFor::Library => self.add_folders(paths),
                 Picked::Paths(paths) if purpose == PickFor::Import => self.ask(Action::Import { paths, mark: None }),
+                Picked::Paths(paths) if purpose == PickFor::Documents => self.open_documents(paths),
                 Picked::Paths(paths) => {
                     if let Some(path) = paths.into_iter().next() {
                         self.choose_standard_folder(path);
@@ -741,7 +748,6 @@ impl Library {
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
-        documents_ui::pump(self, dialogs, words);
         smart_ui::pump(self, dialogs);
         marks_ui::pump(self, dialogs, words);
         activation_ui::pump(self, dialogs, words);
@@ -798,6 +804,14 @@ impl Library {
                         self.pick = Some((host.files().pick(request), PickFor::Import));
                     }
                 }
+                Action::PickDocuments => {
+                    if self.pick.is_none() {
+                        let request = PickRequest::open_many(DOCUMENT_PURPOSE)
+                            .title(words.document_fonts_pick_title.as_str())
+                            .filter(words.document_fonts_filter.as_str(), craft_font_documents::EXTENSIONS);
+                        self.pick = Some((host.files().pick(request), PickFor::Documents));
+                    }
+                }
                 Action::CleanCaches => caches::open(self, dialogs),
                 Action::DeleteCopies(paths) => self.delete_copies(paths, words),
                 Action::UndoTrash => trash::undo(self, dialogs, words, format),
@@ -805,6 +819,8 @@ impl Library {
         }
         // Again, so a batch asked for in this pass starts in it.
         import::pump(self, host, dialogs, words, cancel, format);
+        // After the actions, one of which may bring documents.
+        documents_ui::pump(self, host, dialogs, words);
         // Last, so an update that closes the app sees the work this pass started.
         let about_shows = self.activation_ui.settings.shows_about();
         let can_close = !self.working();

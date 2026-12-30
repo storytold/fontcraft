@@ -763,6 +763,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f125eb85b84a24c36b02ed1d22c9dd8632f53b3cde6e4d23512f94021030003"
+
+[[package]]
 name = "cap-primitives"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1091,7 +1097,6 @@ dependencies = [
  "craft-host",
  "craft-i18n",
  "craft-imaging",
- "craft-indd",
  "craft-keymap",
  "craft-layers",
  "craft-menu",
@@ -1534,9 +1539,10 @@ name = "craft-font-documents"
 version = "0.2.0"
 dependencies = [
  "craft",
+ "indd",
  "log",
- "sysinfo",
- "winreg",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -1751,14 +1757,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-indd"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=f21fef9a1a3df17c14f97e7b4e21c2407636824b#f21fef9a1a3df17c14f97e7b4e21c2407636824b"
-dependencies = [
- "indd",
-]
-
-[[package]]
 name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=f21fef9a1a3df17c14f97e7b4e21c2407636824b#f21fef9a1a3df17c14f97e7b4e21c2407636824b"
@@ -1878,7 +1876,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac 0.13.0",
  "sha1 0.11.0",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -3308,6 +3306,7 @@ dependencies = [
 name = "fontcraft"
 version = "0.2.0"
 dependencies = [
+ "cap",
  "craft",
  "craft-font-activation",
  "craft-font-documents",
@@ -3318,6 +3317,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "epaint_default_fonts",
+ "flate2",
  "harfrust 0.12.0",
  "log",
  "serde",
@@ -5409,17 +5409,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-open-directory"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb82bed227edf5201dfedf072bba4015a33d3d4a98519837295a90f0a23f676d"
-dependencies = [
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "objc2-quartz-core"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7096,7 +7085,6 @@ dependencies = [
  "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
- "objc2-open-directory",
  "windows",
 ]
 

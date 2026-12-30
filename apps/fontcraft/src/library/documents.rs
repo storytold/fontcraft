@@ -1,38 +1,45 @@
-//! The fonts of documents opened in other apps: which of them are active, in the library or
-//! online, and what the setting `document_fonts` does about the rest.
+//! The fonts of documents the user picks or drops on the window: which of them are active, in the
+//! library or online.
 //!
-//! [`Library::follow_documents`] runs before each frame, also while the window is minimised.
-//! The question it may lead to is a dialog of the window's ([`super::documents_ui`]).
+//! One document after the other is read in a process of its own ([`craft_font_documents`]) and its
+//! fonts are matched on a worker thread; [`super::documents_ui`] moves them on once a pass and
+//! asks. [`Library::follow_documents`] hands downloads to the online store.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
-use craft::egui::{Context, UserAttentionType, ViewportCommand};
+use craft::egui::Context;
 use craft::font_catalog::Source;
+use craft::font_manager::Catalog;
 use craft::font_manager::index::{Family, FontFile, Index, source_label};
-use craft_font_activation::FaceState;
-use craft_font_documents::{NeededFont, Opened, Sight, Unread, Watcher};
-use craft_font_library::FaceId;
+use craft_font_activation::{ActivationState, Blocked, FaceState, OsError, Waiting};
+use craft_font_documents::{Kind, NeededFont, Reading, Unread};
+use craft_font_library::{FaceId, Snapshot, has_font_extension};
 
 use super::Library;
-use super::activation::ASK_ABOVE;
-use crate::prefs::DocumentFonts;
 use crate::remote::details::weight_name;
 
-/// How many families are downloaded for one document without a question.
-const DOWNLOAD_ASK_ABOVE: usize = 10;
-/// The most documents that wait for the library or for an answer; an older one is dropped.
-const MOST_WAITING: usize = 20;
-
-/// Where the opened documents come from.
-pub(crate) trait Openings {
-    fn next_opened(&self) -> Option<Opened>;
+/// A document being read; dropping it stops the reading.
+pub(crate) trait DocumentReading {
+    /// The document's fonts, or why they are not known, once there.
+    fn poll(&self) -> Option<Result<Vec<NeededFont>, Unread>>;
 }
 
-impl Openings for Watcher {
-    fn next_opened(&self) -> Option<Opened> {
-        Watcher::next_opened(self)
+impl DocumentReading for Reading {
+    fn poll(&self) -> Option<Result<Vec<NeededFont>, Unread>> {
+        Reading::poll(self)
+    }
+}
+
+/// A document that could not even be begun.
+struct Failed;
+
+impl DocumentReading for Failed {
+    fn poll(&self) -> Option<Result<Vec<NeededFont>, Unread>> {
+        Some(Err(Unread::Stopped))
     }
 }
 
@@ -88,8 +95,8 @@ impl Downloads {
 pub(crate) trait DocumentStore {
     fn downloads(&self) -> Downloads;
 
-    /// Downloads `wanted`: for every app when `for_all`, else where the store's setting puts them.
-    fn install(&mut self, ctx: &Context, wanted: Vec<Wanted>, for_all: bool);
+    /// Downloads `wanted` for every app.
+    fn install(&mut self, ctx: &Context, wanted: Vec<Wanted>);
 
     /// The downloads asked for with [`DocumentStore::install`] that failed since the last call.
     fn take_failed(&mut self) -> Vec<NotDownloaded>;
@@ -110,8 +117,35 @@ pub(super) struct FromOnline {
     pub source: String,
     /// The download's size in bytes.
     pub size: u64,
-    /// How many styles the download brings.
-    pub styles: usize,
+}
+
+/// Why a font can't be activated or downloaded for a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stuck {
+    /// The system ships a font of its name.
+    InSystem,
+    /// Another font of its name is installed, active or about to be.
+    InTheWay,
+    /// Its file is damaged.
+    Damaged,
+    /// Its folder is unavailable, or its file gone from there.
+    Away,
+    /// The system refused it, or can't use its file.
+    Refused,
+}
+
+impl Stuck {
+    /// Why a face in `state` can't be activated now; `None` when it can, or is active.
+    fn of(state: &FaceState) -> Option<Stuck> {
+        Some(match state {
+            FaceState::Blocked(Blocked::Conflict(_)) => Stuck::InSystem,
+            FaceState::Failed(OsError::Conflict(_)) => Stuck::InTheWay,
+            FaceState::Blocked(Blocked::Damaged(_)) | FaceState::Failed(OsError::Damaged(_)) => Stuck::Damaged,
+            FaceState::Waiting(Waiting::Offline | Waiting::Missing) => Stuck::Away,
+            FaceState::Failed(_) | FaceState::Unsupported(_) => Stuck::Refused,
+            FaceState::Inactive | FaceState::Pending | FaceState::Active | FaceState::Implied | FaceState::Installed => return None,
+        })
+    }
 }
 
 /// What can be done for a document's fonts that aren't active.
@@ -119,8 +153,12 @@ pub(super) struct FromOnline {
 pub(super) struct Offer {
     pub library: Vec<FromLibrary>,
     pub online: Vec<FromOnline>,
+    /// The fonts that are there but can't be used.
+    pub stuck: Vec<(String, Stuck)>,
     /// The fonts that are neither in the library nor online.
     pub missing: Vec<String>,
+    /// All of these, as the document names them.
+    pub fonts: Vec<NeededFont>,
 }
 
 impl Offer {
@@ -130,87 +168,128 @@ impl Offer {
     }
 
     /// Whether there is something to do; downloads count while they are `allowed`.
-    fn helps(&self, allowed: bool) -> bool {
+    pub fn helps(&self, allowed: bool) -> bool {
         !self.library.is_empty() || (allowed && !self.online.is_empty())
     }
 }
 
-/// What the Settings window says of the last document whose fonts could not all be found.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Trouble {
-    Unread(Unread),
-    /// The fonts that are nowhere.
-    Missing(Vec<String>),
+/// A document's fonts, matched.
+pub(super) struct Matched {
+    /// The document names no fonts.
+    pub none: bool,
+    /// For the fonts the user hasn't answered about.
+    pub offer: Offer,
+    /// The user has answered about some that still aren't active.
+    pub answered: bool,
 }
 
-/// Starts the watching of opened documents.
-type Start = Box<dyn Fn(&Context) -> Option<Box<dyn Openings>>>;
+/// How far the document at hand is.
+pub(super) enum Step {
+    Reading(Box<dyn DocumentReading>),
+    /// Its fonts are known; the library may still be listing its own.
+    Read(Vec<NeededFont>),
+    Matching(Receiver<Matched>),
+}
 
-/// What the library keeps for the documents opened in other apps.
+/// The document at hand.
+pub(super) struct Current {
+    pub path: PathBuf,
+    pub step: Step,
+    pub since: Instant,
+}
+
+/// What came of the last documents, for the notice over the view.
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub lines: Vec<String>,
+    /// Something went wrong or is missing.
+    pub trouble: bool,
+    /// Documents that were not asked about, as the user has answered about their fonts.
+    pub answered: Vec<PathBuf>,
+}
+
+/// Begins to read a document.
+type Read = Box<dyn Fn(&Context, PathBuf) -> Box<dyn DocumentReading>>;
+
+/// What the library keeps for documents whose fonts the user wants.
 pub(crate) struct State {
-    start: Start,
-    openings: Option<Box<dyn Openings>>,
-    /// The watching was started, or can't be.
-    tried: bool,
-    /// Documents to look at once the library has listed its fonts.
-    unseen: VecDeque<Opened>,
-    /// Documents to ask about.
-    pub(super) asking: VecDeque<Opened>,
-    /// The document of the open question.
-    pub(super) asked: Option<PathBuf>,
-    /// Documents the user answered with Not Now since the app started. Saving a document can look
-    /// like opening it, so they are not asked about again.
-    pub(super) declined: HashSet<PathBuf>,
-    /// Downloads to start, and whether for every app.
-    pub(super) downloads: Vec<(Vec<Wanted>, bool)>,
+    read: Read,
+    /// Documents to read after the one at hand.
+    pub(super) todo: VecDeque<PathBuf>,
+    pub(super) current: Option<Current>,
+    /// The document of the open question, and the fonts it lists.
+    pub(super) asked: Option<(PathBuf, Vec<NeededFont>)>,
+    /// The fonts of each document the user has answered about since the app started, whatever the
+    /// answer was.
+    pub(super) answered: HashMap<PathBuf, HashSet<NeededFont>>,
+    pub(super) outcome: Outcome,
+    /// Downloads to start.
+    pub(super) downloads: Vec<Wanted>,
     /// Failed downloads to report.
     pub(super) failed: Vec<NotDownloaded>,
-    /// What downloads can do, as read for the last document.
+    /// What downloads can do, as last read.
     pub(super) can_download: Downloads,
-    /// The last document whose fonts could not all be found, by its file name.
-    pub trouble: Option<(String, Trouble)>,
-    /// How much can be seen, read as Settings opens.
-    pub sight: Option<Sight>,
+    /// The app is quitting: nothing new is begun or asked.
+    pub quitting: bool,
 }
 
 impl Default for State {
     fn default() -> State {
-        let start = |ctx: &Context| {
+        let read = |ctx: &Context, path: PathBuf| -> Box<dyn DocumentReading> {
             let wake = ctx.clone();
-            Watcher::start(move || wake.request_repaint()).map(|watcher| Box::new(watcher) as Box<dyn Openings>)
+            match std::env::current_exe() {
+                Ok(program) => Box::new(Reading::start(program, path, move || wake.request_repaint())),
+                Err(e) => {
+                    log::warn!("the app's own program can't be found: {e}");
+                    Box::new(Failed)
+                }
+            }
         };
         State {
-            start: Box::new(start),
-            openings: None,
-            tried: false,
-            unseen: VecDeque::new(),
-            asking: VecDeque::new(),
+            read: Box::new(read),
+            todo: VecDeque::new(),
+            current: None,
             asked: None,
-            declined: HashSet::new(),
+            answered: HashMap::new(),
+            outcome: Outcome::default(),
             downloads: Vec::new(),
             failed: Vec::new(),
             can_download: Downloads::Off,
-            trouble: None,
-            sight: None,
+            quitting: false,
         }
     }
 }
 
 impl State {
-    /// Watches with `start` in place of the system.
+    /// Reads documents with `read` in place of a second process.
     #[cfg(test)]
-    pub(super) fn set_start(&mut self, start: Start) {
-        self.start = start;
+    pub(super) fn set_read(&mut self, read: Read) {
+        self.read = read;
     }
 
-    /// Stops watching and forgets every document.
-    fn stop(&mut self) {
-        self.openings = None;
-        self.tried = false;
-        self.unseen.clear();
-        self.asking.clear();
-        self.trouble = None;
+    /// Whether a document is being read or matched, or waits for that.
+    pub(super) fn busy(&self) -> bool {
+        self.current.is_some() || !self.todo.is_empty()
     }
+
+    /// Begins the next document.
+    pub(super) fn begin_next(&mut self, ctx: &Context) {
+        if let Some(path) = self.todo.pop_front() {
+            let step = Step::Reading((self.read)(ctx, path.clone()));
+            self.current = Some(Current { path, step, since: Instant::now() });
+        }
+    }
+
+    /// Ends the document at hand and forgets those that wait.
+    pub(crate) fn stop(&mut self) {
+        self.todo.clear();
+        self.current = None;
+    }
+}
+
+/// Whether `path` is a document to look for fonts in, not a font to import.
+pub(super) fn is_document(path: &Path) -> bool {
+    !has_font_extension(path) && Kind::of(path).is_some()
 }
 
 /// The file name of `path`, to show.
@@ -219,112 +298,77 @@ pub(super) fn file_name(path: &Path) -> String {
 }
 
 impl Library {
-    /// Starts and stops the watching as the setting says, looks at the documents opened since the
-    /// last call, and activates or queues a question for what they need. It works while the window
-    /// is minimised, when nothing else brings the library up to date.
+    /// Looks for the fonts of the documents at `paths`, one after the other.
+    pub(crate) fn open_documents(&mut self, paths: Vec<PathBuf>) {
+        let state = &mut self.documents;
+        if !state.busy() {
+            state.outcome = Outcome::default();
+        }
+        for path in paths {
+            let known = state.current.as_ref().is_some_and(|current| current.path == path) || state.todo.contains(&path);
+            if !known {
+                state.todo.push_back(path);
+            }
+        }
+        self.repaint.request_repaint();
+    }
+
+    /// Hands the downloads the user agreed to over to `store`, and takes in those that failed.
     pub(crate) fn follow_documents(&mut self, ctx: &Context, store: &mut dyn DocumentStore) {
-        for (wanted, for_all) in std::mem::take(&mut self.documents.downloads) {
-            store.install(ctx, wanted, for_all);
+        let wanted = std::mem::take(&mut self.documents.downloads);
+        if !wanted.is_empty() {
+            store.install(ctx, wanted);
         }
         self.documents.failed.extend(store.take_failed());
-        let mode = self.settings.lock().get().activation.document_fonts;
-        if mode == DocumentFonts::Off {
-            if self.documents.tried {
-                self.documents.stop();
-            }
-            return;
-        }
-        if !std::mem::replace(&mut self.documents.tried, true) {
-            self.documents.openings = (self.documents.start)(ctx);
-        }
-        while let Some(opened) = self.documents.openings.as_ref().and_then(|openings| openings.next_opened()) {
-            queue(&mut self.documents.unseen, opened);
-        }
-        if self.documents.unseen.is_empty() && self.documents.asking.is_empty() {
-            return;
-        }
-        // Another Craft app may change it while a document waits for its question.
-        self.documents.can_download = store.downloads();
-        if self.documents.unseen.is_empty() {
-            return;
-        }
-        self.sync(self.focused);
-        // What the library reads wakes the window when it is done.
-        if !self.knows_installed() || self.status.progress.is_some() || self.activation.state().refused.is_some() {
-            return;
-        }
-        for opened in std::mem::take(&mut self.documents.unseen) {
-            self.look_at(ctx, opened, mode);
+        if self.documents.busy() {
+            self.documents.can_download = store.downloads();
         }
     }
 
-    /// Does for the fonts of `opened` what `mode` says.
-    fn look_at(&mut self, ctx: &Context, opened: Opened, mode: DocumentFonts) {
-        let fonts = match &opened.fonts {
-            Ok(fonts) => fonts,
-            Err(why) => {
-                self.documents.trouble = Some((file_name(&opened.path), Trouble::Unread(why.clone())));
-                return;
-            }
-        };
-        let offer = self.offer_for(fonts);
-        if !offer.missing.is_empty() {
-            self.documents.trouble = Some((file_name(&opened.path), Trouble::Missing(offer.missing.clone())));
+    /// The fonts of the library, the system and the online index as they are now, to match a
+    /// document's with on another thread.
+    pub(super) fn matcher(&self) -> Matcher {
+        Matcher {
+            snapshot: Arc::clone(&self.snapshot),
+            state: self.activation.state_arc(),
+            catalog: self.installed.catalog(),
+            listed: self.installed_files.iter().flatten().map(|(path, _)| path.clone()).collect(),
+            index: self.also_in.index().cloned(),
         }
-        // Without a question the user's own choice of who gets new fonts holds, and a font kept in
-        // the Craft apps would not help the document's app.
-        let allowed = match mode {
-            DocumentFonts::WithoutAsking => self.documents.can_download == Downloads::AllApps,
-            _ => self.documents.can_download.offered(),
-        };
-        if !offer.helps(allowed) {
-            return;
-        }
-        let faces = offer.faces();
-        // As when the user turns on many fonts at once, a document with very many is asked about.
-        let online = if allowed { offer.online.as_slice() } else { &[] };
-        let styles = faces.len() + online.iter().map(|font| font.styles).sum::<usize>();
-        let many = styles > ASK_ABOVE || online.len() > DOWNLOAD_ASK_ABOVE;
-        if mode == DocumentFonts::WithoutAsking && !many {
-            self.activate_confirmed(faces, None);
-            if allowed && !offer.online.is_empty() {
-                self.documents.downloads.push((offer.online.into_iter().map(|font| font.wanted).collect(), false));
-                ctx.request_repaint();
-            }
-            return;
-        }
-        if self.documents.declined.contains(&opened.path) {
-            return;
-        }
-        queue(&mut self.documents.asking, opened);
-        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
-        ctx.request_repaint();
     }
+}
 
-    /// The offer for the next document to ask about, with its path. A document whose fonts became
-    /// active meanwhile is passed over.
-    pub(super) fn next_offer(&mut self) -> Option<(PathBuf, Offer)> {
-        while let Some(opened) = self.documents.asking.pop_front() {
-            let offer = self.offer_for(opened.fonts.as_deref().unwrap_or_default());
-            if offer.helps(self.documents.can_download.offered()) && !self.documents.declined.contains(&opened.path) {
-                return Some((opened.path, offer));
-            }
-        }
-        None
+/// See [`Library::matcher`].
+pub(super) struct Matcher {
+    snapshot: Arc<Snapshot>,
+    state: Arc<ActivationState>,
+    catalog: Arc<Catalog>,
+    /// The files of the fonts installed on the system.
+    listed: HashSet<PathBuf>,
+    index: Option<Arc<Index>>,
+}
+
+impl Matcher {
+    /// Matches a document's `fonts`, those the user has `answered` about apart.
+    pub fn matched(&self, fonts: Vec<NeededFont>, answered: &HashSet<NeededFont>) -> Matched {
+        let none = fonts.is_empty();
+        let (old, new): (Vec<NeededFont>, Vec<NeededFont>) = fonts.into_iter().partition(|font| answered.contains(font));
+        let answered = !old.is_empty() && !self.offer(&old).fonts.is_empty();
+        Matched { none, offer: self.offer(&new), answered }
     }
 
     /// What can be done for those of `fonts` that no app can use now. A font counts as there when
     /// it is installed or active; else the library's comes before one to download.
-    pub(super) fn offer_for(&self, fonts: &[NeededFont]) -> Offer {
+    pub fn offer(&self, fonts: &[NeededFont]) -> Offer {
         let installed = self.installed_names();
         let library = self.library_names();
-        let index = self.also_in.index();
+        let index = self.index.as_deref();
         let mut offer = Offer::default();
         let mut offered = HashSet::new();
         // Each family to download, with the names the document asks for it by.
         let mut downloads: Vec<(FromOnline, Vec<String>)> = Vec::new();
         let on = |have: &Named<FaceId>| {
-            let state = self.activation.state().face(have.value);
+            let state = self.state.face(have.value);
             matches!(state, FaceState::Active | FaceState::Implied | FaceState::Installed | FaceState::Pending)
         };
         for font in fonts {
@@ -332,6 +376,8 @@ impl Library {
             let found = index.and_then(|index| Some((index, online(index, font)?)));
             // The style the document names decides; its family stands in where no font has that name.
             let mut done = false;
+            let mut there = false;
+            let mut stuck = None;
             for exact in [true, false] {
                 if !exact
                     && let Some((_, family)) = found
@@ -340,14 +386,14 @@ impl Library {
                     break;
                 }
                 let Some(name) = names(exact).map(folded) else { continue };
-                let there = installed.iter().any(|have| have.is(&name, exact));
                 let matching: Vec<&Named<FaceId>> = library.iter().filter(|have| have.is(&name, exact)).collect();
-                if there || matching.iter().copied().any(&on) {
-                    done = true;
+                if installed.iter().any(|have| have.is(&name, exact)) || matching.iter().copied().any(&on) {
+                    there = true;
                     break;
                 }
                 // One that waits for its folder, is blocked or failed would only fail again.
-                let off = |have: &&Named<FaceId>| *self.activation.state().face(have.value) == FaceState::Inactive;
+                let off = |have: &&Named<FaceId>| *self.state.face(have.value) == FaceState::Inactive;
+                stuck = stuck.or_else(|| matching.iter().find_map(|have| Stuck::of(self.state.face(have.value))));
                 let faces: Vec<FaceId> = matching.into_iter().filter(off).map(|have| have.value).filter(|face| offered.insert(*face)).collect();
                 if !faces.is_empty() {
                     offer.library.push(FromLibrary { name: font.name().to_owned(), faces });
@@ -359,7 +405,16 @@ impl Library {
                     break;
                 }
             }
+            if there {
+                continue;
+            }
+            offer.fonts.push(font.clone());
             if done {
+                continue;
+            }
+            // Where another font holds the name, a download would be held back too.
+            if let Some(why) = stuck.filter(|why| matches!(why, Stuck::InSystem | Stuck::InTheWay) || found.is_none()) {
+                offer.stuck.push((font.name().to_owned(), why));
                 continue;
             }
             match found {
@@ -370,12 +425,7 @@ impl Library {
                         names.push(name);
                         continue;
                     }
-                    let online = FromOnline {
-                        wanted,
-                        source: source_label(index, family).0.to_owned(),
-                        size: family.size(),
-                        styles: family.files.iter().map(|file| styles_of(file).len()).sum(),
-                    };
+                    let online = FromOnline { wanted, source: source_label(index, family).0.to_owned(), size: family.size() };
                     downloads.push((online, vec![name]));
                 }
                 None => offer.missing.push(font.name().to_owned()),
@@ -386,7 +436,7 @@ impl Library {
             let name = folded(&online.wanted.family);
             let mut same = library.iter().filter(|have| have.is(&name, false));
             if installed.iter().any(|have| have.is(&name, false)) || same.any(|have| on(have) || offered.contains(&have.value)) {
-                offer.missing.extend(names);
+                offer.stuck.extend(names.into_iter().map(|name| (name, Stuck::InTheWay)));
             } else {
                 offer.online.push(online);
             }
@@ -397,9 +447,8 @@ impl Library {
     /// The names of the fonts every app on the computer sees. The files activation put in place are
     /// not among them, nor are those the font store keeps for the Craft apps.
     fn installed_names(&self) -> Vec<Named<()>> {
-        let listed: HashSet<&Path> = self.installed_files.iter().flatten().map(|(path, _)| path.as_path()).collect();
-        let faces = self.installed.faces();
-        let faces = faces.iter().filter(|face| face.source != Source::Store && face.path.as_ref().is_none_or(|path| listed.contains(path.as_path())));
+        let faces = self.catalog.scanned_faces();
+        let faces = faces.iter().filter(|face| face.source != Source::Store && face.path.as_ref().is_none_or(|path| self.listed.contains(path)));
         faces
             .map(|face| {
                 let families = std::iter::once(&face.family).chain(&face.legacy_family).chain(face.localized_families.iter().map(|name| &name.name));
@@ -419,15 +468,6 @@ impl Library {
             })
             .collect()
     }
-}
-
-/// `opened` at the end of `queue`, in place of the same document's earlier entry.
-fn queue(queue: &mut VecDeque<Opened>, opened: Opened) {
-    queue.retain(|have| have.path != opened.path);
-    if queue.len() >= MOST_WAITING {
-        queue.pop_front();
-    }
-    queue.push_back(opened);
 }
 
 /// A font's names, folded to compare.

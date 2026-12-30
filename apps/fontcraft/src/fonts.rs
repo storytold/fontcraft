@@ -229,7 +229,7 @@ impl FontsView {
     }
 }
 
-/// The online fonts for the documents opened in other apps, installed through the panel.
+/// The online fonts for documents, installed through the panel.
 pub struct ForDocuments<'a> {
     pub fonts: &'a mut FontsView,
     pub host: &'a Arc<Host>,
@@ -240,8 +240,8 @@ impl DocumentStore for ForDocuments<'_> {
         self.fonts.panel.downloads_for_documents()
     }
 
-    fn install(&mut self, ctx: &Context, wanted: Vec<Wanted>, for_all: bool) {
-        self.fonts.panel.install_for_document(ctx, Some(self.host), &wanted, for_all);
+    fn install(&mut self, ctx: &Context, wanted: Vec<Wanted>) {
+        self.fonts.panel.install_for_document(ctx, Some(self.host), &wanted);
     }
 
     fn take_failed(&mut self) -> Vec<NotDownloaded> {

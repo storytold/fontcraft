@@ -189,3 +189,38 @@ pub fn corel_file(version: u16) -> Vec<u8> {
 fn a_corel_drawing_needs_the_fonts_of_its_text() {
     assert_eq!(names("a.cdr", &corel_file(1100)), ["Sign Face"]);
 }
+
+/// An InDesign file down to its objects: the start of the file, twice, the table that places its
+/// pages, a tree each of the objects, their classes and those without one, and a page of data.
+pub fn indesign_file() -> Vec<u8> {
+    const OBJECTS: u32 = 40;
+    let page = |kind: u32, words: &[(usize, u32)]| {
+        let mut page = vec![0; 4096];
+        for (at, word) in words.iter().copied().chain([(0xFF4, kind)]) {
+            page[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        page
+    };
+    // Entries of a tree: segment, object, length or class, page.
+    let tree = |value: u32, step: u32| {
+        let entry = |n: u32| [1, n + 1, value + step * n, 7].into_iter().enumerate().map(move |(at, word)| (4 + 16 * n as usize + 4 * at, word));
+        page(6, &(0..OBJECTS).flat_map(entry).chain([(0, OBJECTS)]).collect::<Vec<_>>())
+    };
+    let mut file = Vec::new();
+    for sequence in [2, 1] {
+        let places = [(0x108, sequence), (0x118, 8), (0x3A8, 2), (0xB7C, 1), (0xB80, 2), (0xB84, 3), (0xB88, OBJECTS), (0xB90, OBJECTS)];
+        let mut start = page(0, &places);
+        start[..16].copy_from_slice(&indd::header::SIGNATURE);
+        start[16..24].copy_from_slice(b"DOCUMENT");
+        start[0x18] = 1;
+        start[0x1D] = 20;
+        file.extend(start);
+    }
+    file.extend(page(4, &[(0x80, 3)]));
+    file.extend(page(5, &[(0x84, 4), (0x88, 5), (0x8C, 6)]));
+    file.extend(tree(64, 32));
+    file.extend(tree(1, 1));
+    file.extend(page(6, &[]));
+    file.extend(page(8, &(0..900).map(|n| (4 * n, (n % 9) as u32)).collect::<Vec<_>>()));
+    file
+}

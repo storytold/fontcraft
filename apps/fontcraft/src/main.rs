@@ -22,9 +22,11 @@ mod tray;
 mod updates;
 mod words;
 
+use std::alloc::System;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use cap::Cap;
 use craft::behavior::placement::Defaults;
 use craft::ui::shell::app::{AppSpec, run};
 use craft::window::restore::Store;
@@ -40,7 +42,18 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256
 /// The product name, in the window title.
 const NAME: &str = "FontCraft";
 
+/// The app takes what memory it needs; the process that reads a document gets a limit.
+#[global_allocator]
+static MEMORY: Cap<System> = Cap::new(System, usize::MAX);
+
 fn main() -> ExitCode {
+    // First, so that a hostile document finds neither a log nor a window in its process.
+    if std::env::args_os().nth(1).is_some_and(|argument| argument == craft_font_documents::ARGUMENT) {
+        if MEMORY.set_limit(craft_font_documents::MEMORY).is_err() {
+            return ExitCode::FAILURE;
+        }
+        return craft_font_documents::serve(|| MEMORY.allocated());
+    }
     // The launcher reads the installed version from this line.
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("fontcraft {}", env!("CARGO_PKG_VERSION"));

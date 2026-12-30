@@ -1075,9 +1075,9 @@ impl FontsPanel {
     }
 
     /// Installs `wanted` of the index for a document, with no question of the panel's: the caller has the user's
-    /// yes. `for_all` puts them in the OS user font folder whatever the panel's setting says. What fails is in
-    /// [`FontsPanel::take_document_failures`].
-    pub fn install_for_document(&mut self, ctx: &Context, host: Option<&Arc<Host>>, wanted: &[Wanted], for_all: bool) {
+    /// yes. They go in the OS user font folder whatever the panel's setting says, as the document's app needs them.
+    /// What fails is in [`FontsPanel::take_document_failures`].
+    pub fn install_for_document(&mut self, ctx: &Context, host: Option<&Arc<Host>>, wanted: &[Wanted]) {
         self.consent = None;
         let refused = |wanted: &[Wanted], reason: Reason| {
             let refuse = |want: &Wanted| NotDownloaded { family: want.family.clone(), reason: reason.clone() };
@@ -1094,7 +1094,7 @@ impl FontsPanel {
         let ctx = ctx.clone();
         self.jobs.wake_with(|| Wake::new(move || ctx.request_repaint()));
         self.refresh_installed();
-        let share = for_all.then_some(true);
+        let share = Some(true);
         let listed = places(&index, wanted);
         let gone: Vec<Wanted> = wanted.iter().filter(|want| !listed.values().any(|have| have == *want)).cloned().collect();
         self.document_failures.extend(refused(&gone, Reason::Unlisted));
@@ -1102,7 +1102,7 @@ impl FontsPanel {
             let pending = Pending::Install(at, share);
             // Jobs run in turn, so one that does something else with the family is no reason to leave this one out.
             let same = self.jobs.unfinished().find(|job| {
-                let whole = job.kind == Kind::Install && job.file.is_none() && (job.share == share || job.share == Some(true));
+                let whole = job.kind == Kind::Install && job.file.is_none() && job.share == share;
                 whole && job.source == want.source && job.family == want.family
             });
             if let Some(job) = same {

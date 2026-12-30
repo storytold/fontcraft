@@ -1282,7 +1282,7 @@ fn a_documents_fonts_install_for_every_app_while_the_panel_is_not_shown() {
     let wanted = |family: &str| [Wanted { source: panel_source(), family: family.to_owned() }];
     rig.store.allow_downloads(false).unwrap();
     assert_eq!(panel.downloads_for_documents(), Downloads::Off);
-    panel.install_for_document(&ctx, None, &wanted("Hack"), true);
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
     assert!(!rig.store.calls().iter().any(|call| matches!(call, Call::Install(_))), "downloads are off");
     assert_eq!(panel.take_document_failures(), [NotDownloaded { family: "Hack".into(), reason: Reason::Off }]);
 
@@ -1290,7 +1290,7 @@ fn a_documents_fonts_install_for_every_app_while_the_panel_is_not_shown() {
     rig.store.set_craft_apps_only(true).unwrap();
     assert_eq!(panel.downloads_for_documents(), Downloads::CraftApps);
     rig.store.fail_next("no connection");
-    panel.install_for_document(&ctx, None, &wanted("Hack"), true);
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
     let failed = |panel: &mut FontsPanel| {
         let started = std::time::Instant::now();
         while panel.documents_wait() && started.elapsed() < HANG {
@@ -1304,16 +1304,16 @@ fn a_documents_fonts_install_for_every_app_while_the_panel_is_not_shown() {
         panel.take_document_failures()
     };
     assert_eq!(failed(&mut panel), [NotDownloaded { family: "Hack".into(), reason: Reason::Failed("no connection".into()) }]);
-    panel.install_for_document(&ctx, None, &wanted("Hack"), true);
+    panel.install_for_document(&ctx, None, &wanted("Hack"));
     assert_eq!(failed(&mut panel), []);
     assert!(rig.store.calls().contains(&Call::MakeAvailable("Hack".into())));
 
     // Ubuntu is installed on the system: it can't be replaced.
-    panel.install_for_document(&ctx, None, &wanted("Ubuntu"), true);
+    panel.install_for_document(&ctx, None, &wanted("Ubuntu"));
     assert_eq!(failed(&mut panel), [NotDownloaded { family: "Ubuntu".into(), reason: Reason::InTheWay }]);
 
     // The index may lose a family while the user is asked.
-    panel.install_for_document(&ctx, None, &wanted("Gone Sans"), true);
+    panel.install_for_document(&ctx, None, &wanted("Gone Sans"));
     assert_eq!(failed(&mut panel), [NotDownloaded { family: "Gone Sans".into(), reason: Reason::Unlisted }]);
 }
 
@@ -1331,7 +1331,7 @@ fn a_documents_font_installs_after_a_job_the_family_already_has() {
     let hack = index().families().iter().position(|family| family.family == "Hack").unwrap();
     panel.ask_unchecked(Some(&host), crate::remote::app::Pending::Preview(hack));
     let wanted = [Wanted { source: panel_source(), family: "Hack".to_owned() }];
-    panel.install_for_document(&ctx, Some(&host), &wanted, true);
+    panel.install_for_document(&ctx, Some(&host), &wanted);
     let jobs = std::mem::take(&mut *deferred.0.lock().unwrap_or_else(PoisonError::into_inner));
     jobs.into_iter().for_each(|(_, job)| job());
     panel.take_document_failures();

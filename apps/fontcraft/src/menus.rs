@@ -185,6 +185,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
     let mut file = vec![
         library(LibraryCommand::AddFolder),
         library(LibraryCommand::ImportFonts),
+        library(LibraryCommand::ActivateDocumentFonts),
         library(LibraryCommand::Rescan),
         Node::Separator,
         library(LibraryCommand::NewCollection),
