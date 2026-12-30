@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use craft::host::Wake;
+use craft_font_library::Coverage;
 
 use super::{Row, SubsetFont};
 use craft::font_manager::index::{Family, FontFile, Index};
@@ -54,6 +55,14 @@ impl Subsets {
         None
     }
 
+    pub(crate) fn covers(&self, _: &Index, _: &Row<'_>) -> Option<Arc<Coverage>> {
+        None
+    }
+
+    pub(crate) fn detail_covers(&self, _: &Index, _: &Family, _: &FontFile, _: &str) -> Option<Arc<Coverage>> {
+        None
+    }
+
     pub(crate) fn detail_font(&self, _: &Index, _: &Family, _: &FontFile, _: &str) -> Option<SubsetFont> {
         None
     }
@@ -62,7 +71,7 @@ impl Subsets {
         visible.clone()
     }
 
-    pub(crate) fn request(&mut self, _: &Index, _: usize, _: &[Option<Row<'_>>], _: Range<usize>) {}
+    pub(crate) fn request(&mut self, _: &Index, _: usize, _: &[Option<Row<'_>>], _: Range<usize>, _: bool) {}
 
     pub(crate) fn request_detail(&mut self, _: Option<(&Index, &Family, &str)>, _: &[usize]) {}
 

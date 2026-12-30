@@ -106,6 +106,13 @@ pub struct LedgerFile {
 }
 
 impl LedgerFile {
+    /// Whether `faces`, read from the content the record names, are its faces and more: the library
+    /// lists faces it didn't when the file was registered. A list without one of the recorded faces
+    /// is of a file that couldn't be read whole, and says nothing.
+    pub(crate) fn lacks(&self, faces: &[FaceId]) -> bool {
+        faces.len() > self.faces.len() && self.faces.iter().all(|face| faces.contains(face))
+    }
+
     /// Every path the system may list the registration by: the library's file, the file registered
     /// for it (for a web font, the plain font unpacked from it) and the link to that.
     pub fn listed_as(&self) -> impl Iterator<Item = &Path> {
@@ -141,10 +148,11 @@ fn readable_checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
 pub struct Choice {
     /// The face activated.
     pub face: FaceId,
-    /// The installed file it conflicts with.
+    /// The installed file it conflicts with, or the name of a kind of font
+    /// ([`crate::conflicts::generic_choice`]).
     #[serde(with = "path_text")]
     pub path: PathBuf,
-    /// That file's sha256: a new version of it asks again.
+    /// That file's sha256: a new version of it asks again. Empty for the name of a kind.
     pub sha256: String,
     /// Fields of a later version.
     #[serde(flatten)]

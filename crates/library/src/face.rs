@@ -31,6 +31,13 @@ impl FaceFlags {
     /// Another face in the library has the same PostScript name (or style) in the same family:
     /// another version of this one. Set by [`crate::Snapshot::build`].
     pub const VERSIONS: FaceFlags = FaceFlags(1 << 5);
+    /// In a web font without a family name: the family is made from the file's name, and the plain
+    /// copy the web font is activated as gets it ([`crate::plain_copy`]). A plain font without a
+    /// family name is activated as it is, so it doesn't have this.
+    pub const FILE_NAMED: FaceFlags = FaceFlags(1 << 6);
+    /// A named instance without a PostScript name of its own in a font without a family name: the one
+    /// it has here is made from the file's name.
+    pub const FILE_POSTSCRIPT: FaceFlags = FaceFlags(1 << 7);
 
     /// Whether every flag of `other` is set.
     pub fn contains(self, other: FaceFlags) -> bool {
@@ -136,7 +143,8 @@ pub struct ScannedFace {
     pub id: FaceId,
     /// Its index in a collection (0 in a single font), or a suitcase font's `sfnt` resource.
     pub index: u32,
-    /// The family (typographic, else legacy), in English when the font has it.
+    /// The family (typographic, else legacy), in English when the font has it; the file's name
+    /// without its extension when the font has none.
     pub family: String,
     /// The family's names in other languages.
     pub localized_families: Vec<String>,
@@ -190,6 +198,18 @@ impl ScannedFace {
             traits: None,
         }
     }
+
+    /// Whether this is in a [`FaceFlags::FILE_NAMED`] font and its PostScript name is made from the
+    /// file's name too. The plain copy has another name for it.
+    pub fn postscript_from_file(&self) -> bool {
+        self.flags.contains(FaceFlags::FILE_NAMED.with(FaceFlags::FILE_POSTSCRIPT, true))
+    }
+}
+
+/// A face's full name as the system shows it: the family, with the style unless it is regular.
+pub fn full_name(family: &str, style: &str) -> String {
+    let style = style.trim();
+    if style.is_empty() || style.eq_ignore_ascii_case("regular") { family.to_owned() } else { format!("{family} {style}") }
 }
 
 /// The name `id` in English when the font has it, else in the first readable record.

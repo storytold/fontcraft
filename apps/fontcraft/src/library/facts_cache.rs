@@ -35,6 +35,18 @@ impl FactsCache {
         FactsCache { entries: Arc::default(), loader, wake }
     }
 
+    /// Keeps the face `id` at `Loading`, as while a large file is read, or forgets it so the next ask
+    /// reads it.
+    #[cfg(test)]
+    pub fn hold_loading(&self, id: FaceId, on: bool) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if on {
+            entries.insert(id, Facts::Loading);
+        } else {
+            entries.remove(&id);
+        }
+    }
+
     /// The facts of `face` in `snapshot`. The first ask starts the read and answers `Loading`.
     pub fn get(&self, snapshot: &Snapshot, face: &FaceRecord) -> Facts {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);

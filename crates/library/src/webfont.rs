@@ -1,7 +1,9 @@
 //! WOFF and WOFF2 files: web fonts, a plain font (or a WOFF2 collection) compressed for the web.
-//! Everything that reads a font file's bytes reads them through [`font_bytes`], so a web font is
-//! unpacked on the way and the rest of the library sees a plain font.
+//! Everything that reads a font file's bytes reads them through [`read_font_file`], which opens
+//! only a regular file and bounds the read. [`font_bytes`] adds the unpacking of a web font for
+//! the readers that want the plain font, which is what the rest of the library sees.
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -31,12 +33,18 @@ impl WebFont {
         }
     }
 
-    /// The kind of web font the file at `path` is; `None` for anything else or a file that can't
-    /// be read.
+    /// The kind of web font the file at `path` is; `None` for anything else, a file that can't
+    /// be read or one that is not a regular file.
     pub fn of_file(path: &Path) -> Option<WebFont> {
-        let mut head = [0; 4];
-        std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).ok()?;
-        WebFont::of(&head)
+        WebFont::of_regular_file(path).ok().flatten()
+    }
+
+    /// The kind of web font the file at `path` is, `None` for another kind of file. Anything but
+    /// a regular file (a pipe, say) is an [`io::ErrorKind::InvalidData`] error, and is not waited
+    /// for: the file is opened without blocking and its kind is checked on the open handle.
+    pub fn of_regular_file(path: &Path) -> io::Result<Option<WebFont>> {
+        let file = open_regular(path)?.0;
+        Ok(WebFont::of(&read_head(&file)?))
     }
 
     /// The format's name, as the Info tab shows it.
@@ -67,12 +75,122 @@ pub fn unpack(data: Vec<u8>) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The bytes of the font file at `path`, a web font unpacked ([`unpack`]).
-pub fn font_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    if WebFont::of_file(path).is_some() && std::fs::metadata(path)?.len() > MAX_UNPACKED {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the web font is too large"));
+/// The largest plain font file read whole. Real fonts, CJK families among them, stay far below it.
+pub const MAX_FONT_FILE: u64 = 1 << 30;
+
+/// The bytes of the font file at `path` as they lie on disk, a web font packed. Only a regular
+/// file is read (the file is opened once, without blocking, and its kind checked on the open
+/// handle), and no more than [`MAX_UNPACKED`] bytes of a web font or [`MAX_FONT_FILE`] of any
+/// other file: a larger file, or one that is not a regular file, is an
+/// [`io::ErrorKind::InvalidData`] error.
+pub fn read_font_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_capped(path, |kind| if kind.is_some() { MAX_UNPACKED } else { MAX_FONT_FILE })
+}
+
+/// The `O_NONBLOCK` flag of `open` on the targets where it is known: opening a pipe with it does
+/// not wait for a writer.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const NONBLOCK: Option<i32> = Some(0x4);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const NONBLOCK: Option<i32> = Some(0o4000);
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))
+))]
+const NONBLOCK: Option<i32> = None;
+
+/// The regular file at `path`, opened once, and its metadata. A pipe is opened without waiting for
+/// a writer, so the kind is checked on the handle; where the flag is not known the path is
+/// checked before the open instead. Anything but a regular file is an
+/// [`io::ErrorKind::InvalidData`] error.
+fn open_regular(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match NONBLOCK {
+            Some(flag) => {
+                options.custom_flags(flag);
+            }
+            None => {
+                if !std::fs::metadata(path)?.is_file() {
+                    return Err(not_regular());
+                }
+            }
+        }
     }
-    unpack(std::fs::read(path)?)
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    Ok((file, meta))
+}
+
+/// The first four bytes of `file` (fewer for a shorter file), which tell the kind of a web font.
+fn read_head(file: &File) -> io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(4);
+    file.take(4).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// The bytes of the regular file at `path`, opened once. `cap` gives the most that may be read
+/// from the kind of web font the file's head tells (`None` for another file); a file over it is
+/// an [`io::ErrorKind::InvalidData`] error.
+fn read_capped(path: &Path, cap: impl FnOnce(Option<WebFont>) -> u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "the font file is too large");
+    let (file, meta) = open_regular(path)?;
+    let head = read_head(&file)?;
+    let cap = cap(WebFont::of(&head));
+    if meta.len() > cap {
+        return Err(too_large());
+    }
+    // The length is within the cap, so the buffer is sized once and never past it.
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(meta.len()).unwrap_or(0))?;
+    bytes.extend_from_slice(&head);
+    file.take((cap + 1).saturating_sub(head.len() as u64)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// The bytes of the font file at `path`, a web font unpacked ([`unpack`]). The file is read as
+/// [`read_font_file`] does.
+pub fn font_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    unpack(read_font_file(path)?)
 }
 
 /// The file extension that fits the plain font `font`: `otf` for PostScript outlines, `ttc` for
@@ -100,7 +218,7 @@ fn woff_unpacked_len(data: &[u8]) -> Option<u64> {
 
 /// Sets `head.checkSumAdjustment` of the single font `font` to fit its bytes, which unpacking
 /// may have laid out differently from the font the web font was made from.
-fn settle_adjustment(font: &mut [u8]) {
+pub(crate) fn settle_adjustment(font: &mut [u8]) {
     let be32 = |b: &[u8], at: usize| b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes);
     let Some(tables) = font.get(4..6).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))) else { return };
     let Some(head) = (0..tables).map(|i| 12 + 16 * i).find(|&r| font.get(r..r + 4) == Some(b"head")) else { return };
@@ -118,7 +236,7 @@ fn settle_adjustment(font: &mut [u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `font` as an uncompressed WOFF file: each table stored as it is, which the format allows.
@@ -162,6 +280,28 @@ mod tests {
         assert_eq!(WebFont::of(&plain), None);
         assert_eq!(plain_extension(&plain), "ttf");
         assert_eq!(crate::check(&plain), crate::check(font), "the plain font checks as the font the WOFF was made from");
+    }
+
+    #[test]
+    fn a_file_read_stops_at_its_cap_and_refuses_what_is_not_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("craft-library-capped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ttf");
+        std::fs::write(&file, [7u8; 64]).unwrap();
+        assert_eq!(read_capped(&file, |_| 64).unwrap().len(), 64);
+        assert_eq!(read_capped(&file, |_| 63).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_capped(&dir, |_| 64).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // A pipe named like a font is refused without waiting for a writer.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.ttf");
+            if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+                assert_eq!(read_font_file(&fifo).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(WebFont::of_regular_file(&fifo).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(WebFont::of_file(&fifo), None);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

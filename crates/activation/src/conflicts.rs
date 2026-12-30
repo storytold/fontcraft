@@ -1,16 +1,19 @@
 //! Conflict detection: before a file is registered, each face it brings is compared by PostScript
 //! name (the name documents and the system look fonts up by) with the fonts installed on the
-//! system, the faces already active, and the other files of the batch.
+//! system, the faces already active, and the other files of the batch. A web font without a family
+//! name is activated under its file's name, so the names made from that are compared with the installed
+//! fonts' families, full names and PostScript names.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use craft::font_catalog::{Catalog, FontEnv, Os, Source};
-use craft_font_library::{FaceId, FileEntry, Stamp, read_file};
+use craft_font_library::{FaceFlags, FaceId, FamilyKey, FileEntry, ScannedFace, Stamp, full_name, read_file};
 use serde_json::Map;
 use skrifa::raw::TableProvider;
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::journal::sha256_file;
 use crate::ledger::{Choice, FileState, Ledger, LedgerFile};
@@ -18,6 +21,10 @@ use crate::ledger::{Choice, FileState, Ledger, LedgerFile};
 /// The file name prefix of the font store's copies in macOS's user font folder, which the store
 /// shares with the user's own fonts.
 const STORE_PREFIX: &str = "Craft-";
+
+/// The families that Linux programs ask for to get the default font of a kind. A font called so is
+/// used in its place.
+const GENERIC: [&str; 8] = ["serif", "sans-serif", "sans", "monospace", "mono", "cursive", "fantasy", "system-ui"];
 
 /// Where an installed font comes from, by its folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,7 +127,8 @@ pub struct InstalledFace {
     pub path: PathBuf,
     /// Its index in the file.
     pub index: u32,
-    /// Its id; `None` when the file can't be read as a font.
+    /// Its id; `None` when the file can't be read as a font, or was found by a name made from a file's
+    /// name.
     pub face: Option<FaceId>,
     /// Where it comes from.
     pub origin: Origin,
@@ -140,7 +148,8 @@ struct ReadFile {
     faces: Vec<(u32, Option<String>, FaceId)>,
 }
 
-/// The faces installed on the system by lower-cased PostScript name, from a [`Catalog`]'s scan.
+/// The faces installed on the system by lower-cased PostScript name and by any of their names, from
+/// a [`Catalog`]'s scan.
 /// Face ids are read from a file only when a face of a batch has one of its names, and kept
 /// while the file's stamp holds. Refreshing and classifying read files: off the UI thread.
 pub struct InstalledIndex {
@@ -148,13 +157,16 @@ pub struct InstalledIndex {
     /// The catalog's id and generation the names come from.
     from: Option<(u64, u64)>,
     names: HashMap<String, Vec<Listed>>,
+    /// By [`InstalledIndex::name_key`] of a family, full name or PostScript name: the files with a font
+    /// called so, each with the index of its first one.
+    called: HashMap<String, BTreeMap<PathBuf, u32>>,
     read: HashMap<PathBuf, ReadFile>,
 }
 
 impl InstalledIndex {
     /// An empty index whose origins follow `places`.
     pub fn new(places: Places) -> InstalledIndex {
-        InstalledIndex { places, from: None, names: HashMap::new(), read: HashMap::new() }
+        InstalledIndex { places, from: None, names: HashMap::new(), called: HashMap::new(), read: HashMap::new() }
     }
 
     /// Brings the index up to date with `catalog`'s last scan (the first scan runs here when none
@@ -167,11 +179,21 @@ impl InstalledIndex {
             return false;
         }
         self.names.clear();
+        self.called.clear();
         for info in faces {
             if info.source != Source::System {
                 continue;
             }
-            let (Some(path), Some(name)) = (info.path, info.postscript_name) else { continue };
+            let Some(path) = info.path else { continue };
+            let localized = info.localized_families.into_iter().map(|other| other.name);
+            // The catalog gives a named instance no full name; systems make it from the family and style.
+            let full = info.full_name.unwrap_or_else(|| full_name(&info.family, &info.style));
+            let names = [Some(info.family), info.legacy_family, Some(full), info.postscript_name.clone()];
+            for name in names.into_iter().flatten().chain(localized) {
+                let key = InstalledIndex::name_key(&name);
+                self.called.entry(key).or_default().entry(path.clone()).or_insert(info.index);
+            }
+            let Some(name) = info.postscript_name else { continue };
             self.names.entry(name.to_lowercase()).or_default().push(Listed { path, index: info.index });
         }
         let listed: HashSet<&Path> = self.names.values().flatten().map(|l| l.path.as_path()).collect();
@@ -190,6 +212,39 @@ impl InstalledIndex {
             .filter(|(name, id)| !name.is_empty() && self.named(&name.to_lowercase(), &ours).iter().any(|o| o.face == Some(*id)))
             .map(|(_, id)| id)
             .collect()
+    }
+
+    /// `name` as names are compared: by its letters and digits, as the suite's apps look fonts up, so
+    /// `arial-bold` is Arial Bold. Ignores case and how accents are encoded (macOS can decompose them
+    /// in file names). A name of symbols only is compared as it is.
+    fn name_key(name: &str) -> String {
+        let name: String = name.to_lowercase().nfc().collect();
+        let key = FamilyKey::of(&name);
+        if key.0.is_empty() { name } else { key.0.to_string() }
+    }
+
+    /// The generic family that `name` is taken for: fontconfig (Linux) ignores case and spaces.
+    fn generic(&self, name: &str) -> Option<&'static str> {
+        let name = name.to_lowercase().replace(' ', "");
+        GENERIC.into_iter().find(|generic| self.places.os == Os::Unix && *generic == name)
+    }
+
+    /// The names the plain copy of `face` gets from its file's name: its family, and for a font's own
+    /// face its full name, which can be its legacy family.
+    fn names_from_file(face: &ScannedFace) -> Vec<String> {
+        if !face.flags.contains(FaceFlags::FILE_NAMED) {
+            return Vec::new();
+        }
+        let full = (!face.flags.contains(FaceFlags::INSTANCE)).then(|| full_name(&face.family, &face.style));
+        [Some(face.family.clone()), full].into_iter().flatten().collect()
+    }
+
+    /// The first file, by path, with an installed font that has the name `key`
+    /// ([`InstalledIndex::name_key`]) and isn't one of `ours`.
+    fn first_called(&self, key: &str, ours: &Ours) -> Option<InstalledFace> {
+        let is_installed = |path: &Path| !ours.has_path(path) && file_id(path).is_some_and(|id| !ours.has_id(&id));
+        let (path, index) = self.called.get(key)?.iter().find(|(path, _)| is_installed(path))?;
+        Some(InstalledFace { path: path.clone(), index: *index, face: None, origin: self.places.origin(path) })
     }
 
     /// The installed faces called `name` (lower-cased) that aren't `ours`.
@@ -271,11 +326,15 @@ pub enum Conflict {
     Installed(InstalledFace),
     /// A different face the operating system ships has the name: blocked, with no override.
     OsShipped(InstalledFace),
-    /// Different installed faces have the name. Default: skip; "activate anyway" is remembered
-    /// in the ledger's choices ([`choice`]), and `remembered` says every one of them was.
+    /// Different installed faces have the PostScript name, or a name the file's name gives the face.
+    /// Default: skip; "activate anyway" is remembered in the ledger's choices ([`choice`],
+    /// [`generic_choice`]), and `remembered` says every one of them was.
     WithInstalled {
-        /// The installed faces.
+        /// The installed faces; of those with a name made from the file's name, the first.
         others: Vec<InstalledFace>,
+        /// The file's name gives the face this name, which Linux programs ask for to get the default
+        /// font of a kind. No file has it.
+        generic: Option<String>,
         /// The user chose to activate anyway over each of them, and none of their files changed since.
         remembered: bool,
     },
@@ -317,8 +376,9 @@ pub struct Finding {
     pub path: PathBuf,
     /// The face.
     pub face: FaceId,
-    /// Its PostScript name.
-    pub postscript: String,
+    /// The name in conflict: its PostScript name, or when that isn't, the first in conflict of those
+    /// made from the file's name.
+    pub name: String,
     /// What stands in its way.
     pub conflict: Conflict,
 }
@@ -370,27 +430,57 @@ pub fn classify<'a>(
     let mut group_of: HashMap<String, usize> = HashMap::new();
     for entry in &batch {
         let path = &entry.key.path;
+        // The names looked up that come from the file's name, and the families whose names were asked
+        // about: once for the file, not for each face.
+        let mut looked_up: HashSet<String> = HashSet::new();
+        let mut asked: HashSet<&str> = HashSet::new();
         for face in &entry.faces {
-            let Some(postscript) = face.postscript_name.as_deref().filter(|n| !n.is_empty()) else { continue };
-            let name = postscript.to_lowercase();
-            let finding = |conflict| Finding { path: path.clone(), face: face.id, postscript: postscript.to_owned(), conflict };
+            let family = face.family.as_str();
+            let postscript = face.postscript_name.as_deref().filter(|n| !n.is_empty());
+            let name = postscript.map(str::to_lowercase);
+            let finding = |name: &str, conflict| Finding { path: path.clone(), face: face.id, name: name.to_owned(), conflict };
 
-            let others = installed.named(&name, &ours);
+            // The copy's PostScript name differs from one made from the file's name, so that one
+            // blocks nothing, and a question about the file's name stands for it.
+            let from_file = face.postscript_from_file();
+            let mut others = match &name {
+                Some(name) if !(from_file && asked.contains(family)) => installed.named(name, &ours),
+                _ => Vec::new(),
+            };
+            let mut called = postscript.filter(|_| !others.is_empty()).map(str::to_owned);
             if let Some(same) = others.iter().find(|o| o.face == Some(face.id)) {
-                out.faces.push(finding(Conflict::Installed(same.clone())));
+                out.faces.push(finding(called.as_deref().unwrap_or(family), Conflict::Installed(same.clone())));
                 continue;
             }
-            if let Some(shipped) = others.iter().find(|o| o.origin == Origin::OsShipped) {
-                out.faces.push(finding(Conflict::OsShipped(shipped.clone())));
+            if let Some(shipped) = others.iter().find(|o| o.origin == Origin::OsShipped && !from_file) {
+                out.faces.push(finding(called.as_deref().unwrap_or(family), Conflict::OsShipped(shipped.clone())));
                 continue;
             }
-            if !others.is_empty() {
-                let remembered = others.iter().all(|o| remembered(ledger, face.id, o));
-                out.faces.push(finding(Conflict::WithInstalled { others, remembered }));
+            let mut generic = None;
+            for name in InstalledIndex::names_from_file(face) {
+                let key = InstalledIndex::name_key(&name);
+                if looked_up.contains(&key) {
+                    continue;
+                }
+                let other = installed.first_called(&key, &ours);
+                looked_up.insert(key);
+                let kind = installed.generic(&name);
+                if other.is_some() || kind.is_some() {
+                    asked.insert(family);
+                    called.get_or_insert(name);
+                }
+                others.extend(other.filter(|other| !others.iter().any(|o| o.path == other.path)));
+                generic = generic.or(kind.map(str::to_owned));
             }
+            if !others.is_empty() || generic.is_some() {
+                let remembered = others.iter().all(|o| remembered(ledger, face.id, o))
+                    && generic.as_deref().is_none_or(|name| ledger.choices.contains(&generic_choice(face.id, name)));
+                out.faces.push(finding(called.as_deref().unwrap_or(family), Conflict::WithInstalled { others, generic, remembered }));
+            }
+            let (Some(postscript), Some(name)) = (postscript, name) else { continue };
             let mine: Vec<ActiveFace> = active.get(&name).into_iter().flatten().filter(|a| a.face != Some(face.id)).cloned().collect();
             if !mine.is_empty() {
-                out.faces.push(finding(Conflict::WithActive(mine)));
+                out.faces.push(finding(postscript, Conflict::WithActive(mine)));
             }
 
             let this = BatchFace { path: path.clone(), index: face.index, face: face.id };
@@ -432,6 +522,12 @@ fn remembered(ledger: &Ledger, face: FaceId, other: &InstalledFace) -> bool {
 /// be read.
 pub fn choice(face: FaceId, other: &InstalledFace) -> Option<Choice> {
     Some(Choice { face, path: other.path.clone(), sha256: sha256_file(&other.path)?, extra: Map::new() })
+}
+
+/// The ledger's record of "activate anyway" for `face` under the name `generic`, which
+/// no file has: the name is in the path's place, without a sha256.
+pub fn generic_choice(face: FaceId, generic: &str) -> Choice {
+    Choice { face, path: generic.into(), sha256: String::new(), extra: Map::new() }
 }
 
 /// `head.fontRevision` of face `index` of the file, as its 16.16 bits.

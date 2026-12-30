@@ -24,6 +24,8 @@ use super::{Library, Place, Problem};
 #[derive(Debug, Default)]
 pub struct State {
     asked: Vec<Asked>,
+    /// How often [`follow`] had a problem to tell, which may be the same as the one before.
+    pub(super) misses: u64,
 }
 
 /// A face asked to be active.
@@ -405,5 +407,6 @@ pub(super) fn follow(library: &mut Library) {
     let count = |missed: Missed| asked.iter().filter(|asked| asked.missed == Some(missed)).count();
     let unused = Unused { gone: count(Missed::Gone), elsewhere: count(Missed::Elsewhere) };
     asked.retain(|asked| asked.missed.is_none());
+    library.copies.misses += 1;
     library.problem = Some(Problem::CopyUnused(unused));
 }

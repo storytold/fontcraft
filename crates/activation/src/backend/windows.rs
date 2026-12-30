@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::thread;
 
 use crate::backend::{Artifact, FileJob, OsError, OsFonts};
 
@@ -16,6 +17,11 @@ impl Windows {
         Self
     }
 }
+
+/// The most files unloaded at the same moment.
+const MOST_AT_ONCE: usize = 256;
+/// The stack of a thread that unloads one file: it makes a few system calls.
+const UNLOAD_STACK: usize = 256 * 1024;
 
 /// Whether a file starting with `magic` has CFF outlines (an OpenType font with an `OTTO` tag).
 fn is_cff(magic: &[u8]) -> bool {
@@ -94,6 +100,35 @@ impl Windows {
     }
 }
 
+fn unregister_one(artifact: &Artifact) -> Result<(), OsError> {
+    let (value, path) = registry_parts(artifact).ok_or_else(|| OsError::Failed("not a registry artifact".into()))?;
+    let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    if in_system_font_folder(path, env("WINDIR").as_deref(), env("LOCALAPPDATA").as_deref()) {
+        log::warn!("not unregistering {value}: {} is in a system font folder", path.display());
+        return Ok(());
+    }
+    craft::font_os_windows::unregister(value, path).map_err(|e| OsError::Failed(format!("unregistering {} from Windows: {e}", path.display())))
+}
+
+/// `call` on each of `items`, each on a thread of its own, at most [`MOST_AT_ONCE`] at a time; the
+/// answers in the order of `items`. One that gets no thread is done here.
+fn at_once<T: Sync, R: Send>(items: &[T], call: impl Fn(&T) -> Result<R, OsError> + Sync) -> Vec<Result<R, OsError>> {
+    if let [only] = items {
+        return vec![call(only)];
+    }
+    let call = &call;
+
+    let wave = |wave: &[T]| -> Vec<Result<R, OsError>> {
+        thread::scope(|scope| {
+            let start = |item| thread::Builder::new().stack_size(UNLOAD_STACK).spawn_scoped(scope, move || call(item)).ok();
+            let threads: Vec<_> = wave.iter().map(start).collect();
+            let failed = |_| Err(OsError::Failed("the call into Windows failed".into()));
+            wave.iter().zip(threads).map(|(item, thread)| thread.map_or_else(|| call(item), |thread| thread.join().unwrap_or_else(failed))).collect()
+        })
+    };
+    items.chunks(MOST_AT_ONCE).flat_map(wave).collect()
+}
+
 impl OsFonts for Windows {
     fn artifact(&self, job: &FileJob) -> Result<Artifact, OsError> {
         let mut magic = [0u8; 4];
@@ -107,20 +142,10 @@ impl OsFonts for Windows {
         jobs.iter().map(|j| self.register_one(j)).collect()
     }
 
+    /// Windows takes up to about half a second to let go of a font, and answers all the calls that
+    /// wait for it together, so the files go at the same moment instead of one after the other.
     fn unregister(&self, artifacts: &[Artifact]) -> Vec<Result<(), OsError>> {
-        artifacts
-            .iter()
-            .map(|a| {
-                let (value, path) = registry_parts(a).ok_or_else(|| OsError::Failed("not a registry artifact".into()))?;
-                let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
-                if in_system_font_folder(path, env("WINDIR").as_deref(), env("LOCALAPPDATA").as_deref()) {
-                    log::warn!("not unregistering {value}: {} is in a system font folder", path.display());
-                    return Ok(());
-                }
-                craft::font_os_windows::unregister(value, path)
-                    .map_err(|e| OsError::Failed(format!("unregistering {} from Windows: {e}", path.display())))
-            })
-            .collect()
+        at_once(artifacts, unregister_one)
     }
 
     fn is_registered(&self, artifact: &Artifact) -> bool {
@@ -139,6 +164,30 @@ impl OsFonts for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows answers the calls that wait for it together, so every file has to be asked for
+    /// before the first answer comes.
+    #[test]
+    fn files_are_asked_for_at_the_same_moment_and_answered_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let in_use = || OsError::Failed("in use".into());
+        let items: Vec<usize> = (0..40).collect();
+        let (asked, deadline) = (AtomicUsize::new(0), Instant::now() + Duration::from_secs(20));
+        let answers = at_once(&items, |&item| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            while asked.load(Ordering::SeqCst) < items.len() {
+                if Instant::now() > deadline {
+                    return Err(OsError::Failed("asked for alone".into()));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if item == 7 { Err(in_use()) } else { Ok(item) }
+        });
+        let expected: Vec<Result<usize, OsError>> = items.iter().map(|&item| if item == 7 { Err(in_use()) } else { Ok(item) }).collect();
+        assert_eq!(answers, expected);
+    }
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()

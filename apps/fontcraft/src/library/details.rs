@@ -21,18 +21,18 @@ use craft::ui::display::{Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Menu;
-use craft::ui::primitives::{IconSpec, TextRun};
+use craft::ui::primitives::{ContentPainterCx, IconSpec, TextRun};
 use craft::ui::runtime::commands::{FireSource, fire};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
 use craft::ui::runtime::{frame, measure};
-use craft::ui::sections::{Panel, Section};
+use craft::ui::sections::Section;
 use craft::ui::style::{DataColor, StyleCx, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::SelectableText;
 use craft_font_activation::FaceState;
 use craft_font_library::traits::script_codes;
-use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, FileEntry, Snapshot, View};
+use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, FileEntry, Issue, Snapshot, View};
 
 use super::activation::{Change, Target};
 use super::also_in::AlsoIn;
@@ -44,6 +44,7 @@ use super::marks_ui::{self, Edit, Request};
 use super::preview::Preview;
 use super::{Action, Library, Place, styles, tabs};
 use crate::prefs::DetailsTab;
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// What the details pane keeps between frames, and with it the rule of when it shows.
@@ -162,6 +163,9 @@ const FACT_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content, ColumnWidth::fill(
 const HEADER_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 /// The activation switch and its words, then the family menu and the favourite star.
 const ACTIVATION_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::Content, ColumnWidth::Content];
+/// The most characters of a designer's name in the line under the family's name: a few lines in the
+/// narrowest pane.
+const NAME_CHARS: usize = 120;
 /// The name's band, as a multiple of the page title's size.
 const NAME_BAND: f32 = 1.6;
 
@@ -338,7 +342,7 @@ fn fill(ui: &mut Ui, library: &mut Library) {
     let mut preview = std::mem::take(&mut library.details.preview);
     preview.of(&key);
     library.refresh_sources(&words);
-    Panel::new(words.details.clone()).show(ui, |ui, _| {
+    scrolls::panel(ui, words.details.clone(), |ui, visible| {
         header(ui, library, &snapshot, family, &words);
         activation_line(ui, library, &snapshot, family, &words, focus);
         marks(ui, library, &snapshot, family, &words);
@@ -363,11 +367,13 @@ fn fill(ui: &mut Ui, library: &mut Library) {
         match tab {
             DetailsTab::Styles => styles::show(ui, library, &words, &key),
             DetailsTab::Info => info(ui, library, &snapshot, family, &words),
-            DetailsTab::Glyphs => bounded(ui, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Glyphs => bounded(ui, visible, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Test if tabs::test::fills_pane(library) => {
+                bounded(ui, visible, |ui| tabs::test::show(ui, library, &words, &key, &mut preview))
+            }
             DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
-            DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Features => bounded(ui, visible, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Variable => bounded(ui, visible, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
             DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
         }
     });
@@ -429,12 +435,11 @@ fn has_variable_face(snapshot: &Snapshot, family: &Family) -> bool {
 /// less room it takes the whole visible height and the pane scrolls the header away.
 const BOUNDED_SHARE: f32 = 0.5;
 
-/// Fills the rest of the pane's visible height under the tab strip. The pane's body scrolls and
+/// Fills the rest of the pane's height `visible` under the tab strip. The pane's body scrolls and
 /// so offers unbounded height; a grid or an editor needs a fixed room, which also keeps it from
 /// handing its scrolling to the pane. The height comes from where the body starts in the pane's
 /// content, so it stays the same while the pane scrolls.
-fn bounded(ui: &mut Ui, mut body: impl FnMut(&mut Ui)) {
-    let visible = ui.clip_rect().height();
+fn bounded(ui: &mut Ui, visible: f32, mut body: impl FnMut(&mut Ui)) {
     let room = visible - (ui.cursor().top() - ui.min_rect().top());
     let height = if room >= visible * BOUNDED_SHARE { room } else { visible };
     Stack::new().fill_width().room_height(height).show(ui, |ui, _| body(ui));
@@ -469,9 +474,17 @@ fn header(ui: &mut Ui, library: &Library, snapshot: &Arc<Snapshot>, family: &Fam
     let count = u64::from(family.faces.end - family.faces.start);
     let mut parts = vec![words.styles.text(count, &env.format().integer(count)).to_string()];
     parts.extend(library.sources.family(&family.key).map(|source| source.to_string()));
-    parts.extend(designer(snapshot, family));
-    // A font can hold a designer's name of any length, which would push the tabs out of the pane.
-    let text = Text::new(parts.join(words.detail_join.as_str())).shade(Shade::Muted).elide(Elide::End);
+    // A font can hold a designer's name of any length and with line breaks, which would push the
+    // tabs out of the pane: the line wraps, and the Info tab has the whole name.
+    parts.extend(designer(snapshot, family).map(|name| cut_name(&super::samples::one_line(&name))));
+    let line = parts.join(words.detail_join.as_str());
+    // Craft makes a wrapping text as wide as its widest word, so a line with a word wider than the
+    // pane is cut on one row instead.
+    let room = ui.available_width();
+    let painter = ContentPainterCx::new(ui.painter().clone(), &env, env.ink);
+    let too_wide = painter
+        .with_draw(|draw| line.split_whitespace().any(|word| draw.layout(&TextRun::new(word).role(TypeRole::Body), f32::INFINITY).size().x > room));
+    let text = Text::new(line).shade(Shade::Muted).elide(if too_wide { Elide::End } else { Elide::Off });
     match library.sources.family_path(&family.key) {
         Some(path) => text.tooltip(Label::from(path.to_owned())).show(ui),
         None => text.show(ui),
@@ -522,6 +535,14 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
             IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).id_salt("close").show(ui);
         }
     });
+}
+
+/// `name` up to [`NAME_CHARS`] characters, with an ellipsis for the rest.
+fn cut_name(name: &str) -> String {
+    match name.char_indices().nth(NAME_CHARS) {
+        Some((end, _)) => format!("{}…", name[..end].trim_end()),
+        None => name.to_owned(),
+    }
 }
 
 /// The designer the family's sample face names, when it names one.
@@ -842,6 +863,9 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             }
         }
         let findings = match &file.check {
+            Some(Check::Ok | Check::Warn(_)) if scanned.flags.contains(FaceFlags::FILE_NAMED) => Some(words.fact_no_name.as_str().to_owned()),
+            // Only a web font has this as a warning. It is about the file, so it can be of another face.
+            Some(Check::Warn(issues)) if issues.iter().any(Issue::in_names) => Some(words.fact_names_missing.as_str().to_owned()),
             Some(Check::Ok | Check::Warn(_)) => Some(words.fact_no_findings.as_str().to_owned()),
             Some(Check::Damaged(issues)) => {
                 Some(issues.iter().map(|issue| styles::issue_text(issue, words)).collect::<Vec<_>>().join(words.outcome_join.as_str()))

@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use craft::behavior::Selection;
 use craft::egui::{Context, Ui};
@@ -16,7 +17,7 @@ use craft::host::Host;
 use craft::i18n::{DateTime, Format, TimeZone};
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Radio, RadioGroup};
-use craft::ui::contract::{Bind, Gap, Politeness, Props as _, Scroll, Show as _, ShowContainer as _, announce};
+use craft::ui::contract::{Bind, Gap, Politeness, Props as _, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{Dialog, DialogHost, DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::layout_components::Stack;
@@ -29,6 +30,7 @@ use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, Stamp, View, 
 use super::marks_ui::{Edit, Mark, Request};
 use super::{Action, Library, Place, trash};
 use crate::prefs::{FolderImport, InLibrary, SamePlace};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The name of the app's own import folder, in its data folder, used while no standard folder
@@ -59,9 +61,22 @@ pub struct State {
     note: Option<Note>,
     /// Imported faces to activate once the library has read them.
     activate: Vec<FaceId>,
+    /// When the last import that asked for an activation ended.
+    ended: Option<Instant>,
 }
 
+/// How long an import counts as under way for the fonts it is to activate while the library reads
+/// nothing. The library sees new files after a moment, and never one that is gone again by then.
+const ACTIVATES_WITHIN: Duration = Duration::from_secs(10);
+
 impl State {
+    /// Whether an import is not over: its files, or the fonts it is to activate, are still waited
+    /// for. `reading` is whether the library reads files.
+    pub(super) fn busy(&self, reading: bool) -> bool {
+        let activates = !self.activate.is_empty() && (reading || self.ended.is_some_and(|ended| ended.elapsed() < ACTIVATES_WITHIN));
+        !self.idle() || !self.queued.is_empty() || activates
+    }
+
     /// Whether nothing is under way or waiting for an answer.
     fn idle(&self) -> bool {
         self.waiting.is_none() && self.prompt.is_none() && self.running.is_none() && self.asking.is_none()
@@ -568,6 +583,9 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     }
     if prefs.activate {
         library.import.activate.extend(report.faces.iter().copied());
+        library.import.ended = Some(Instant::now());
+        // An update that waits for this import asks again then, also when nothing else wakes the app.
+        library.repaint.request_repaint_after(ACTIVATES_WITHIN);
     }
     let mut keys: Vec<FamilyKey> = Vec::new();
     for id in &report.select {
@@ -710,7 +728,7 @@ impl ClashDialog {
     fn body(&mut self, ui: &mut Ui, words: &LibraryWords) {
         let (same, other, replace, copy) = (&self.same, &self.other, self.replace, self.copy);
         let answer = &mut self.answer;
-        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        scrolls::nested(ui, Stack::new().fill(), Gap::Row, |ui| {
             if let Some((text, lines)) = same {
                 Text::new(text.clone()).show(ui);
                 for line in lines {

@@ -8,6 +8,7 @@ pub(crate) mod browse;
 pub(crate) mod clash;
 pub(crate) mod details;
 pub(crate) mod faces;
+pub(crate) mod facets;
 pub(crate) mod jobs;
 pub(crate) mod legal;
 pub(crate) mod samples;

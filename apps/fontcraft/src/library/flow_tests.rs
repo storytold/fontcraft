@@ -24,6 +24,7 @@ use craft::ui::runtime::frame;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::shell::{AppShell, WindowDialogs};
 use craft::ui::testing::{Fixture, Room, pointer};
+use craft_font_activation::ledger::BACKUP;
 use craft_font_activation::{Fake, OsError};
 use craft_font_library::{FamilyKey, Grouping, MarksStore, Standing, View};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
@@ -42,7 +43,7 @@ use crate::words::LibraryWords;
 const READ_WAIT: Duration = Duration::from_secs(20);
 
 /// A folder of its own under the system's temporary folder, removed when dropped.
-pub(super) struct TempFolder(pub(super) PathBuf);
+pub(crate) struct TempFolder(pub(crate) PathBuf);
 
 impl Drop for TempFolder {
     fn drop(&mut self) {
@@ -121,7 +122,7 @@ fn seen(fx: &Fixture) -> Vec<String> {
 }
 
 /// A temporary folder named for this process and `what`, empty.
-pub(super) fn temp_folder(what: &str) -> TempFolder {
+pub(crate) fn temp_folder(what: &str) -> TempFolder {
     let folder = TempFolder(std::env::temp_dir().join(format!("fontcraft-{what}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&folder.0);
     std::fs::create_dir_all(&folder.0).expect("the folder is made");
@@ -541,13 +542,38 @@ fn after_a_click_on_a_family_the_arrows_move_through_the_families_and_enter_and_
 }
 
 /// `font` with one byte of its glyph data changed: a different face with the same names.
-fn edited(font: &[u8]) -> Vec<u8> {
+pub(crate) fn edited(font: &[u8]) -> Vec<u8> {
+    edited_by(font, 1)
+}
+
+/// [`edited`], a different face for each `by`.
+fn edited_by(font: &[u8], by: u8) -> Vec<u8> {
+    with_table(font, b"glyf", |table| table[table.len() / 2] ^= by)
+}
+
+/// `Hack` under the name `name`, as long as its own.
+fn hack_named(name: &str) -> Vec<u8> {
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    assert_eq!(name.len(), 4, "the name takes the room of the font's own");
+    with_table(HACK_REGULAR, b"name", |table| {
+        for (from, to) in [(wide("Hack"), wide(name)), (b"Hack".to_vec(), name.as_bytes().to_vec())] {
+            for at in 0..=table.len() - from.len() {
+                if table[at..].starts_with(&from) {
+                    table[at..at + to.len()].copy_from_slice(&to);
+                }
+            }
+        }
+    })
+}
+
+/// `font` with its table `tag` changed by `change`.
+fn with_table(font: &[u8], tag: &[u8; 4], change: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
     let mut font = font.to_vec();
     let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"glyf").expect("a glyf table");
+    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == tag).expect("the table");
     let (offset, len) = (be32(&font, record + 8) as usize, be32(&font, record + 12) as usize);
-    font[offset + len / 2] ^= 1;
+    change(&mut font[offset..offset + len]);
     let mut table = font[offset..offset + len].to_vec();
     table.resize(len.next_multiple_of(4), 0);
     let sum = table.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(be32(w, 0)));
@@ -600,6 +626,63 @@ fn cancelling_a_decision_skips_every_font_in_it() {
     library.sync(true);
     assert!(fake.registered().is_empty(), "nothing is active");
     assert!(library.activation.state().decision.is_none(), "the decision is closed");
+}
+
+/// The worker's question can give way to another between the pass that shows it and the user's answer,
+/// which is no answer to the other one.
+#[test]
+fn cancelling_a_question_leaves_the_one_that_took_its_place_open() {
+    let (fonts, ledger, system) = (temp_folder("replaced"), temp_folder("replaced-ledger"), temp_folder("replaced-system"));
+    std::fs::write(system.0.join("Hack-Regular.ttf"), edited(HACK_REGULAR)).expect("an installed font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![system.0.join("Hack-Regular.ttf")]);
+    ask_about_hack(&mut fx, &shared);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.deactivate_all();
+        let hack = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the requests");
+    }
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the answer");
+    }
+    fx.settle();
+    assert!(on_screen(&fx, "Activate anyway"), "the new question is asked: {:?}", seen(&fx));
+}
+
+/// A dismissed error stays away while the app only looks at the fonts again, and the same failure of
+/// another request shows.
+#[test]
+fn a_dismissed_activation_error_shows_again_with_the_next_failure() {
+    let (fonts, ledger) = (temp_folder("dismiss-error"), temp_folder("dismiss-error-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    activate_hack(&mut fx, &shared);
+    // A folder in the place of the ledger's backup, so no change is saved.
+    let _ = std::fs::remove_file(ledger.0.join(BACKUP));
+    std::fs::create_dir(ledger.0.join(BACKUP)).expect("the folder is made");
+    let run = |fx: &mut Fixture, ask: fn(&mut Library)| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            ask(library);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        }
+        fx.settle();
+    };
+    let told = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.contains("couldn't be saved"));
+    run(&mut fx, Library::deactivate_all);
+    assert!(told(&fx), "{:?}", seen(&fx));
+    let dismiss = fx.by_label("Dismiss").expect("the notice can be closed");
+    fx.click(&dismiss).settle();
+    assert!(!told(&fx), "closing takes the notice away");
+    run(&mut fx, Library::rescan);
+    assert!(!told(&fx), "nothing failed since");
+    run(&mut fx, Library::deactivate_all);
+    assert!(told(&fx), "another request failed: {:?}", seen(&fx));
 }
 
 /// Activates Hack and waits until the worker is done.
@@ -3165,6 +3248,37 @@ fn a_woff2_file_in_a_library_folder_lists_its_family_draws_its_sample_and_names_
     assert!(on_screen(&fx, "WOFF2"), "the Info tab names the format: {:?}", seen(&fx));
 }
 
+#[test]
+fn a_woff2_file_without_names_is_activated_under_its_file_name_and_info_says_so() {
+    let (fonts, ledger) = (temp_folder("woff2-unnamed"), temp_folder("woff2-unnamed-ledger"));
+    let mut plain = include_bytes!("testdata/SliderTest-Variable.ttf").to_vec();
+    let tables = usize::from(u16::from_be_bytes([plain[4], plain[5]]));
+    let name = (0..tables).map(|i| 12 + 16 * i).find(|&at| plain[at..at + 4] == *b"name").expect("the font has names");
+    plain[name + 3] = b'~';
+    let packed = craft::font_subset::encode_woff2(&plain, craft::font_subset::Quality::OnDemand).expect("the font is packed");
+    std::fs::write(fonts.0.join("From File.woff2"), packed).expect("a font is written");
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let unnamed = family(library, "From File");
+        library.change_activation(&Target::Families(vec![unnamed.clone()]), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        library.selection = Selection::single(unnamed);
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+    }
+    let registered: Vec<_> = fake.registered().into_iter().collect();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    let copy = std::fs::read(registered[0].file()).expect("the plain font is written");
+    assert!(!craft_font_library::check(&copy).is_damaged(), "{:?}", craft_font_library::check(&copy));
+    assert_eq!(craft_font_library::read_file(registered[0].file()).expect("it is read").faces[0].family, "From File");
+
+    let says = |fx: &Fixture| seen(fx).iter().any(|text| text.starts_with("The font has no family name inside."));
+    settle_until(&mut fx, says);
+    assert!(says(&fx), "{:?}", seen(&fx));
+}
+
 /// Whether `library` has the face of the family `name` registered from the file at `path`.
 fn active_from(library: &Library, name: &str, path: &std::path::Path) -> bool {
     let key = family(library, name);
@@ -3302,6 +3416,8 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     }
     assert!(on_screen(&fx, "Fonts Already in the Library"), "the dialog asks: {:?}", seen(&fx));
     assert!(on_screen(&fx, "Replace the file in the import folder"), "Replace is offered for a font in the import folder");
+    let working = || shared.borrow().as_ref().expect("open").working();
+    assert!(working(), "an update waits for the import before it closes the app");
 
     let skip = fx.by_label("Skip them").unwrap_or_else(|| panic!("Skip is offered: {:?}", seen(&fx)));
     fx.click(&skip).settle();
@@ -3315,6 +3431,8 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     assert!(!on_screen(&fx, "Fonts Already in the Library"), "the dialog is closed");
     assert!(on_screen(&fx, "1 font skipped."), "the note says the font was skipped: {:?}", seen(&fx));
     assert_eq!(before(&fonts.0), was, "the standard folder is unchanged");
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    assert!(!working(), "the import is over");
 }
 
 #[test]
@@ -5655,6 +5773,22 @@ fn opening_and_closing_the_online_page_s_advanced_section_leaves_the_settings_ab
 }
 
 #[test]
+fn a_quit_closes_settings_and_keeps_the_server_typed_there() {
+    let (fonts, ledger, dir) = (temp_folder("quit-settings"), temp_folder("quit-settings-ledger"), temp_folder("quit-settings-store"));
+    let store: Arc<dyn Installer> = Arc::new(store_in(&dir).expect("a store in the folder"));
+    let (mut fx, shared) = open_library_in(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings(), Arc::clone(&store));
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Settings, FireSource::Key);
+    fx.settle();
+    fx.settle();
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.activation_ui.settings.type_server("https://typed.example");
+    crate::settings::close(library, &mut Arc::clone(&store), &LibraryWords::default());
+    assert!(!library.activation_ui.settings.open);
+    assert!(store.preview_service().is_some_and(|server| server.starts_with("https://typed.example")), "{:?}", store.preview_service());
+}
+
+#[test]
 fn a_search_shows_the_collections_and_subfolders_it_finds_by_kind_with_their_counts_and_one_opens_its_place() {
     let (fonts, ledger) = (temp_folder("search-places"), temp_folder("search-places-ledger"));
     // A folder inside the library folder, holding one font.
@@ -7440,7 +7574,6 @@ fn only_a_completed_plain_click_enter_space_or_an_assistive_click_runs_an_empty_
         let away = row.center() + vec2(400.0, 0.0);
         fx.frame(vec![pointer::moved(away)]);
         fx.frame(vec![pointer::release(away)]);
-        fx.hold(Modifiers::NONE);
     }
     fn clicked(fx: &mut Fixture, row: &craft::ui::testing::Target, mods: Modifiers) {
         fx.hold(mods);
@@ -7894,7 +8027,7 @@ fn a_hidden_copy_s_path_and_a_copy_s_file_name_without_a_space_wrap_inside_the_n
 }
 
 /// `font` with every `from` of its Windows names replaced by `to`, which is as long.
-fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
+pub(crate) fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
     let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
     let (from, to) = (wide(from), wide(to));
     assert_eq!(from.len(), to.len(), "the name keeps its length");
@@ -7990,7 +8123,100 @@ fn the_line_under_the_details_pane_s_name_is_one_row_whatever_the_designer_s_nam
             _ => None,
         })
         .collect();
-    assert_eq!(rows, [1], "the line is cut, not wrapped: {:?}", seen(&fx));
+    assert_eq!(rows, [1], "a line break in the name breaks no line: {:?}", seen(&fx));
+}
+
+#[test]
+fn the_line_under_the_details_pane_s_name_wraps_in_a_narrow_pane_and_a_name_without_end_keeps_the_tabs_in_it() {
+    let (fonts, ledger) = (temp_folder("header-wrap"), temp_folder("header-wrap-ledger"));
+    let short = "Tim Holloway (Arabic) and Robert Slimbach (Latin)";
+    let endless = "Everyone who drew a glyph ".repeat(200);
+    let unbroken = "W".repeat(200);
+    std::fs::write(fonts.0.join("Short.ttf"), named_by("Short", short)).expect("a font is written");
+    std::fs::write(fonts.0.join("Endless.ttf"), named_by("Endless", &endless)).expect("a font is written");
+    std::fs::write(fonts.0.join("Unbroken.ttf"), named_by("Unbroken", &unbroken)).expect("a font is written");
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.details.tab = DetailsTab::Styles;
+        prefs.details.width = Some(1.0);
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    for (name, whole, wraps) in [("Short", Some(short), true), ("Endless", None, true), ("Unbroken", None, false)] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, name));
+        }
+        fx.settle();
+        fx.settle();
+        let pane = fx.by_label("Details").expect("the pane shows").rect;
+        let lines: Vec<(String, usize, Rect)> = fx
+            .frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                craft::egui::Shape::Text(text) if pane.contains(text.pos) && text.galley.job.text.starts_with("1 style") => {
+                    Some((text.galley.job.text.clone(), text.galley.rows.len(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(text, rows, rect)] = &lines[..] else { panic!("{name}: one line under the name: {lines:?}") };
+        assert!((*rows > 1) == wraps && pane.contains_rect(*rect), "{name}: inside the pane {pane:?}, a word wider than it cut: {lines:?}");
+        assert!(whole.is_none_or(|whole| text.ends_with(whole)), "{name}: the designer shows whole: {text:?}");
+        let tabs = fx.by_label("Styles").expect("the tabs show").rect;
+        assert!(tabs.bottom() < pane.center().y, "{name}: the tabs stay near the top of {pane:?}: {tabs:?}");
+    }
+}
+
+#[test]
+fn a_style_picked_in_the_features_tab_keeps_the_list_on_screen_while_it_is_read() {
+    let (fonts, ledger) = (temp_folder("features-steady"), temp_folder("features-steady-ledger"));
+    std::fs::write(fonts.0.join("Ubuntu-Black.ttf"), reweighed(UBUNTU_LIGHT, "Light", "Black", 900)).expect("a font is written");
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Features);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    let styles = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let ubuntu = family(library, "Ubuntu");
+        library.selection = Selection::single(ubuntu.clone());
+        let snapshot = &library.snapshot;
+        let family = snapshot.family(&ubuntu).expect("listed");
+        snapshot.faces_of(family).iter().map(|face| (face.id, face.style.to_string())).collect::<Vec<_>>()
+    };
+    assert_eq!(styles.len(), 2, "the two files are styles of one family: {styles:?}");
+    fx.room(vec2(1280.0, 1800.0));
+    settle_until(&mut fx, |fx| style_select(fx).is_some() && on_screen(fx, "Fractions"));
+    let select = style_select(&fx).expect("the style picker");
+    let held = || shared.borrow().as_ref().expect("open").details.preview.face;
+    let (id, other) = styles.iter().find(|(_, style)| text_in(&fx, "Style", style).is_none()).expect("another style");
+    let hold = |on| shared.borrow().as_ref().expect("open").facts.hold_loading(*id, on);
+    hold(true);
+    fx.click(&select).settle();
+    let option = fx.by_label(other).unwrap_or_else(|| panic!("{other} is on offer: {:?}", seen(&fx)));
+    fx.click(&option).settle();
+    assert_eq!(held(), Some(*id), "the style is picked");
+    assert!(text_in(&fx, "Style", other).is_some(), "and the control names it: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "Fractions"), "the list stays while the style is read: {:?}", seen(&fx));
+    hold(false);
+    settle_until(&mut fx, |fx| on_screen(fx, "Fractions"));
+}
+
+#[test]
+fn the_glyphs_search_says_its_whole_hint_in_a_tooltip() {
+    let (fonts, ledger) = (temp_folder("glyphs-hint"), temp_folder("glyphs-hint-ledger"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    fx.advance(1.0);
+    settle_until(&mut fx, |fx| fx.by_label("Find a glyph").is_some());
+    let at = fx.by_label("Find a glyph").expect("the field").rect.center();
+    assert_eq!(tips_at(&mut fx, at), ["Character, U+0026 or name"]);
 }
 
 #[test]
@@ -8661,12 +8887,14 @@ fn online_window(library: &Shared, store: &TempFolder) -> Fixture {
     use craft::font_manager::store::FakeStore;
     let fonts: Rc<RefCell<Option<FontsView>>> = Rc::default();
     library.borrow_mut().as_mut().expect("open").place = Place::Catalogue { source: None };
+    let prefs = settings();
     let mut fx = Fixture::new({
         let (library, fonts) = (Rc::clone(library), Rc::clone(&fonts));
         move |ui| {
             if let (Some(library), Some(fonts)) = (library.borrow_mut().as_mut(), fonts.borrow_mut().as_mut()) {
+                library.sync(true);
                 super::topbar::show(ui, library);
-                view::show(ui, library, fonts);
+                super::toolbar::over_bottom_bar(ui, &prefs, library, |library| library, |ui, library| view::show(ui, library, fonts));
             }
         }
     });
@@ -8675,7 +8903,7 @@ fn online_window(library: &Shared, store: &TempFolder) -> Fixture {
     let catalog = Arc::new(Catalog::new(env).with_font_service(false));
     catalog.rescan();
     let installer = FakeStore::new(store.0.join("store"), std::collections::HashMap::new()).with_index(crate::remote::tests::index());
-    *fonts.borrow_mut() = Some(FontsView::over(fx.ctx(), "en", catalog, Arc::new(installer)));
+    *fonts.borrow_mut() = Some(FontsView::over(fx.ctx(), catalog, Arc::new(installer)));
     fx.settle();
     fx
 }
@@ -8686,11 +8914,11 @@ fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search
     let (_window, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
     let mut fx = online_window(&shared, &store);
     let search = || shared.borrow().as_ref().expect("open").search.clone();
-    // The page opens on the sans serif fonts: Hack, a monospaced one, waits behind the filter.
-    assert!(on_screen(&fx, "Ubuntu") && !on_screen(&fx, "Hack"), "the online sans serif fonts are listed: {:?}", seen(&fx));
+    // Like the library, the page opens on every font.
+    assert!(on_screen(&fx, "Ubuntu") && on_screen(&fx, "Hack"), "every online font is listed: {:?}", seen(&fx));
 
-    // The keyboard is in the page itself, in its sample field.
-    let inside = fx.by_label("Sample text").unwrap_or_else(|| panic!("the page has its sample field: {:?}", seen(&fx)));
+    // The keyboard is in another field, the sample text's.
+    let inside = fx.by_label("Sample text").unwrap_or_else(|| panic!("the window has its sample field: {:?}", seen(&fx)));
     fx.click(&inside).settle();
     fx.key(Key::F, Modifiers::COMMAND).settle();
     run_fired(&mut fx, &shared);
@@ -8714,6 +8942,75 @@ fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search
     run_fired(&mut fx, &shared);
     fx.type_text("ubuntu").settle();
     assert_eq!(search(), "ubuntu", "Find works from a card");
+}
+
+/// The online fonts and the library are one place to work in: the sample text, whether typed or picked from the Samples
+/// menu, and the filters of the one are the other's.
+#[test]
+fn the_online_fonts_and_the_library_share_the_sample_text_and_the_filters() {
+    let (fonts, ledger, store) = (temp_folder("online-shared"), temp_folder("online-shared-ledger"), temp_folder("online-shared-store"));
+    let (mut window, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let system = store.0.join("system/usr/share/fonts");
+    std::fs::create_dir_all(&system).expect("the system's folder is made");
+    std::fs::write(system.join("Ubuntu-Light.ttf"), epaint_default_fonts::UBUNTU_LIGHT).expect("Ubuntu is installed");
+    let mut fx = online_window(&shared, &store);
+    let sample = || shared.borrow().as_ref().expect("open").view.sample.clone();
+    let place = |place: Place| shared.borrow_mut().as_mut().expect("open").place = place;
+
+    let field = fx.by_label("Sample text").unwrap_or_else(|| panic!("the sample bar shows: {:?}", seen(&fx)));
+    fx.click(&field).settle();
+    fx.type_text("Typed online").settle();
+    assert_eq!(sample(), "Typed online");
+    let drawn = |fx: &Fixture, text: &str| fx.texts().iter().filter(|painted| painted.text == text).count();
+    assert!(drawn(&fx, "Typed online") >= 2, "the field and Ubuntu's card show it: {:?}", seen(&fx));
+    place(Place::Library(View::All));
+    window.settle();
+    assert!(drawn(&window, "Typed online") >= 2, "the library's rows show it too: {:?}", seen(&window));
+
+    // A set of characters picked in the library is the online fonts' sample, as it stands.
+    pick_sample(&mut window, None, LibraryWords::default().numerals_punctuation.as_str());
+    let picked = sample();
+    assert_eq!(picked, super::samples::NUMERALS);
+    place(Place::Catalogue { source: None });
+    fx.settle();
+    assert!(drawn(&fx, &picked) >= 2, "Ubuntu's card shows it: {:?}", seen(&fx));
+    assert_eq!(sample(), picked, "showing the online fonts changes nothing");
+
+    // A filter ticked among the online fonts narrows both, and its chip takes it out of both.
+    let mono = fx.by_label("Monospaced").unwrap_or_else(|| panic!("the filter column has the library's sections: {:?}", seen(&fx)));
+    fx.click(&mono).settle();
+    assert!(on_screen(&fx, "Hack") && !on_screen(&fx, "Ubuntu"), "the online fonts are filtered: {:?}", seen(&fx));
+    place(Place::Library(View::All));
+    window.settle();
+    assert!(on_screen(&window, "Hack") && !on_screen(&window, "Ubuntu"), "so is the library: {:?}", seen(&window));
+    place(Place::Catalogue { source: None });
+    fx.settle();
+    let clear = fx.by_label("Clear Filters").unwrap_or_else(|| panic!("the filters can be cleared: {:?}", seen(&fx)));
+    fx.click(&clear).settle();
+    assert!(!shared.borrow().as_ref().expect("open").view.filtered(), "the filters are cleared for both");
+    assert!(on_screen(&fx, "Ubuntu"), "every online font is listed again: {:?}", seen(&fx));
+
+    // The Clear Filters command does what the panel's own link does: it is on while the online fonts are narrowed,
+    // takes out their filters, and leaves the library's own Source alone.
+    let words = LibraryWords::default();
+    let mut commands = Commands::default();
+    let on = |commands: &mut Commands| {
+        commands.update(shared.borrow().as_ref().expect("open"), &words);
+        commands.states().get(&LibraryCommand::ClearFilters.into()).is_some_and(CommandState::is_enabled)
+    };
+    assert!(!on(&mut commands), "nothing narrows the online fonts");
+    let mono = fx.by_label("Monospaced").unwrap_or_else(|| panic!("the filter column has the library's sections: {:?}", seen(&fx)));
+    fx.click(&mono).settle();
+    shared.borrow_mut().as_mut().expect("open").view.filters.sources = vec![crate::prefs::SOURCE_SYSTEM.to_owned()];
+    fx.settle();
+    assert!(!on_screen(&fx, "Ubuntu"), "the online fonts are filtered: {:?}", seen(&fx));
+    assert!(on(&mut commands), "the command is on while a filter narrows the online fonts");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ClearFilters, FireSource::Menu);
+    fx.settle();
+    assert!(on_screen(&fx, "Ubuntu"), "every online font is listed again: {:?}", seen(&fx));
+    let kept = shared.borrow().as_ref().expect("open").view.filters.clone();
+    assert!(kept.properties.is_empty() && kept.sources == [crate::prefs::SOURCE_SYSTEM], "the library's Source stays: {kept:?}");
+    assert!(!on(&mut commands), "nothing is left to clear among the online fonts");
 }
 
 #[test]
@@ -10574,8 +10871,13 @@ const LONG_NAME: &str = "Hack Extraordinarily Long Family Name For Narrow Lists"
 
 /// Hack under the family name `name`, in a name table of its own: a family of its own.
 fn named(name: &str) -> Vec<u8> {
+    named_by(name, "")
+}
+
+/// [`named`] with the designer's name `designer`.
+fn named_by(name: &str, designer: &str) -> Vec<u8> {
     let postscript = name.replace(' ', "");
-    let names = [(1u16, name), (2, "Regular"), (4, name), (6, &*postscript)];
+    let names = [(1u16, name), (2, "Regular"), (4, name), (6, &*postscript), (9, designer)];
     let mut records = [0u16, names.len() as u16, 6 + 12 * names.len() as u16].map(u16::to_be_bytes).concat();
     let mut text = Vec::new();
     for (id, words) in names {
@@ -11696,4 +11998,323 @@ fn a_font_whose_folder_s_file_was_gone_is_not_mentioned_after_deactivate_all() {
     fx.settle();
     let held = shared.borrow();
     assert_eq!(held.as_ref().expect("open").problem(), None, "the later activation went well");
+}
+
+#[test]
+fn deactivating_many_fonts_says_so_in_the_status_bar_until_the_system_let_go_of_them() {
+    let (fonts, ledger) = (temp_folder("deactivate-many"), temp_folder("deactivate-many-ledger"));
+    for at in 10..22 {
+        std::fs::write(fonts.0.join(format!("H{at}.ttf")), hack_named(&format!("Hk{at}"))).expect("a font is written");
+    }
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let all: Vec<FamilyKey> = shared.borrow().as_ref().expect("open").snapshot.families.iter().map(|family| family.key.clone()).collect();
+    let change = |change| shared.borrow_mut().as_mut().expect("open").change_activation(&Target::Families(all.clone()), change);
+    change(super::activation::Change::Activate);
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
+    fx.settle();
+    assert_eq!(fake.registered().len(), all.len(), "every font is active");
+    let says = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.starts_with("Deactivating fonts"));
+    assert!(!says(&fx), "nothing is under way");
+
+    // The system is slow to let go of the fonts.
+    let working = || shared.borrow().as_ref().expect("open").working();
+    let gate = fake.hold();
+    change(super::activation::Change::Deactivate);
+    settle_until(&mut fx, says);
+    assert!(says(&fx), "the status bar says what goes on: {:?}", seen(&fx));
+    assert!(working(), "an update waits for it before it closes the app");
+    drop(gate);
+    settle_until(&mut fx, |fx| !says(fx));
+    assert!(!says(&fx), "it is over: {:?}", seen(&fx));
+    assert!(fake.registered().is_empty(), "every font is off");
+}
+
+/// A library over `fonts` with 60 fonts in two files each, and those files.
+fn library_with_sixty_duplicates(fonts: &TempFolder, ledger: &TempFolder) -> (Fixture, Shared, Vec<PathBuf>) {
+    let (mut fx, shared) = open_library(fonts, ledger, &Arc::new(Fake::default()));
+    let mut copies = Vec::new();
+    for by in 1..=60 {
+        let paths = ["A", "B"].map(|folder| fonts.0.join(folder).join(format!("Ubuntu{by:02}.ttf")));
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+            std::fs::write(path, edited_by(UBUNTU_LIGHT, by)).expect("a font is written");
+        }
+        copies.extend(paths);
+    }
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| copies.iter().all(|path| read_as_on_disk(library, path)));
+    (fx, shared, copies)
+}
+
+/// The copy whose check box or button has the focus on the Duplicates page.
+fn focused_copy(fx: &Fixture, copies: &[PathBuf]) -> Option<usize> {
+    let tree = fx.tree();
+    let path = tree.description_of(tree.focused_key())?;
+    copies.iter().position(|copy| copy.display().to_string() == path)
+}
+
+#[test]
+fn tab_goes_on_from_a_clicked_path_in_the_duplicates_and_back_past_the_top_of_the_view() {
+    let (fonts, ledger) = (temp_folder("duplicates-back"), temp_folder("duplicates-back-ledger"));
+    let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+    let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
+    let over = (Room::Window.size() / 2.0).to_pos2();
+    fx.frame(vec![pointer::moved(over), pointer::wheel(-3000.0)]).settle();
+    // The first copy in view.
+    let boxes = |fx: &Fixture| {
+        let texts = fx.texts();
+        order.iter().position(|copy| texts.iter().any(|text| text.text == copy.display().to_string()))
+    };
+    let first = boxes(&fx).unwrap_or_else(|| panic!("copies are in view: {:?}", seen(&fx)));
+    assert!(first > 20, "the list is far down: {first}");
+    let click = |fx: &mut Fixture, copy: usize| {
+        let path = order[copy].display().to_string();
+        let at = fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0)).expect("in view");
+        fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+        fx.frame(vec![pointer::release(at)]).settle();
+        assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
+    };
+    // A path takes the focus from a click, to be selected, but Tab passes over it.
+    click(&mut fx, first);
+    fx.key(Key::Tab, Modifiers::NONE).settle();
+    assert_eq!(focused_copy(&fx, &order), Some(first + 1), "Tab goes on at the next copy");
+    let first = boxes(&fx).expect("copies are in view");
+    click(&mut fx, first);
+    for copy in (first - 8..=first).rev() {
+        fx.key(Key::Tab, Modifiers::SHIFT).settle();
+        let name = {
+            let tree = fx.tree();
+            tree.name_of(tree.focused_key()).unwrap_or_default().to_string()
+        };
+        assert!(name.contains(&order[copy].display().to_string()), "Shift+Tab goes back to the button of copy {copy}, not to {name:?}");
+        fx.key(Key::Tab, Modifiers::SHIFT).settle();
+        assert_eq!(focused_copy(&fx, &order), Some(copy), "and then to its check box");
+    }
+}
+
+#[test]
+fn tab_from_the_path_of_the_last_copy_drawn_goes_to_the_next_copy() {
+    let (fonts, ledger) = (temp_folder("duplicates-last"), temp_folder("duplicates-last-ledger"));
+    let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+    let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
+    let over = (Room::Window.size() / 2.0).to_pos2();
+    let shown = |fx: &Fixture, copy: usize| {
+        let path = order[copy].display().to_string();
+        fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0))
+    };
+    let last = |fx: &Fixture| (0..order.len()).rev().find(|&copy| shown(fx, copy).is_some()).expect("copies are drawn");
+    // Scrolls on until a click reaches the path of the last copy drawn.
+    let reached = (0..80).find_map(|_| {
+        fx.frame(vec![pointer::moved(over), pointer::wheel(-10.0)]).settle();
+        let copy = last(&fx);
+        let at = shown(&fx, copy)?;
+        fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+        fx.frame(vec![pointer::release(at)]).settle();
+        let tree = fx.tree();
+        let on = tree.name_of(tree.focused_key()).unwrap_or_default().to_string();
+        (on == "File" && last(&fx) == copy && copy % 2 == 1 && copy + 1 < order.len()).then_some(copy)
+    });
+    let copy = reached.expect("the last path drawn is in view");
+    fx.key(Key::Tab, Modifiers::NONE).settle();
+    assert_eq!(focused_copy(&fx, &order), Some(copy + 1), "Tab goes on at the next copy, from {copy}");
+}
+
+#[test]
+fn tab_from_the_path_of_the_last_copy_of_the_list_does_not_go_back_to_that_copy() {
+    let (fonts, ledger) = (temp_folder("duplicates-end"), temp_folder("duplicates-end-ledger"));
+    let (mut fx, shared, ..) = library_with_sixty_duplicates(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+    let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
+    let last = order.len() - 1;
+    let path = order[last].display().to_string();
+    let over = (Room::Window.size() / 2.0).to_pos2();
+    let shown = |fx: &Fixture| fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0));
+    for _ in 0..40 {
+        if shown(&fx).is_some() {
+            break;
+        }
+        fx.frame(vec![pointer::moved(over), pointer::wheel(-3000.0)]).settle();
+    }
+    let at = shown(&fx).expect("the end of the list is in view");
+    fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+    fx.frame(vec![pointer::release(at)]).settle();
+    assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
+    fx.key(Key::Tab, Modifiers::NONE).settle();
+    assert_ne!(focused_copy(&fx, &order), Some(last), "Tab goes forward, not back to the button of the copy it came from");
+}
+
+#[test]
+fn a_long_duplicates_list_is_read_only_for_its_page_and_draws_only_what_is_in_view() {
+    let (fonts, ledger) = (temp_folder("duplicates-many"), temp_folder("duplicates-many-ledger"));
+    let (mut fx, shared, copies) = library_with_sixty_duplicates(&fonts, &ledger);
+
+    open_settings_page(&mut fx, &shared, "Library");
+    assert!(!shared.borrow().as_ref().expect("open").duplicates.was_listed(), "another page leaves the duplicates unread");
+
+    settings_page(&mut fx, "Duplicates");
+    fx.settle();
+    let listed = shared.borrow_mut().as_mut().expect("open").duplicates().len();
+    assert_eq!(listed, 60, "each font is listed");
+    let painted = |fx: &Fixture| -> Vec<usize> {
+        let texts = fx.texts();
+        (0..copies.len()).filter(|&at| texts.iter().any(|text| text.text == copies[at].display().to_string())).collect()
+    };
+    let first = painted(&fx);
+    assert!(!first.is_empty() && first.len() < copies.len() / 2, "the rows in view are drawn: {first:?} of {}", copies.len());
+
+    // Tab goes through the copies in order, those never in view too.
+
+    let mut reached = std::collections::BTreeSet::new();
+    let mut left = 0;
+    while left < 12 && reached.len() < copies.len() {
+        fx.key(Key::Tab, Modifiers::NONE).settle();
+        let tree = fx.tree();
+        let path = tree.description_of(tree.focused_key()).unwrap_or_default();
+        let copy = copies.iter().position(|copy| copy.display().to_string() == path);
+        left = if copy.is_some_and(|at| reached.insert(at)) { 0 } else { left + 1 };
+    }
+    assert_eq!(reached.len(), copies.len(), "every copy is reached: {reached:?}");
+
+    let over = Room::Window.size() / 2.0;
+    for _ in 0..40 {
+        fx.frame(vec![pointer::moved(over.to_pos2()), pointer::wheel(-2000.0)]).settle();
+    }
+    let last = painted(&fx);
+    assert!(!last.is_empty() && last.iter().all(|at| !first.contains(at)), "the end of the list is reached: {last:?}");
+}
+
+/// The settings' About page with a newer version on offer, which the app can install itself when `installs`.
+fn about_with_an_update(what: &str, installs: bool) -> (Fixture, Shared, [TempFolder; 2]) {
+    use craft::update::release::Release;
+    use craft::update::updater::{ScreenCheck, Updater};
+
+    use crate::updates::Updates;
+
+    let folders = [temp_folder(what), temp_folder(&format!("{what}-ledger"))];
+    let (mut fx, shared) = open_library(&folders[0], &folders[1], &Arc::new(Fake::default()));
+    let release = Release {
+        tag: "v99.0.0".into(),
+        version: "99.0.0".parse().ok(),
+        name: "FontCraft v99.0.0".into(),
+        html_url: "https://github.com/storytold/fontcraft/releases/tag/v99.0.0".into(),
+        ..Release::default()
+    };
+    let updater = Updater::scripted_for_tests(Updates::app(), "0.0.1", ScreenCheck::available(release.clone(), installs));
+    shared.borrow_mut().as_mut().expect("open").updates = Updates::scripted(updater, &release, installs);
+    open_settings_page(&mut fx, &shared, "About");
+    (fx, shared, folders)
+}
+
+#[test]
+fn the_about_page_looks_for_an_update_and_installs_the_one_it_finds() {
+    let (mut fx, shared, _folders) = about_with_an_update("update", true);
+    assert!(!on_screen(&fx, "Update and Restart"), "nothing was looked for yet");
+    let check = fx.by_label("Check for Updates").unwrap_or_else(|| panic!("the page looks for updates: {:?}", seen(&fx)));
+    fx.click(&check).settle();
+    run_fired(&mut fx, &shared);
+    settle_until(&mut fx, |fx| on_screen(fx, "Update and Restart"));
+    assert!(fx.texts().iter().any(|painted| painted.text.contains("99.0.0")), "the new version is named: {:?}", seen(&fx));
+
+    // The commands of the page's buttons, which an automation client fires as well.
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::RestartToUpdate, FireSource::Pointer);
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::InstallUpdate, FireSource::Pointer);
+    fx.settle();
+    let held = shared.borrow();
+    let updates = &held.as_ref().expect("open").updates;
+    assert!(updates.offer().is_none(), "the update installs, and is not offered again meanwhile");
+    // The status follows the installation, which turns it into the update that waits for the app to close
+    // and not into one that is still on offer.
+    assert_eq!(*updates.status(), craft::update::updater::Status::Installing, "{:?}", seen(&fx));
+}
+
+#[test]
+fn restarting_for_an_update_says_once_that_the_close_is_no_ordinary_one() {
+    use craft::update::release::Release;
+    use craft::update::updater::Updater;
+
+    use crate::updates::{Offer, Updates};
+
+    let (mut fx, shared, _folders) = about_with_an_update("update-restart", true);
+    let release = Release { tag: "v99.0.0".into(), version: "99.0.0".parse().ok(), ..Release::default() };
+    let mut updater = Updater::ready_for_tests(Updates::app(), "0.0.1", release.clone(), || Ok(()));
+    // The status says that the update is ready, as after an installation, so Restart is on offer.
+    updater.check_now();
+    shared.borrow_mut().as_mut().expect("open").updates = Updates::scripted(updater, &release, true);
+    fx.settle();
+    let closes = || shared.borrow_mut().as_mut().expect("open").updates.take_close();
+    assert!(!closes(), "a ready update waits for the user");
+    let pending = || shared.borrow().as_ref().expect("open").updates.pending();
+    assert!(!pending(), "nothing for a hidden window to run a pass for");
+    shared.borrow_mut().as_mut().expect("open").updates.take(Offer::Restart);
+    // A window hidden in the tray runs no pass of its own, so it is asked for one.
+    assert!(pending());
+    fx.settle();
+    assert!(!pending(), "once the pass has run");
+    // The tray would keep an app that isn't told so, and the update would never install.
+    assert!(closes());
+    assert!(!closes(), "a later close by the user goes to the tray again");
+}
+
+#[test]
+fn a_copy_that_cannot_replace_itself_offers_the_download() {
+    let (mut fx, shared, _folders) = about_with_an_update("update-download", false);
+    shared.borrow_mut().as_mut().expect("open").updates.check_now();
+    settle_until(&mut fx, |fx| on_screen(fx, "Download"));
+    assert_eq!(shared.borrow().as_ref().expect("open").updates.offer(), Some(crate::updates::Offer::Download), "{:?}", seen(&fx));
+}
+
+#[test]
+fn the_features_tab_scrolls_its_list_and_not_the_pane_while_the_header_leaves_it_room() {
+    let (fonts, ledger) = (temp_folder("features-list-scrolls"), temp_folder("features-list-scrolls-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.room(vec2(1300.0, 420.0));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Features);
+    }
+    settle_until(&mut fx, |fx| !feature_ticks(fx).is_empty());
+    let tab = |fx: &Fixture| fx.by_label("Features").expect("the tab is shown").rect;
+    let before = tab(&fx);
+    fx.frame(vec![pointer::moved(before.center()), pointer::wheel(-200.0)]).settle();
+    assert_eq!(tab(&fx), before, "the tabs stay in place");
+    let first = feature_ticks(&fx)[0].rect;
+    fx.frame(vec![pointer::moved(first.center()), pointer::wheel(-200.0)]).settle();
+    assert!(feature_ticks(&fx)[0].rect.top() < first.top(), "the list scrolled");
+    assert_eq!(tab(&fx), before, "the tabs stay in place while the list scrolls");
+}
+
+#[test]
+fn the_features_tab_is_no_taller_than_the_pane_s_view_when_the_header_does_not_fit_it() {
+    let (fonts, ledger) = (temp_folder("features-short-pane"), temp_folder("features-short-pane-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // A pane whose view shows the header and the tab strip, but not with the pane's padding above and under the
+    // tab body as well.
+    fx.room(vec2(1300.0, 170.0));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Features);
+    }
+    settle_until(&mut fx, |fx| !feature_ticks(fx).is_empty());
+    fx.settle();
+    let pane = fx.by_label("Details").expect("the pane shows").rect;
+    let strip = fx.by_label("Features").expect("the tab is shown").rect;
+    // The pane scrolls as far as it goes. The tab body fills one view, so the pane scrolls by the header above it and
+    // no further: a body that grew with the pane's content would add the header's height again.
+    for _ in 0..4 {
+        fx.frame(vec![pointer::moved(strip.center()), pointer::wheel(-2000.0)]).settle();
+    }
+    let moved = strip.top() - fx.by_label("Features").expect("the tab is still shown").rect.top();
+    assert!(moved > 0.0, "the tab body takes a view of its own, so the pane scrolls: {moved}");
+    assert!(moved <= strip.bottom() - pane.top(), "the pane scrolls no further than the header ({moved}) in {pane:?}, strip {strip:?}");
 }

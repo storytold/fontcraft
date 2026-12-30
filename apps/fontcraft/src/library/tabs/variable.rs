@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft::egui::Ui;
 use craft::font_manager::axes::{AxisSliders, AxisValues, FontAxis, OpticalSize};
-use craft::ui::contract::{Bind, Entry, Gap, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::Select;
@@ -24,6 +24,7 @@ use crate::library::features_ui::SampleFaces;
 use crate::library::preview::{Preview, Tag, axis_text};
 use crate::library::{Action, Library, samples};
 use crate::prefs::{VariablePrefs, VariableSample};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// Whether the tab is in the pane for `family`. A tab that isn't ready is absent, not disabled.
@@ -159,13 +160,17 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         |ui, (preview, prefs), wide| sample_card(ui, &shown, wide, prefs, &preview.coords),
         |ui, (preview, _), sizing| {
             // In two columns the axes scroll on their own; a narrow tab scrolls as a whole.
-            let stack = Stack::new().sizing(sizing).gap(Gap::Item);
-            let stack = if sizing == Sizing::Fill { stack.scroll(Scroll::vertical()) } else { stack };
-            stack.show(ui, |ui, _| {
+            let stack = Stack::new().sizing(sizing);
+            let mut rows = |ui: &mut Ui| {
                 Text::new(title.clone()).role(TypeRole::Heading).show(ui);
                 style_choice(ui, &shown, &styles, preview);
                 sliders(ui, &shown, face, preview);
-            });
+            };
+            if sizing == Sizing::Fill {
+                scrolls::nested(ui, stack, Gap::Item, rows);
+            } else {
+                stack.gap(Gap::Item).show(ui, |ui, _| rows(ui));
+            }
         },
         |ui, (preview, prefs)| panel::card(ui, |ui| default_and_current(ui, &shown, &preview.coords, panel::small(prefs.size))),
         |ui, (preview, _)| copy = css_bar(ui, &shown, &styles, preview),

@@ -210,6 +210,14 @@ impl Stamp {
         Stamp { len: meta.len(), modified, platform }
     }
 
+    /// The stamp with a platform field no file has ([`Stamp::of`]: a change time has under 10^9
+    /// nanoseconds, and elsewhere the field is 0), so its file is read again however often the
+    /// stamp is saved before. The length and the modification time still show.
+    pub(crate) fn outdated(self) -> Stamp {
+        let [a, b, c, _] = self.platform;
+        Stamp { platform: [a, b, c, u64::MAX], ..self }
+    }
+
     /// The regular file at `path` now, following links; `None` when it is missing, not a file or
     /// can't be read.
     pub fn at(path: &Path) -> Option<Stamp> {
@@ -217,8 +225,8 @@ impl Stamp {
     }
 }
 
-/// The largest `name` table read.
-const MAX_NAME: u32 = 1 << 20;
+/// The largest table read.
+pub(crate) const MAX_TABLE: u32 = 1 << 20;
 
 /// Reads parts of a font: a file on disk, or a font in memory.
 pub(crate) trait ReadAt {
@@ -245,6 +253,41 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes)
 }
 
+/// One table of a font, as its table directory has it.
+pub(crate) struct Table {
+    pub(crate) tag: [u8; 4],
+    pub(crate) checksum: u32,
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
+}
+
+/// The version and the tables, in tag order, of face `index` of the font file or collection `font`
+/// reads.
+pub(crate) fn directory(font: &mut impl ReadAt, index: u32) -> Option<([u8; 4], Vec<Table>)> {
+    let header = font.read_at(0, 12)?;
+    let start = if header.starts_with(b"ttcf") {
+        if index >= be32(&header, 8)? {
+            return None;
+        }
+        be32(&font.read_at(12 + 4 * u64::from(index), 4)?, 0)?
+    } else if index == 0 {
+        0
+    } else {
+        return None;
+    };
+    let tables = usize::from(u16::from_be_bytes(font.read_at(start.into(), 12)?.get(4..6)?.try_into().ok()?));
+    let dir = font.read_at(start.into(), 12 + 16 * tables)?;
+    let version: [u8; 4] = dir.get(..4)?.try_into().ok()?;
+    let dir = TableDirectory::read(FontData::new(&dir)).ok()?;
+    let mut tables: Vec<Table> = dir
+        .table_records()
+        .iter()
+        .map(|r| Table { tag: r.tag().to_be_bytes(), checksum: r.checksum(), offset: r.offset(), len: r.length() })
+        .collect();
+    tables.sort_by_key(|t| t.tag);
+    Some((version, tables))
+}
+
 /// What a face's id is made from, read from its font: the table directory, `head`'s checksum
 /// adjustment when the directory has no checksums, and the `name` table (which also gives the
 /// face's metadata).
@@ -261,30 +304,15 @@ pub(crate) struct Sfnt {
 impl Sfnt {
     /// Face `index` of the font file or collection `font` reads.
     pub(crate) fn read(font: &mut impl ReadAt, index: u32) -> Option<Sfnt> {
-        let header = font.read_at(0, 12)?;
-        let start = if header.starts_with(b"ttcf") {
-            if index >= be32(&header, 8)? {
-                return None;
-            }
-            be32(&font.read_at(12 + 4 * u64::from(index), 4)?, 0)?
-        } else if index == 0 {
-            0
-        } else {
-            return None;
-        };
-        let tables = usize::from(u16::from_be_bytes(font.read_at(start.into(), 12)?.get(4..6)?.try_into().ok()?));
-        let dir = font.read_at(start.into(), 12 + 16 * tables)?;
-        let dir = TableDirectory::read(FontData::new(&dir)).ok()?;
-        let mut records: Vec<_> = dir.table_records().iter().map(|r| (r.tag().to_be_bytes(), r.checksum(), r.length(), r.offset())).collect();
-        records.sort_by_key(|r| r.0);
-        let find = |tag: &[u8; 4]| records.iter().find(|r| &r.0 == tag);
-        let name = find(b"name").filter(|r| r.2 <= MAX_NAME).and_then(|r| font.read_at(r.3.into(), r.2 as usize));
-        let adjustment = if records.iter().all(|r| r.1 == 0) {
-            find(b"head").and_then(|r| font.read_at(u64::from(r.3) + 8, 4)).and_then(|b| be32(&b, 0))
+        let (_, tables) = directory(font, index)?;
+        let find = |tag: &[u8; 4]| tables.iter().find(|t| &t.tag == tag);
+        let name = find(b"name").filter(|t| t.len <= MAX_TABLE).and_then(|t| font.read_at(t.offset.into(), t.len as usize));
+        let adjustment = if tables.iter().all(|t| t.checksum == 0) {
+            find(b"head").and_then(|t| font.read_at(u64::from(t.offset) + 8, 4)).and_then(|b| be32(&b, 0))
         } else {
             None
         };
-        Some(Sfnt { records: records.into_iter().map(|(tag, sum, len, _)| (tag, sum, len)).collect(), adjustment, name, content: None })
+        Some(Sfnt { records: tables.iter().map(|t| (t.tag, t.checksum, t.len)).collect(), adjustment, name, content: None })
     }
 
     /// The single font `bytes`, identified by its whole content.

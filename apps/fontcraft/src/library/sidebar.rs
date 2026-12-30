@@ -31,7 +31,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::pointer::{self, PressState};
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
-use craft_font_activation::FaceState;
+use craft_font_activation::{ActivationState, FaceState};
 use craft_font_library::{Counts, FaceId, MarkId, View};
 
 use super::activation::{Target, changeable, wanted};
@@ -385,18 +385,8 @@ fn count_activity(library: &mut Library) -> Activity {
     views.extend(data.tags.iter().map(|t| View::Tag(t.id)));
     views.extend(data.smart_filters.iter().map(|f| View::SmartFilter(f.id)));
     for view in views {
-        let (mut on, mut total, mut installed) = (0, 0, 0);
-        for face in library.target_faces(&Target::View(view.clone())) {
-            let face = state.face(face);
-            if changeable(face) {
-                total += 1;
-                on += u32::from(wanted(face));
-            } else if matches!(face, FaceState::Installed) {
-                installed += 1;
-            }
-        }
-        installed += library.outside_library_count(&Target::View(view.clone()));
-        activity.insert(view, (on, total, installed));
+        let counts = count_view(library, &state, &view);
+        activity.insert(view, counts);
     }
 
     let snapshot = Arc::clone(&library.snapshot);
@@ -439,6 +429,23 @@ fn count_activity(library: &mut Library) -> Activity {
         activity.insert(View::Folder(path.to_path_buf()), count);
     }
     activity
+}
+
+/// The activity of the group row of `view`, which isn't a folder: how many of its faces are on,
+/// how many activation can change and how many more are installed.
+pub(super) fn count_view(library: &mut Library, state: &ActivationState, view: &View) -> (u32, u32, u32) {
+    let (mut on, mut total, mut installed) = (0, 0, 0);
+    for face in library.target_faces(&Target::View(view.clone())) {
+        let face = state.face(face);
+        if changeable(face) {
+            total += 1;
+            on += u32::from(wanted(face));
+        } else if matches!(face, FaceState::Installed) {
+            installed += 1;
+        }
+    }
+    installed += library.outside_library_count(&Target::View(view.clone()));
+    (on, total, installed)
 }
 
 /// The row of `place`.
@@ -688,8 +695,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         // A dot activates every font of its row, or deactivates them when all are on, as the
         // row's menu does; the place shown and the selection stay.
         if let Some((view, on)) = pressed.take() {
-            library.menu_target = Some(Target::View(view));
-            library.run(ui.ctx(), if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
+            switch(library, ui.ctx(), view, on);
         }
         // A run that only measures the sidebar reads the same press as the run after it.
         if !measure::active(ui.ctx()) {
@@ -807,6 +813,22 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     });
 }
 
+/// What a click on the dot of the group row of `view` does, turning it `on` or off.
+pub(super) fn switch(library: &mut Library, ctx: &Context, view: View, on: bool) {
+    library.menu_target = Some(Target::View(view));
+    library.run(ctx, if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
+}
+
+/// What the dot of a group row shows, from its [`count_view`].
+pub(super) fn dot_value((on, total, installed): (u32, u32, u32)) -> Mixed<bool> {
+    match () {
+        _ if total == 0 && installed > 0 => Mixed::Same(true),
+        _ if on == 0 || total == 0 => Mixed::Same(false),
+        _ if on >= total => Mixed::Same(true),
+        _ => Mixed::Mixed,
+    }
+}
+
 /// The dot of a group row whose fonts are `on` out of the `total` activation can change, with
 /// `installed` more installed on the system, named for the row's `label`: off while none is on,
 /// mixed while some are, on while all are, and installed while the row holds installed fonts
@@ -822,12 +844,7 @@ fn activation_dot(
     installed_ink: StyleColor,
 ) -> ActivationDot {
     let only_installed = total == 0 && installed > 0;
-    let value = match () {
-        _ if only_installed => Mixed::Same(true),
-        _ if on == 0 || total == 0 => Mixed::Same(false),
-        _ if on >= total => Mixed::Same(true),
-        _ => Mixed::Mixed,
-    };
+    let value = dot_value((on, total, installed));
     let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
     dot.installed = only_installed.then_some(installed_ink);
     let tip = match refused {

@@ -152,6 +152,13 @@ impl Jobs {
         self.running.values().find(|r| r.family.eq_ignore_ascii_case(family) && (source.is_empty() || r.source.is_empty() || r.source == source))
     }
 
+    /// Whether a job is queued or running. It reads the queue and not [`Jobs::unfinished`], which
+    /// keeps a finished job until the panel has shown its result.
+    pub fn busy(&self) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.draining || !queue.tasks.is_empty()
+    }
+
     /// The jobs that have not ended, queued ones included.
     pub fn unfinished(&self) -> impl Iterator<Item = &Running> {
         self.running.values()

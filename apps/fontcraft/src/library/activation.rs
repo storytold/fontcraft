@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,12 +12,15 @@ use std::time::Instant;
 use craft::font_catalog::Source;
 use craft::font_catalog::{Catalog, FontEnv, font_store_dir};
 use craft::font_store::OsFontFolder;
-use craft::settings::paths;
+use craft::settings::paths::{self, Probe};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
+use craft_font_activation::ledger::{BACKUP, LEDGER};
+use craft_font_activation::lock::ActivationLock;
 use craft_font_activation::{
-    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerFile, LedgerStore, OsFonts, ReadOnly, Refused, Request,
+    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, FileState, LedgerFile, LedgerStore, OsFonts, Progress, ReadOnly,
+    Refused, Request, Unavailable,
 };
 use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Stamp, Status, View};
 
@@ -24,6 +28,126 @@ use super::Library;
 use super::copies::{active_from, shown_file};
 use crate::prefs::{self, DataPlace};
 use crate::words::LibraryWords;
+
+/// The folder of the record of the activated fonts, or `None` where there is none. A portable copy
+/// first takes over the record it kept in the platform's folder up to version 0.2. When that fails
+/// the fonts in it are not known, so the folder must not be used in this run: a record started
+/// there would keep the old one from being taken over the next time.
+pub fn record_dir(place: &DataPlace) -> io::Result<Option<PathBuf>> {
+    let (old, installed) = old_record();
+    record_dir_from(place, old.as_deref(), installed.as_deref())
+}
+
+/// The folder of the record up to version 0.2, and the settings file of an installed app.
+fn old_record() -> (Option<PathBuf>, Option<PathBuf>) {
+    let old = paths::data_dir(prefs::SETTINGS_ID).map(|data| data.join(craft_font_activation::FOLDER));
+    let installed = Probe::default().platform_config_dir.map(|config| config.join(prefs::SETTINGS_ID).join("config.toml"));
+    (old, installed)
+}
+
+/// [`record_dir`] with the `old` record's folder, and the settings file of an `installed` app.
+fn record_dir_from(place: &DataPlace, old: Option<&Path>, installed: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    let DataPlace::At { activation: Some(dir), portable, .. } = place else { return Ok(None) };
+    if let (Some(_), Some(old), Some(installed)) = (portable, old, installed) {
+        take_over_record(old, installed, dir)?;
+    }
+    Ok(Some(dir.clone()))
+}
+
+/// The folder of the old record, when a portable copy left it alone because FontCraft is installed
+/// too and it lists fonts the copy's own record doesn't: the fonts of the installed app, or ones a
+/// portable copy activated in 0.2 before the app's settings were left behind. The copy can't turn
+/// them off.
+pub fn left_on_old_record(place: &DataPlace) -> Option<PathBuf> {
+    let (old, installed) = old_record();
+    left_from(place, old.as_deref(), installed.as_deref())
+}
+
+/// [`left_on_old_record`] with the `old` record's folder, and the settings file of an `installed` app.
+fn left_from(place: &DataPlace, old: Option<&Path>, installed: Option<&Path>) -> Option<PathBuf> {
+    let DataPlace::At { activation: Some(dir), portable: Some(_), .. } = place else { return None };
+    if !installed?.try_exists().unwrap_or(false) {
+        return None;
+    }
+    let old = old?;
+    let own = LedgerStore::new(dir).load().unwrap_or_default();
+    let left = LedgerStore::new(old).load().ok()?.files.iter().any(|f| f.state == FileState::Active && own.file(&f.path).is_none());
+    left.then(|| old.to_path_buf())
+}
+
+/// Deactivates every font on the record in the folder `record`, as [`record_dir`] found it, and
+/// returns how many files that were; `None` without a record. A folder that can't be looked at,
+/// or a file where it should be, is an error: the fonts on it may still be active.
+pub fn deactivate_recorded(record: io::Result<Option<PathBuf>>, os: &dyn OsFonts) -> Result<Option<usize>, String> {
+    let dir = record.map_err(|e| format!("the record of the activated fonts could not be read: {e}"))?;
+    let Some(dir) = dir else { return Ok(None) };
+    match std::fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("the record of the activated fonts is not a folder: {}", dir.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the record of the activated fonts could not be read: {e}")),
+    }
+    craft_font_activation::deactivate_everything(dir, os).map(Some)
+}
+
+/// The file in the old record's folder that says a portable copy took the record over.
+const TAKEN_OVER: &str = "taken-over.txt";
+
+/// Copies the record of the activated fonts, with its backup, from `old` to a portable copy's own
+/// folder `dir`: without it the fonts it activated would stay active with nothing in the app to turn
+/// them off. Only while `dir` is not there yet, and not when there are `installed` settings, as the
+/// record is then the installed app's, or when another portable copy took it over (it says so in
+/// `old`), as two copies would then change the same fonts from two records. Nothing is copied while
+/// another process manages the old record. `dir` appears once the copy is whole, so a copy cut
+/// short is made again, and of two starts at once the second changes nothing. Whatever can't be
+/// looked at is an error, not an absent record: the record is then taken over the next time.
+fn take_over_record(old: &Path, installed: &Path, dir: &Path) -> io::Result<()> {
+    let nothing_to_take = || -> io::Result<bool> {
+        Ok(dir.try_exists()?
+            || installed.try_exists()?
+            || old.join(TAKEN_OVER).try_exists()?
+            || !(old.join(LEDGER).try_exists()? || old.join(BACKUP).try_exists()?))
+    };
+    if nothing_to_take()? {
+        return Ok(());
+    }
+    // Held until the copy is made, so a process that manages the old record can't change it meanwhile.
+    let _lock = match ActivationLock::acquire(old) {
+        lock if lock.held() => lock,
+        ActivationLock::Failed(why) => return Err(io::Error::other(why)),
+        _ => return Err(io::Error::new(io::ErrorKind::WouldBlock, "another copy of FontCraft manages the old record")),
+    };
+    if nothing_to_take()? {
+        return Ok(());
+    }
+    let part = dir.with_extension(format!("part-{}", std::process::id()));
+    let copied = copy_record(old, &part).and_then(|()| std::fs::rename(&part, dir));
+    if copied.is_err() {
+        // What is left of the copy is of no use, and the old record is still whole.
+        let _ = std::fs::remove_dir_all(&part);
+        if dir.try_exists().unwrap_or(false) {
+            return Ok(());
+        }
+    } else if let Err(e) = craft::atomic::atomic_write(
+        &old.join(TAKEN_OVER),
+        format!("Taken over by the portable copy with its record in {}\n", dir.display()).as_bytes(),
+    ) {
+        log::warn!("the old record of the activated fonts could not be marked as taken over: {e}");
+    }
+    copied
+}
+
+fn copy_record(old: &Path, new: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(new)?;
+    for name in [LEDGER, BACKUP] {
+        match std::fs::read(old.join(name)) {
+            Ok(bytes) => craft::atomic::atomic_write(&new.join(name), &bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 /// What the worker needs from the app, before it starts.
 pub struct Setup {
@@ -38,32 +162,43 @@ pub struct Setup {
     installed: Arc<Catalog>,
     /// The font store's folder, where its record of what it installed is.
     store_dir: Option<PathBuf>,
+    /// The old record that lists fonts this copy can't turn off ([`left_on_old_record`]).
+    elsewhere: Option<PathBuf>,
 }
 
 impl Setup {
-    /// The backend of this system with its ledger in the app's data folder; the `Disabled`
-    /// backend when the settings keep nothing (`place` is `Nowhere`) or there is no data folder.
+    /// The backend of this system with its ledger where `place` says; the `Disabled`
+    /// backend when the settings keep nothing (`place` is `Nowhere`) or there is no data folder, and
+    /// one that says why when a portable copy's old record can't be taken over.
     pub fn for_app(place: &DataPlace) -> Setup {
-        let dir = match place {
-            DataPlace::Nowhere => None,
-            DataPlace::At { .. } => paths::data_dir(prefs::SETTINGS_ID).map(|dir| dir.join(craft_font_activation::FOLDER)),
+        let (dir, why) = match record_dir(place) {
+            Ok(dir) => (dir, None),
+            Err(e) => {
+                log::error!("activation is off until the next start: the old record of the activated fonts could not be taken over: {e}");
+                let why = format!("the record of the fonts activated before could not be taken over ({e}); restart FontCraft to try again");
+                (None, Some(why))
+            }
         };
-        let env = FontEnv::from_process();
+        let env = crate::fonts::environment(FontEnv::from_process(), place);
         let store = OsFontFolder::for_env(&env).ok().map(|folder| folder.dir().to_path_buf());
         let places = Places::for_env(&env, store);
-        let installed = Arc::clone(Catalog::global());
+        let installed = crate::fonts::catalog(place);
         let store_dir = font_store_dir(&env);
-        let Some(dir) = dir else { return Setup::disabled(places, installed, store_dir) };
+        let Some(dir) = dir else { return Setup::disabled(places, installed, store_dir, why) };
         let (os, link_dir) = system_backend();
-        Setup { os, dir, catalog: system_catalog(), places, link_dir, scratch: None, installed, store_dir }
+        let elsewhere = left_on_old_record(place);
+        Setup { os, dir, catalog: system_catalog(), places, link_dir, scratch: None, installed, store_dir, elsewhere }
     }
 
     /// Activation that changes nothing, with its ledger in a scratch folder that goes when the
-    /// worker does.
-    fn disabled(places: Places, installed: Arc<Catalog>, store_dir: Option<PathBuf>) -> Setup {
+    /// worker does. The window says `why` it is off, else that the configuration has it off.
+    fn disabled(places: Places, installed: Arc<Catalog>, store_dir: Option<PathBuf>, why: Option<String>) -> Setup {
         let scratch = Scratch(std::env::temp_dir().join(format!("fontcraft-activation-{}", std::process::id())));
         Setup {
-            os: Box::new(Disabled),
+            os: match why {
+                Some(why) => Box::new(Unavailable::new(why)),
+                None => Box::new(Disabled),
+            },
             dir: scratch.0.clone(),
             catalog: Catalog::of_files(Vec::new()),
             places,
@@ -71,6 +206,7 @@ impl Setup {
             scratch: Some(scratch),
             installed,
             store_dir,
+            elsewhere: None,
         }
     }
 
@@ -87,6 +223,7 @@ impl Setup {
             scratch: None,
             installed: Arc::new(Catalog::of_files(installed)),
             store_dir: None,
+            elsewhere: None,
         }
     }
 
@@ -266,6 +403,33 @@ pub struct Outcome {
     pub skipped: usize,
 }
 
+/// The least fonts whose activation or deactivation shows that it goes on, and the least files of
+/// it that show how far it has come: fewer are done before a bar could be read.
+const SHOWS_PROGRESS: usize = 10;
+
+/// Many fonts being activated or deactivated, for the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Underway {
+    /// They are being activated; else deactivated.
+    pub activate: bool,
+    /// How many files are done, and of how many, once the system has answered for some. A file
+    /// holds at least one font.
+    pub counts: Option<(usize, usize)>,
+}
+
+/// What the status bar shows of `step` of the system calls, which counts files. `asked` is the
+/// direction and number of the fonts of the request followed. Many files show how far it has come;
+/// many fonts in few files, which one font each could not fill, show that it goes on.
+fn step_underway(step: Progress, asked: Option<(bool, usize)>) -> Option<Underway> {
+    if step.total >= SHOWS_PROGRESS {
+        let counts = (step.done > 0).then_some((step.done, step.total));
+        return Some(Underway { activate: step.activate, counts });
+    }
+    asked
+        .is_some_and(|(activate, fonts)| activate == step.activate && fonts >= SHOWS_PROGRESS)
+        .then_some(Underway { activate: step.activate, counts: None })
+}
+
 /// The activation worker and what the window reads of it.
 pub struct Activation {
     service: ActivationService,
@@ -277,6 +441,8 @@ pub struct Activation {
     index_key: (u64, u64),
     batch: Option<Batch>,
     outcome: Option<Outcome>,
+    /// The old record whose fonts this copy can't turn off ([`left_on_old_record`]).
+    elsewhere: Option<PathBuf>,
     // Dropped after the service, whose worker holds the folder.
     _scratch: Option<Scratch>,
 }
@@ -284,7 +450,7 @@ pub struct Activation {
 impl Activation {
     /// Starts the worker of `setup` over `snapshot`; it calls `wake` when it publishes a state.
     pub fn start(setup: Setup, snapshot: Arc<Snapshot>, wake: craft_font_library::Wake) -> Activation {
-        let Setup { os, dir, catalog, places, link_dir, scratch, .. } = setup;
+        let Setup { os, dir, catalog, places, link_dir, scratch, elsewhere, .. } = setup;
         let generation = snapshot.generation;
         let service = ActivationService::start(Config { dir, os, catalog, places, link_dir, snapshot }, wake);
         Activation {
@@ -295,8 +461,14 @@ impl Activation {
             index_key: (u64::MAX, u64::MAX),
             batch: None,
             outcome: None,
+            elsewhere,
             _scratch: scratch,
         }
+    }
+
+    /// The old record whose fonts this copy can't turn off, if it left one alone.
+    pub fn elsewhere(&self) -> Option<&Path> {
+        self.elsewhere.as_deref()
     }
 
     /// Tells the worker about a new library snapshot `library`, reads its newest state, and makes
@@ -334,6 +506,23 @@ impl Activation {
         let done = batch.faces.iter().filter(|(face, file)| reached(*face, file.as_deref())).count();
         self.outcome = Some(Outcome { activate: batch.activate, done, skipped: batch.faces.len() - done });
         self.batch = None;
+    }
+
+    /// The activation or deactivation of many fonts that is under way. One that waits for an answer
+    /// of the user's is not.
+    pub fn underway(&self) -> Option<Underway> {
+        if !self.service.is_running() {
+            return None;
+        }
+        // A file can hold many fonts: a step of few files still belongs to the fonts asked for.
+        let asked = self.batch.as_ref().map(|batch| (batch.activate, batch.faces.len()));
+        if let Some(shown) = self.service.progress().and_then(|step| step_underway(step, asked)) {
+            return Some(shown);
+        }
+        // Nothing is asked of the user before a deactivation, so its fonts wait for the worker alone.
+        let batch = self.batch.as_ref().filter(|batch| !batch.activate && batch.faces.len() >= SHOWS_PROGRESS)?;
+        let waits = batch.faces.iter().any(|(face, _)| *self.state.face(*face) == FaceState::Pending);
+        waits.then_some(Underway { activate: false, counts: None })
     }
 
     /// The summary of every family of the shown snapshot.
@@ -430,6 +619,11 @@ impl Activation {
     /// The result of the last request once it finished, once.
     pub fn take_outcome(&mut self) -> Option<Outcome> {
         self.outcome.take()
+    }
+
+    /// Whether the worker has requests to handle ([`ActivationService::working`]).
+    pub fn working(&self) -> bool {
+        self.service.working()
     }
 
     /// Waits until the worker handled every request, at most `timeout`.
@@ -670,12 +864,29 @@ mod tests {
 
     use craft::font_catalog::Os;
     use craft_font_activation::ledger::{BACKUP, LEDGER};
-    use craft_font_activation::{Artifact, FileState, Ledger, LedgerFile, LedgerStore};
+    use craft_font_activation::lock::ActivationLock;
+    use craft_font_activation::{Artifact, Fake, FileState, Ledger, LedgerFile, LedgerStore};
     use craft_font_library::Stamp;
     use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
-    use super::{Disabled, InstalledFonts, Setup};
+    use craft_font_activation::Progress;
+
+    use super::{Disabled, InstalledFonts, Setup, deactivate_recorded, left_from, record_dir_from, step_underway, take_over_record};
     use crate::library::flow_tests::temp_folder;
+    use crate::prefs::DataPlace;
+
+    #[test]
+    fn many_fonts_in_few_files_show_that_they_go_on_without_counts_and_many_files_show_how_far() {
+        let step = |activate, done, total| Progress { activate, done, total };
+        for activate in [true, false] {
+            let few_files = step_underway(step(activate, 0, 3), Some((activate, 12))).expect("12 fonts in 3 files go on");
+            assert_eq!((few_files.activate, few_files.counts), (activate, None));
+            assert!(step_underway(step(activate, 0, 3), Some((activate, 5))).is_none(), "5 fonts are too few");
+            assert!(step_underway(step(activate, 0, 3), Some((!activate, 12))).is_none(), "the fonts asked for go the other way");
+            let many_files = step_underway(step(activate, 4, 12), None).expect("12 files show how far it has come");
+            assert_eq!(many_files.counts, Some((4, 12)));
+        }
+    }
 
     /// A ledger with the file at `path` active.
     fn ledger_of(path: &Path) -> Ledger {
@@ -720,6 +931,129 @@ mod tests {
             fonts.catalog.rescan();
             assert_eq!(lists(&mut fonts, &["added".into()], &file), Some(true), "a newer scan lists it: {early}");
             std::fs::write(&file, HACK_REGULAR).expect("the font is written again");
+        }
+    }
+
+    #[test]
+    fn a_portable_copy_takes_over_its_old_record_once_and_never_an_installed_app_s() {
+        let (old, new) = (temp_folder("record-old"), temp_folder("record-new"));
+        let settings = old.0.join("config.toml");
+        let (kept, own) = (ledger_of(Path::new("first.ttf")), ledger_of(Path::new("second.ttf")));
+        let dir = new.0.join("activation");
+        LedgerStore::new(&old.0).save(&kept).expect("the ledger is written");
+
+        std::fs::write(&settings, "").expect("an installed app's settings");
+        let place = |portable: bool| DataPlace::At {
+            library: new.0.join("library"),
+            cache: None,
+            activation: Some(dir.clone()),
+            portable: portable.then(|| new.0.clone()),
+        };
+        let take = |portable| record_dir_from(&place(portable), Some(&old.0), Some(&settings)).expect("nothing fails");
+        assert_eq!(take(true).as_ref(), Some(&dir));
+        assert!(!dir.exists(), "the record is the installed app's");
+
+        std::fs::remove_file(&settings).expect("no installed app");
+        take(false);
+        assert!(!dir.exists(), "only a portable copy takes it over");
+        take(true);
+        let store = LedgerStore::new(&dir);
+        assert_eq!(store.load().expect("the ledger reads").files, kept.files);
+
+        store.save(&own).expect("the ledger is written");
+        take(true);
+        assert_eq!(store.load().expect("the ledger reads").files, own.files, "its own record stays");
+
+        // Another portable copy finds the record taken over, so two records never change the same fonts.
+        let other = new.0.join("other");
+        let elsewhere =
+            DataPlace::At { library: other.join("library"), cache: None, activation: Some(other.join("activation")), portable: Some(other.clone()) };
+        record_dir_from(&elsewhere, Some(&old.0), Some(&settings)).expect("nothing fails");
+        assert!(!other.join("activation").exists(), "the record is taken over once");
+    }
+
+    #[test]
+    fn an_old_record_another_process_manages_is_not_taken_over() {
+        let (old, new) = (temp_folder("record-locked-old"), temp_folder("record-locked-new"));
+        let (settings, dir) = (old.0.join("config.toml"), new.0.join("activation"));
+        LedgerStore::new(&old.0).save(&ledger_of(Path::new("first.ttf"))).expect("the ledger is written");
+        let managing = ActivationLock::acquire(&old.0);
+        assert!(managing.held());
+        assert!(take_over_record(&old.0, &settings, &dir).is_err(), "it is managed elsewhere");
+        assert!(!dir.exists());
+
+        drop(managing);
+        take_over_record(&old.0, &settings, &dir).expect("it is taken over once it is not");
+        assert!(dir.join(LEDGER).exists());
+    }
+
+    #[test]
+    fn a_portable_copy_says_which_fonts_it_leaves_on_an_installed_app_s_record() {
+        let (old, new) = (temp_folder("record-left-old"), temp_folder("record-left-new"));
+        let (settings, dir) = (old.0.join("config.toml"), new.0.join("activation"));
+        let place = DataPlace::At { library: new.0.join("library"), cache: None, activation: Some(dir.clone()), portable: Some(new.0.clone()) };
+        let left = || left_from(&place, Some(&old.0), Some(&settings));
+        LedgerStore::new(&old.0).save(&ledger_of(Path::new("first.ttf"))).expect("the ledger is written");
+        assert_eq!(left(), None, "no installed app, so the record is taken over");
+
+        std::fs::write(&settings, "").expect("an installed app's settings");
+        assert_eq!(left().as_deref(), Some(old.0.as_path()));
+
+        std::fs::create_dir_all(&dir).expect("the copy's own record");
+        LedgerStore::new(&dir).save(&ledger_of(Path::new("first.ttf"))).expect("the ledger is written");
+        assert_eq!(left(), None, "the copy has these fonts on its own record");
+    }
+
+    #[test]
+    fn deactivating_everything_reaches_the_fonts_on_an_old_record_and_fails_when_it_cannot_be_read() {
+        let (old, new) = (temp_folder("record-off-old"), temp_folder("record-off-new"));
+        let place =
+            DataPlace::At { library: new.0.join("library"), cache: None, activation: Some(new.0.join("activation")), portable: Some(new.0.clone()) };
+        let font = Path::new("first.ttf");
+        let os = Fake::with_registered([Artifact::Session { url: font.to_path_buf() }]);
+        let settings = old.0.join("config.toml");
+        let deactivate = || deactivate_recorded(record_dir_from(&place, Some(&old.0), Some(&settings)), &os);
+        assert_eq!(deactivate(), Ok(None), "there is no record yet");
+
+        // A folder in the record's place can't be read as a file.
+        std::fs::create_dir(old.0.join(LEDGER)).expect("a folder is made");
+        assert!(deactivate().is_err(), "the fonts are still active, and it says so");
+        assert_eq!(os.registered().len(), 1);
+
+        std::fs::remove_dir(old.0.join(LEDGER)).expect("the folder goes");
+        LedgerStore::new(&old.0).save(&ledger_of(font)).expect("the ledger is written");
+        assert_eq!(deactivate(), Ok(Some(1)));
+        assert!(os.registered().is_empty(), "the font is off");
+    }
+
+    #[test]
+    fn only_a_missing_record_folder_means_no_fonts_are_active() {
+        let folder = temp_folder("record-kind");
+        let os = Fake::with_registered([Artifact::Session { url: PathBuf::from("first.ttf") }]);
+        assert_eq!(deactivate_recorded(Ok(Some(folder.0.join("missing"))), &os), Ok(None));
+        let file = folder.0.join("file");
+        std::fs::write(&file, "").expect("a file is written");
+        assert!(deactivate_recorded(Ok(Some(file)), &os).is_err(), "a file is no record folder, and the fonts may be active");
+        assert_eq!(deactivate_recorded(Ok(None), &os), Ok(None));
+        assert_eq!(os.registered().len(), 1);
+    }
+
+    #[test]
+    fn an_old_record_that_cannot_be_copied_is_taken_over_the_next_time_with_its_backup() {
+        let (old, new) = (temp_folder("record-cut-old"), temp_folder("record-cut-new"));
+        let (settings, dir) = (old.0.join("config.toml"), new.0.join("computer").join("user"));
+        std::fs::write(old.0.join(BACKUP), "the backup").expect("a backup is written");
+        // A folder in the record's place can't be read as a file.
+        std::fs::create_dir(old.0.join(LEDGER)).expect("a folder is made");
+        assert!(take_over_record(&old.0, &settings, &dir).is_err());
+        assert!(!dir.exists(), "nothing says it was taken over");
+        assert_eq!(std::fs::read_dir(new.0.join("computer")).expect("a folder").count(), 0, "nothing is left of the copy");
+
+        std::fs::remove_dir(old.0.join(LEDGER)).expect("the folder goes");
+        std::fs::write(old.0.join(LEDGER), "damaged").expect("a record is written");
+        take_over_record(&old.0, &settings, &dir).expect("it is taken over");
+        for name in [LEDGER, BACKUP] {
+            assert_eq!(std::fs::read(dir.join(name)).ok(), std::fs::read(old.0.join(name)).ok(), "{name}");
         }
     }
 

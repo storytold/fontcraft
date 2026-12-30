@@ -11,6 +11,8 @@ use super::{
 };
 use craft::ui::primitives::RectSide;
 
+use crate::remote::specimen::SampleLook;
+
 /// What a family card asks the panel for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -64,6 +66,8 @@ pub struct CardData {
     pub sample: String,
     /// The sample size in points.
     pub points: f32,
+    /// How the sample is drawn, and what its font has.
+    pub(crate) look: SampleLook,
     /// False for a family from a source the user added.
     pub curated: bool,
     /// What is at the reading end.
@@ -340,6 +344,7 @@ impl FamilyCard {
 
     fn sample<'a>(&'a self, words: &FontsBrowseWords) -> FontSample<'a> {
         FontSample::new(words.card_sample.clone(), self.data.sample.as_str(), HeldFace::sample(self.data.face.as_ref()), self.data.points)
+            .drawn(self.data.look.clone())
     }
 
     /// The sizes of the parts at `width`.
@@ -545,6 +550,15 @@ impl ItemSource<usize> for CardKeys<'_> {}
 impl CardData {
     /// A card for a key the index no longer holds.
     pub(super) fn empty() -> CardData {
-        CardData { name: String::new(), meta: String::new(), sample: String::new(), points: 0.0, curated: true, state: CardState::System, face: None }
+        CardData {
+            name: String::new(),
+            meta: String::new(),
+            sample: String::new(),
+            points: 0.0,
+            look: SampleLook::default(),
+            curated: true,
+            state: CardState::System,
+            face: None,
+        }
     }
 }

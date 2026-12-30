@@ -36,7 +36,7 @@ pub enum Check {
 }
 
 impl Check {
-    /// Whether the file may be activated.
+    /// Whether the file is too damaged to be activated.
     pub fn is_damaged(&self) -> bool {
         matches!(self, Check::Damaged(_))
     }
@@ -46,6 +46,17 @@ impl Check {
         match self {
             Check::Ok => &[],
             Check::Warn(issues) | Check::Damaged(issues) => issues,
+        }
+    }
+
+    /// What this result, of the plain font a web font holds, says of the web font: damage that is
+    /// only in its names is a warning. A web font is activated as a plain copy, which gets the names
+    /// it lacks ([`crate::plain_copy`]); any other font is registered as it is.
+    #[must_use]
+    pub fn for_web_font(self) -> Check {
+        match self {
+            Check::Damaged(issues) if issues.iter().all(|issue| !issue.damaging() || issue.in_names()) => Check::Warn(issues),
+            other => other,
         }
     }
 }
@@ -102,6 +113,23 @@ impl Issue {
             Issue::ChecksumMismatch(_) | Issue::AdjustmentWrong | Issue::MissingOptionalTable(_) | Issue::NoWindowsFamilyName | Issue::NoVersion
         )
     }
+
+    /// Whether this is damage to the font's names: no `name` table that can be read, or no valid
+    /// PostScript name.
+    pub fn in_names(&self) -> bool {
+        matches!(
+            self,
+            Issue::MissingTable([b'n', b'a', b'm', b'e'])
+                | Issue::UnreadableTable([b'n', b'a', b'm', b'e'])
+                | Issue::NoPostScriptName
+                | Issue::BadPostScriptName
+        )
+    }
+
+    /// Warnings, then damage to the names, then any other damage.
+    fn severity(&self) -> u8 {
+        u8::from(self.damaging()) + u8::from(self.damaging() && !self.in_names())
+    }
 }
 
 /// Checks every face of the font file or collection `data`.
@@ -115,8 +143,16 @@ pub fn check(data: &[u8]) -> Check {
         Some(starts) => {
             for (index, start) in starts.into_iter().enumerate().take(MAX_FACES) {
                 for issue in check_face(data, index, start, collection, &mut sums) {
-                    if !issues.contains(&issue) && issues.len() < MAX_ISSUES {
+                    if issues.contains(&issue) {
+                        continue;
+                    }
+                    if issues.len() < MAX_ISSUES {
                         issues.push(issue);
+                    } else if let Some(last) = issues.last_mut()
+                        && issue.severity() > last.severity()
+                    {
+                        // The worst kind of issue found is always among those kept.
+                        *last = issue;
                     }
                 }
             }
@@ -168,7 +204,8 @@ struct Table {
     inside: bool,
 }
 
-fn word_sum(bytes: &[u8]) -> u32 {
+/// The checksum of a table.
+pub(crate) fn word_sum(bytes: &[u8]) -> u32 {
     bytes.chunks(4).fold(0u32, |sum, chunk| {
         let mut word = [0u8; 4];
         word[..chunk.len()].copy_from_slice(chunk);
@@ -368,6 +405,19 @@ fn check_loca(loca: &[u8], glyf_len: usize, long: bool, num_glyphs: Option<u32>,
     }
 }
 
+/// Whether a font can have the PostScript name `name`.
+pub(crate) fn is_postscript_name(name: &str) -> bool {
+    (1..=MAX_POSTSCRIPT_NAME).contains(&name.len()) && name.bytes().all(|b| (33..=126).contains(&b) && !b"[](){}<>/%".contains(&b))
+}
+
+/// Whether [`check`] finds damage in the names of a font with this `name` table.
+pub(crate) fn names_damaged(table: Option<&[u8]>) -> bool {
+    let Some(name) = table.and_then(|table| Name::read(FontData::new(table)).ok()) else { return true };
+    let mut issues = Vec::new();
+    check_names(&name, &mut issues);
+    issues.iter().any(Issue::in_names)
+}
+
 fn check_names(name: &Name<'_>, issues: &mut Vec<Issue>) {
     let strings = |id: NameId| -> Vec<(u16, String)> {
         name.name_record()
@@ -384,8 +434,7 @@ fn check_names(name: &Name<'_>, issues: &mut Vec<Issue>) {
     }) {
         None => issues.push(Issue::NoPostScriptName),
         Some((_, ps)) => {
-            let bad = ps.len() > MAX_POSTSCRIPT_NAME || ps.bytes().any(|b| !(33..=126).contains(&b) || b"[](){}<>/%".contains(&b));
-            if bad {
+            if !is_postscript_name(ps) {
                 issues.push(Issue::BadPostScriptName);
             }
         }
@@ -521,6 +570,32 @@ mod tests {
 
             assert!(check(&f[..f.len() / 2]).is_damaged());
         }
+    }
+
+    #[test]
+    fn a_web_font_is_damaged_by_anything_but_its_names() {
+        for (font, _) in FIXTURES {
+            let mut unnamed = font.to_vec();
+            let (name, _, _) = table(font, b"name");
+            put(&mut unnamed, name, b"namf");
+            damaged(&unnamed, &Issue::MissingTable(*b"name"));
+            assert!(!check(&unnamed).for_web_font().is_damaged());
+
+            let (_, head, _) = table(font, b"head");
+            put(&mut unnamed, head + 12, &[0; 4]);
+            assert!(check(&unnamed).for_web_font().is_damaged());
+        }
+    }
+
+    #[test]
+    fn other_damage_shows_beside_a_full_list_of_warnings() {
+        // `hack` writes no checksums, so each table is a warning.
+        let more: Vec<_> = (0..80u8).map(|i| ([b'x', b'x', b'0' + i / 10, b'0' + i % 10], vec![1; 4])).collect();
+        let mut font = crate::unnamed::tests::hack(None, &more);
+        let (_, head, _) = table(&font, b"head");
+        put(&mut font, head + 12, &[0; 4]);
+        assert_eq!(check(&font).issues().len(), MAX_ISSUES);
+        assert!(check(&font).for_web_font().is_damaged());
     }
 
     #[test]

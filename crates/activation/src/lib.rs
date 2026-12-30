@@ -13,9 +13,9 @@ pub mod lock;
 pub mod service;
 pub mod unpacked;
 
-pub use backend::{Artifact, Disabled, FileJob, OsError, OsFonts, for_this_system};
+pub use backend::{Artifact, Disabled, FileJob, OsError, OsFonts, Unavailable, for_this_system};
 pub use fake::Fake;
-pub use journal::{Applied, Batch, Journal, JournalError, NewFile, ReadOnly, Settled, sha256_bytes, sha256_file};
+pub use journal::{Applied, Batch, Journal, JournalError, NewFile, Progress, ReadOnly, Settled, sha256_bytes, sha256_file};
 pub use ledger::{FileState, Intent, Ledger, LedgerFile, LedgerStore, Unusable};
 pub use lock::ActivationLock;
 pub use service::{

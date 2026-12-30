@@ -2,9 +2,11 @@
 //!
 //! The rows on screen ask for their face's sample subset first, then the rows one screen above and two below; rows
 //! that leave that window are cancelled. Once the screen's samples are in, its Latin rows also get the ASCII subset, so
-//! typed ASCII and the presets draw at once. Other typed text asks for a subset of its own characters, for the rows on
-//! screen only, once the typing pauses. Without a service nothing is asked and the list keeps its whole-family
-//! previews; with the previews setting off, only subsets in the disk cache are shown.
+//! typed ASCII draws at once. Other typed text asks for a subset of its own characters, for the rows on screen once the
+//! typing pauses; with "Only fonts with every character" on, the rows round the screen ask for it too, in place of
+//! their sample subset, so the list knows what their fonts lack before they come into view. Without a service nothing
+//! is asked and the list keeps its whole-family previews; with the previews setting off, only subsets in the disk cache
+//! are shown.
 //!
 //! The details sheet asks for each file it shows, before the list's rows: a static file's subset as the list would, a
 //! variable file's at the `var` instance, which keeps every axis.
@@ -21,6 +23,8 @@ use std::sync::Arc;
 
 use craft::font_store::preview::{Codepoints, Instance, PreviewError, PreviewKey, Previews, SampleHash, Subset};
 use craft::host::Wake;
+use craft_font_library::Coverage;
+use skrifa::MetadataProvider as _;
 
 use super::{Row, SubsetFont};
 use crate::remote::app::list_file;
@@ -48,7 +52,16 @@ const IN_USE: u64 = 2;
 /// A decoded subset and the pass it was last wanted in.
 struct Held {
     bytes: Arc<[u8]>,
+    /// The characters it maps: of those asked for, the ones the font has.
+    covers: Option<Arc<Coverage>>,
     used: u64,
+}
+
+/// The characters the subset `bytes` maps to a glyph; `None` for one that can't be read.
+fn coverage(bytes: &[u8]) -> Option<Arc<Coverage>> {
+    let font = skrifa::FontRef::from_index(bytes, 0).ok()?;
+    let mapped = font.charmap().mappings().filter(|(_, glyph)| glyph.to_u32() != 0).map(|(c, _)| c);
+    Some(Arc::new(Coverage::from_code_points(mapped)))
 }
 
 pub(crate) struct Subsets {
@@ -207,7 +220,9 @@ impl Subsets {
                 Ok(font) => {
                     self.unreachable = None;
                     self.failed.remove(&preview.key);
-                    self.fonts.insert(preview.key, Held { bytes: font.into(), used: self.pass });
+                    let bytes: Arc<[u8]> = font.into();
+                    let covers = coverage(&bytes);
+                    self.fonts.insert(preview.key, Held { bytes, covers, used: self.pass });
                 }
                 Err(e) => {
                     log::debug!("preview {}: {e}", preview.key.path());
@@ -235,8 +250,8 @@ impl Subsets {
         typed.into_iter().chain(retries).filter(|seconds| *seconds > 0.0).reduce(f64::min)
     }
 
-    /// Takes in the text setting (the sample typed, the preset and the language filtered by) once the controls have
-    /// changed it this pass, before anything is asked for: typed characters are asked for once it pauses.
+    /// Takes in the text setting (the sample typed, the right-to-left switch and the language filtered by) once the
+    /// controls have changed it this pass, before anything is asked for: typed characters are asked for once it pauses.
     pub(crate) fn typed(&mut self, typed: String) {
         if typed != self.typed.0 {
             self.typed = (typed, self.now);
@@ -255,6 +270,21 @@ impl Subsets {
             return None;
         }
         self.drawn(&self.key(index, row)?).and_then(|key| self.subset_font(key))
+    }
+
+    /// The characters of `row`'s text its font has, once the subset the text needs is here: the service leaves out of a
+    /// subset what the font lacks. `None` before that, and while an earlier subset draws the row.
+    pub(crate) fn covers(&self, index: &Index, row: &Row<'_>) -> Option<Arc<Coverage>> {
+        self.held_covers(self.key(index, row)?)
+    }
+
+    /// [`Subsets::covers`] of `text` in `file` of `family`, as the details sheet draws it.
+    pub(crate) fn detail_covers(&self, index: &Index, family: &Family, file: &FontFile, text: &str) -> Option<Arc<Coverage>> {
+        self.held_covers(text_key(index, family, file, detail_instance(file), text, &self.sample_missing)?)
+    }
+
+    fn held_covers(&self, key: PreviewKey) -> Option<Arc<Coverage>> {
+        self.fonts.get(&key).and_then(|held| held.covers.clone())
     }
 
     /// The subset that draws `text` in `file` of `family` in the details sheet, which asks for it with
@@ -336,8 +366,10 @@ impl Subsets {
     }
 
     /// Asks for the subsets of the list's rows from `start` on (`None` for a row drawn without the service, such as an
-    /// installed family), `visible` of them on screen, and cancels those no longer wanted.
-    pub(crate) fn request(&mut self, index: &Index, start: usize, rows: &[Option<Row<'_>>], visible: Range<usize>) {
+    /// installed family), `visible` of them on screen, and cancels those no longer wanted. With `ahead` the rows round
+    /// the screen ask for their text's subset in place of their sample subset, so the list knows what their fonts lack
+    /// before they come into view.
+    pub(crate) fn request(&mut self, index: &Index, start: usize, rows: &[Option<Row<'_>>], visible: Range<usize>, ahead: bool) {
         if !self.available {
             return;
         }
@@ -374,8 +406,16 @@ impl Subsets {
         }
         let above = visible.start.saturating_sub(screen)..visible.start;
         let below = visible.end..visible.end.saturating_add(2 * screen);
-        for (family, _) in above.chain(below).filter_map(row) {
-            if let Some(sample) =
+        for row in above.chain(below).filter_map(row) {
+            let family = row.0;
+            if let Some(key) = ahead.then(|| self.key(index, row)).flatten() {
+                // A row that is only being checked doesn't need its sample subset until it comes into view.
+                if matches!(key.subset(), Subset::Codepoints(_)) && !paused {
+                    self.waits = true;
+                } else {
+                    self.want(&mut wanted, key, WINDOW);
+                }
+            } else if let Some(sample) =
                 list_file(family).and_then(|f| sample_subset(index, family, f, Instance::List)).filter(|k| !self.sample_missing.contains(k))
             {
                 self.want(&mut wanted, sample, WINDOW);

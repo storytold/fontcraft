@@ -1,9 +1,20 @@
 FontCraft portable mode
 
 While this file (or the file named portable) sits next to fontcraft.exe, FontCraft keeps its
-settings and library data in the config folder beside it, and writes nothing to %APPDATA% or
-%LOCALAPPDATA%. Copy the whole folder to move FontCraft with its settings. Fonts you activate are
-still installed for your Windows user account.
+settings, library data, themes, the record of the fonts you activated and the fonts you download
+in the config folder beside it. Apart from the fonts you install for other programs (below), it
+writes nothing to %APPDATA% or %LOCALAPPDATA%. Copy the whole folder to move FontCraft with its
+settings.
+
+The fonts of your library stay where they are. Fonts you activate are registered for your Windows
+user account: deactivate them before you delete this folder or switch to the per-user folders.
+
+Fonts you install from the catalogue for other programs (the default, and "Make available to all
+apps") are also copied to your Windows user font folder, %LOCALAPPDATA%\Microsoft\Windows\Fonts\Craft.
+Deactivating doesn't remove those copies: remove the fonts in FontCraft, or keep them in Craft apps
+only, before you delete this folder.
+
+The setting that starts FontCraft as you sign in is kept by Windows too; turn it off as well.
 
 Delete both files to use the normal per-user folders instead. If the config folder can't be
 written (for example on a read-only drive), FontCraft says so and uses the per-user folders instead.

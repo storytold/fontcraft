@@ -13,7 +13,7 @@ use craft::egui::{Context, Ui};
 use craft::i18n::Format;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogHost, DialogId, DialogResult, DialogStack, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -24,6 +24,7 @@ use craft::ui::style::TypeRole;
 
 use super::Library;
 use super::trash::{SystemTrash, Trasher};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The key of the Clean Font Caches dialog.
@@ -542,6 +543,13 @@ impl Default for State {
     }
 }
 
+impl State {
+    /// Whether a clean is under way.
+    pub(super) fn busy(&self) -> bool {
+        self.cleaning.is_some()
+    }
+}
+
 impl Library {
     /// Looks for caches under `places`, with `processes` as the programs running, and moves them
     /// with `trasher` in place of the system's trash.
@@ -687,7 +695,7 @@ impl CachesDialog {
 
     fn body(&mut self, ui: &mut Ui, words: &LibraryWords) {
         let units = Env::of(ui).units();
-        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        scrolls::nested(ui, Stack::new().fill(), Gap::Row, |ui| {
             Text::new(if cfg!(windows) { words.caches_intro_windows.clone() } else { words.caches_intro.clone() }).show(ui);
             match &self.found {
                 None => {
