@@ -10,7 +10,7 @@ use craft::behavior::ColumnWidth;
 use craft::egui::{Id, Pos2, Rect, Ui};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Pad, PopupKind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::fonts::FontRef;
 use craft::ui::layout::{GridFit, empty_cell};
@@ -25,6 +25,7 @@ use super::Library;
 use super::faces::{FaceLoader, Sample, Shown, paint_name, sample_face, text_width};
 use super::facts_cache::Facts;
 use super::preview::{Preview, Tag};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The groups of the feature lists, in the order they show.
@@ -427,8 +428,8 @@ fn popover_control(ui: &mut Ui, words: &LibraryWords, id: Id, list: &[Entry], fe
     }
     if !list.is_empty() {
         let mut reset = false;
-        Popover::new(words.features.clone(), Bind::bound(&mut open)).opened_by(&opener).show(ui, |ui, _| {
-            Stack::new().gap(Gap::Item).scroll(Scroll::vertical()).show(ui, |ui, _| {
+        Popover::new(words.features.clone(), Bind::bound(&mut open)).pad(Pad::None).opened_by(&opener).show(ui, |ui, _| {
+            scrolls::padded(ui, Stack::new(), Gap::Item, |ui| {
                 // A grid of content-wide columns keeps each name on one line and the samples in a
                 // column of their own.
                 let columns = if faces.is_some() { &COLUMNS[..] } else { &COLUMNS[..1] };

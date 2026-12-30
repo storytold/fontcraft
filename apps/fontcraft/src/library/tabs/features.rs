@@ -20,12 +20,13 @@ use craft::ui::contract::{
 use craft::ui::display::{Badge, BadgeShape, Shade, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow, ToggleCell, ToggleState};
+use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{Span, TypeRole};
-use craft_font_library::{FaceRecord, Family, FamilyKey, Snapshot};
+use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot};
 
 use super::panel::{self, Choice, Drawn, Lines, Look};
-use crate::library::faces::sample_face;
+use crate::library::faces::{Shown, sample_face};
 use crate::library::facts_cache::Facts;
 use crate::library::feature_about;
 use crate::library::features_ui::{self, Entry as Feature, Group, SampleFaces};
@@ -57,6 +58,15 @@ struct Selected<'a> {
     feature: Option<&'a Feature>,
 }
 
+/// What the tab shows for one style: its facts, the features listed, the selected one and the
+/// sample's text.
+struct Stage {
+    facts: Facts,
+    list: Vec<Feature>,
+    selected: Option<Tag>,
+    text: String,
+}
+
 /// Fills the tab's body for the family `key`. The details pane gives the tab a fixed room, so in
 /// two columns the list and the details scroll on their own.
 pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &FamilyKey, preview: &mut Preview) {
@@ -67,25 +77,52 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let face = super::shown_face(&faces, default, preview);
     // The list is the shown style's.
     preview.face.get_or_insert(face.id);
-    let facts = match library.facts.get(&snapshot, face) {
-        Facts::Ready(facts) => Some(facts),
-        _ => None,
-    };
-    let list = facts.as_ref().map(|facts| features_ui::entries(face.id, facts)).unwrap_or_default();
+    // While a style just picked is read, the style before stays, so the tab doesn't empty for a moment.
+    let last_id = Id::unique("library-features-style");
+    let last = ui.data(|data| data.get_temp::<FaceId>(last_id)).and_then(|id| faces.iter().copied().find(|face| face.id == id));
+    let env = Env::of(ui);
+    let painter = ContentPainterCx::new(ui.painter().clone(), &env, env.ink);
     // The selection lasts while the pane shows the family.
     let selected_id = Id::unique("library-features-selection");
     let remembered = ui.data(|data| data.get_temp::<(FamilyKey, Tag)>(selected_id)).filter(|(family, _)| family == key).map(|(_, tag)| tag);
-    let mut selected = remembered.filter(|tag| list.iter().any(|entry| entry.tag == *tag)).or_else(|| list.first().map(|entry| entry.tag));
-
     let saved = library.settings.lock().get().features.clone();
     let mut prefs = saved.clone();
     let typed = library.view.sample.clone();
-    let feature = selected.and_then(|tag| list.iter().find(|entry| entry.tag == tag));
-    let feature_text = feature.and_then(|entry| entry.sample.as_ref()).map(|(text, _)| text.clone()).unwrap_or_default();
-    let text = match prefs.sample {
-        FeatureSample::Text if !typed.trim().is_empty() => typed,
-        _ => feature_text,
+    // What the tab shows for a style: its facts, its list, the selected feature and the sample's text.
+    let stage = |face: &FaceRecord| {
+        let facts = library.facts.get(&snapshot, face);
+        let list = match &facts {
+            Facts::Ready(facts) => features_ui::entries(face.id, facts),
+            _ => Vec::new(),
+        };
+        let selected = remembered.filter(|tag| list.iter().any(|entry| entry.tag == *tag)).or_else(|| list.first().map(|entry| entry.tag));
+        let feature = selected.and_then(|tag| list.iter().find(|entry| entry.tag == tag));
+        let feature_text = feature.and_then(|entry| entry.sample.as_ref()).map(|(text, _)| text.clone()).unwrap_or_default();
+        let text = match prefs.sample {
+            FeatureSample::Text if !typed.trim().is_empty() => typed.clone(),
+            _ => feature_text,
+        };
+        Stage { facts, list, selected, text }
     };
+    // A style is loading while its facts are read, or while the font its sample is drawn in is: for a
+    // large file that is a cut with the sample's own characters, so it is asked with the text drawn.
+    let loading = |face: &FaceRecord, stage: &Stage| {
+        let cutting = |text: &str| matches!(library.faces.shown(&painter, &snapshot, face, text), Shown::Loading);
+        matches!(stage.facts, Facts::Loading) || (!stage.text.is_empty() && (cutting(&stage.text) || cutting(stage.text.trim_end())))
+    };
+    let picked_stage = stage(face);
+    let waiting = loading(face, &picked_stage);
+    let (face, Stage { facts: _, list, mut selected, text }) = match last {
+        Some(last) if last.id != face.id && waiting => (last, stage(last)),
+        _ => {
+            // The style on screen is remembered once it is shown whole, even when it has no features.
+            if !waiting {
+                ui.data_mut(|data| data.insert_temp(last_id, face.id));
+            }
+            (face, picked_stage)
+        }
+    };
+    let feature = selected.and_then(|tag| list.iter().find(|entry| entry.tag == tag));
     let drawn = Drawn { faces: SampleFaces { snapshot: &snapshot, loader: &library.faces }, face: face.id, text: &text };
     let shown = Selected { words, drawn, feature };
     let count = words.features_count.text(list.len() as u64, &Env::of(ui).format().integer(list.len() as u64));

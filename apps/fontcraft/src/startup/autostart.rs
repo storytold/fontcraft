@@ -60,10 +60,13 @@ pub struct Place<'a> {
 pub fn entry(system: System, place: &Place) -> Entry {
     let id = crate::APP_ID;
     match system {
-        System::Mac => {
-            Entry::File { path: place.home.join("Library/LaunchAgents").join(format!("{id}.plist")), contents: launch_agent(id, place.exe) }
+        System::Mac => Entry::File {
+            path: place.home.join("Library/LaunchAgents").join(format!("{id}.plist")),
+            contents: launch_agent(id, place.exe, crate::tray::ARGUMENT),
+        },
+        System::Windows => {
+            Entry::RunValue { name: crate::NAME.to_owned(), command: format!("\"{}\" {}", place.exe.display(), crate::tray::ARGUMENT) }
         }
-        System::Windows => Entry::RunValue { name: crate::NAME.to_owned(), command: format!("\"{}\"", place.exe.display()) },
         System::FreeDesktop => {
             let config = place.config_home.map_or_else(|| place.home.join(".config"), Path::to_path_buf);
             Entry::File { path: config.join("autostart").join(format!("{id}.desktop")), contents: desktop_entry(place.exe) }
@@ -96,8 +99,64 @@ pub fn is_on(entry: &Entry) -> bool {
             Ok(text) => !text.lines().map(str::trim).any(|line| line == "Hidden=true" || line == "X-GNOME-Autostart-enabled=false"),
             Err(_) => false,
         },
-        Entry::RunValue { name, .. } => run_value_exists(name),
+        Entry::RunValue { name, .. } => run_value(name).is_some(),
     }
+}
+
+/// Brings an entry version 0.2 wrote up to date: it started the app without [`crate::tray::ARGUMENT`],
+/// so its window opened at each sign-in. An entry that starts another program stays, and so does a
+/// desktop entry (Linux), which starts the app with its window.
+pub fn renew() {
+    let Ok(entry) = for_this_run() else { return };
+    let old = match &entry {
+        Entry::RunValue { name, command } => run_value(name).is_some_and(|value| is_old(&value, command)),
+        Entry::File { path, contents } => std::fs::read_to_string(path).is_ok_and(|text| is_old_agent(&text, contents)),
+    };
+    if old && let Err(e) = set(&entry, true) {
+        log::warn!("the start at sign-in was not brought up to date: {e}");
+    }
+    starts_by_entry(&entry);
+}
+
+/// Tells macOS whether `entry` is in place and starts this program, so that it doesn't open the app at
+/// login too: with "Reopen windows when logging back in" it would, and its window with it. Call it
+/// whenever the entry was read or changed. An entry switched off in the system's Login Items still
+/// counts, as nothing in it says so.
+pub fn starts_by_entry(entry: &Entry) {
+    let by_entry = matches!(entry, Entry::File { path, contents }
+        if cfg!(target_os = "macos") && std::fs::read_to_string(path).is_ok_and(|text| same_program(&text, contents)));
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// What macOS was told last, as it counts the calls.
+        static BY_ENTRY: AtomicBool = AtomicBool::new(false);
+        if BY_ENTRY.swap(by_entry, Ordering::Relaxed) != by_entry {
+            craft_font_os_macos_shim::menu_bar::relaunch_at_login(!by_entry);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = by_entry;
+}
+
+/// Whether two LaunchAgents start the same program, whatever else they say.
+fn same_program(one: &str, other: &str) -> bool {
+    fn program(agent: &str) -> Option<&str> {
+        let (_, arguments) = agent.split_once("<key>ProgramArguments</key>")?;
+        let (_, first) = arguments.split_once("<string>")?;
+        first.split_once("</string>").map(|(program, _)| program)
+    }
+    program(one).is_some_and(|started| program(other) == Some(started))
+}
+
+/// Whether `value` is what version 0.2 wrote where this one writes `command`.
+fn is_old(value: &str, command: &str) -> bool {
+    command.strip_suffix(crate::tray::ARGUMENT).is_some_and(|old| old.trim_end() == value)
+}
+
+/// Whether `text` is the LaunchAgent version 0.2 wrote where this one writes `contents`.
+fn is_old_agent(text: &str, contents: &str) -> bool {
+    let argument = agent_argument(crate::tray::ARGUMENT);
+    contents.contains(&argument) && contents.replace(&argument, "") == text
 }
 
 /// Puts `entry` in place, or removes it.
@@ -118,9 +177,15 @@ pub fn set(entry: &Entry, on: bool) -> io::Result<()> {
     }
 }
 
-/// A LaunchAgent that starts `exe` once as the user logs in to the desktop.
-fn launch_agent(label: &str, exe: &Path) -> String {
-    let exe = xml_text(&exe.to_string_lossy());
+/// `argument` as a line of a LaunchAgent's `ProgramArguments`.
+fn agent_argument(argument: &str) -> String {
+    format!("\t\t<string>{}</string>\n", xml_text(argument))
+}
+
+/// A LaunchAgent that starts `exe` with `argument` once as the user logs in to the desktop.
+fn launch_agent(label: &str, exe: &Path, argument: &str) -> String {
+    let exe = agent_argument(&exe.to_string_lossy());
+    let argument = agent_argument(argument);
     let label = xml_text(label);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -128,7 +193,7 @@ fn launch_agent(label: &str, exe: &Path) -> String {
          <plist version=\"1.0\">\n\
          <dict>\n\
          \t<key>Label</key>\n\t<string>{label}</string>\n\
-         \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{exe}</string>\n\t</array>\n\
+         \t<key>ProgramArguments</key>\n\t<array>\n{exe}{argument}\t</array>\n\
          \t<key>RunAtLoad</key>\n\t<true/>\n\
          \t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\
          \t<key>ProcessType</key>\n\t<string>Interactive</string>\n\
@@ -167,10 +232,10 @@ fn exec_argument(arg: &str) -> String {
 }
 
 #[cfg(windows)]
-fn run_value_exists(name: &str) -> bool {
+fn run_value(name: &str) -> Option<String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
-    RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|key| key.get_value::<String, _>(name)).is_ok()
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|key| key.get_value(name)).ok()
 }
 
 #[cfg(windows)]
@@ -188,8 +253,8 @@ fn set_run_value(name: &str, command: Option<&String>) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn run_value_exists(_: &str) -> bool {
-    false
+fn run_value(_: &str) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -212,10 +277,11 @@ mod tests {
         assert_eq!(path, home.join("Library/LaunchAgents/ai.storyteller.fontcraft.plist"));
         assert!(contents.contains("<string>/Applications/Font &amp; Type/FontCraft.app/Contents/MacOS/fontcraft</string>"), "{contents}");
         assert!(contents.contains("<key>RunAtLoad</key>\n\t<true/>"), "{contents}");
+        assert!(contents.contains("/fontcraft</string>\n\t\t<string>--tray</string>\n\t</array>"), "{contents}");
 
         let exe = Path::new(r"C:\Program Files\FontCraft\fontcraft.exe");
         let windows = entry(System::Windows, &Place { exe, home: Path::new(r"C:\Users\sam"), config_home: None });
-        assert_eq!(windows, Entry::RunValue { name: "FontCraft".into(), command: r#""C:\Program Files\FontCraft\fontcraft.exe""#.into() });
+        assert_eq!(windows, Entry::RunValue { name: "FontCraft".into(), command: r#""C:\Program Files\FontCraft\fontcraft.exe" --tray"#.into() });
 
         let home = Path::new("/home/sam");
         let exe = Path::new("/opt/Font Craft/$bin/fontcraft");
@@ -227,6 +293,50 @@ mod tests {
             panic!("Linux uses a file")
         };
         assert!(path.starts_with(config.join("autostart")), "{path:?}");
+    }
+
+    /// Only the entry of this very program from version 0.2 is brought up to date: not one that is
+    /// already, and not another copy's or one the user changed.
+    #[test]
+    fn only_this_program_s_entry_from_before_the_tray_is_old() {
+        let command = |exe: &str| {
+            let place = Place { exe: Path::new(exe), home: Path::new(r"C:\Users\sam"), config_home: None };
+            let Entry::RunValue { command, .. } = entry(System::Windows, &place) else { panic!("Windows uses a value") };
+            command
+        };
+        let now = command(r"C:\Program Files\FontCraft\fontcraft.exe");
+        assert!(is_old(r#""C:\Program Files\FontCraft\fontcraft.exe""#, &now));
+        assert!(!is_old(&now, &now), "written by this version");
+        assert!(!is_old(r#""D:\Portable\fontcraft.exe""#, &now), "another copy's");
+        assert!(!is_old(r#""C:\Program Files\FontCraft\fontcraft.exe" --version"#, &now), "changed by the user");
+    }
+
+    /// The same for the LaunchAgent of macOS.
+    #[test]
+    fn only_this_program_s_launch_agent_from_before_the_menu_bar_is_old() {
+        let agent = |exe: &str| {
+            let Entry::File { contents, .. } = entry(System::Mac, &Place { exe: Path::new(exe), home: Path::new("/Users/sam"), config_home: None })
+            else {
+                panic!("macOS uses a file")
+            };
+            contents
+        };
+        let before = |agent: &str| agent.replace("\t\t<string>--tray</string>\n", "");
+        let now = agent("/Applications/Font & Type/FontCraft.app/Contents/MacOS/FontCraft");
+        assert!(is_old_agent(&before(&now), &now));
+        // Only an entry of this program keeps macOS from opening the app at login, also an old or changed one.
+        let moved = agent("/Users/sam/Downloads/FontCraft.app/Contents/MacOS/FontCraft");
+        assert!(same_program(&before(&now), &now) && same_program(&now.replace("Interactive", "Background"), &now));
+        assert!(!same_program(&moved, &now) && !same_program("", &now) && !same_program("", ""));
+        assert!(!is_old_agent(&now, &now), "written by this version");
+        assert!(!is_old_agent(&before(&agent("/Volumes/FontCraft/FontCraft.app/Contents/MacOS/FontCraft")), &now), "another copy's");
+        assert!(!is_old_agent(&before(&now).replace("Interactive", "Background"), &now), "changed by the user");
+        let Entry::File { contents, .. } =
+            entry(System::FreeDesktop, &Place { exe: Path::new("/usr/bin/fontcraft"), home: Path::new("/home/sam"), config_home: None })
+        else {
+            panic!("Linux uses a file")
+        };
+        assert!(!is_old_agent(&contents, &contents), "Linux has no tray to start in");
     }
 
     /// The setting reads the entry back: on once written, off once removed, and off when the

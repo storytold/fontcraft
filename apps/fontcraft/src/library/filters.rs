@@ -10,7 +10,7 @@ use craft::egui::{Rect, Ui};
 use craft::i18n::{Direction, Format};
 use craft::ui::buttons::Link;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Gap, Pad, PaneEdge, Props as _, Scroll, ShellPane, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, Entry, Gap, PaneEdge, Props as _, ShellPane, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::Select;
@@ -25,6 +25,7 @@ use craft_font_library::{Category, FacetCounts, LookCounts, LookRange, Measure, 
 use super::{Library, Place};
 use crate::filter_rows::{counted_row, radio_column};
 use crate::prefs::{self, Filters, LibraryView, ShowFonts};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The Category rows in order, each with the categories ticking it asks for.
@@ -79,10 +80,9 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     };
     let counts = library.facet_counts().clone();
     let sources = sources(library, words);
-    let languages = language_entries(&library.view.filters, &counts, format, words);
     let filters = &mut library.view.filters;
     let mut clear = false;
-    Stack::new().fill().pad(Pad::Regular).scroll(Scroll::vertical()).label(words.filters.clone()).show(ui, |ui, _| {
+    scrolls::padded(ui, Stack::new().fill().label(words.filters.clone()), Gap::Row, |ui| {
         Row::new().show(ui, |ui, _| {
             Text::new(words.filters.clone()).role(TypeRole::BodyStrong).show(ui);
             clear = clicked(&Link::new(words.clear_all_filters.clone()).enabled(filters.narrows()).show(ui));
@@ -109,43 +109,50 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             }
         });
 
-        Section::fixed(words.category_filter.clone()).strength(HeaderStrength::Overline).id_salt("category").show(ui, |ui, _| {
-            rows_of(ui, |ui| {
-                for row in CATEGORY_ROWS {
-                    let ids: Vec<String> = row.iter().map(|c| c.id().to_owned()).collect();
-                    let count = row.iter().map(|c| counts.category(*c)).sum();
-                    check_row(ui, format, category_row_name(row, words), count, &mut filters.categories, &ids);
-                }
-            });
-        });
-
-        Section::fixed(words.language_filter.clone()).strength(HeaderStrength::Overline).id_salt("language").show(ui, |ui, _| {
-            Select::new(words.language_filter.clone(), Bind::bound(&mut filters.language), &languages).show(ui);
-            Checkbox::new(Bind::bound(&mut filters.every_char)).label(words.every_char.clone()).show(ui);
-        });
-
-        Section::fixed(words.properties_filter.clone()).strength(HeaderStrength::Overline).id_salt("properties").show(ui, |ui, _| {
-            rows_of(ui, |ui| {
-                for property in Property::ALL {
-                    check_row(ui, format, property_name(property, words), counts.property(property), &mut filters.properties, &[property]);
-                }
-            });
-        });
-
-        Section::fixed(words.look_filter.clone()).strength(HeaderStrength::Overline).id_salt("look").show(ui, |ui, _| {
-            for measure in Measure::ALL {
-                look_range(ui, format, counts.look(measure), &mut filters.looks, measure, words);
-            }
-        });
+        shared_sections(ui, format, filters, &counts, &Measure::ALL, words);
     });
     if clear {
         library.clear_filters();
     }
 }
 
+/// The sections the library's filter column shares with the online fonts': Category, Language, Properties and
+/// Look, whose choices in `filters` count for both. `measures` are the Look ranges to show.
+pub(crate) fn shared_sections(ui: &mut Ui, format: &Format, filters: &mut Filters, counts: &FacetCounts, measures: &[Measure], words: &LibraryWords) {
+    let languages = language_entries(filters, counts, format, words);
+    Section::fixed(words.category_filter.clone()).strength(HeaderStrength::Overline).id_salt("category").show(ui, |ui, _| {
+        rows_of(ui, |ui| {
+            for row in CATEGORY_ROWS {
+                let ids: Vec<String> = row.iter().map(|c| c.id().to_owned()).collect();
+                let count = row.iter().map(|c| counts.category(*c)).sum();
+                check_row(ui, format, category_row_name(row, words), count, &mut filters.categories, &ids);
+            }
+        });
+    });
+
+    Section::fixed(words.language_filter.clone()).strength(HeaderStrength::Overline).id_salt("language").show(ui, |ui, _| {
+        Select::new(words.language_filter.clone(), Bind::bound(&mut filters.language), &languages).show(ui);
+        Checkbox::new(Bind::bound(&mut filters.every_char)).label(words.every_char.clone()).show(ui);
+    });
+
+    Section::fixed(words.properties_filter.clone()).strength(HeaderStrength::Overline).id_salt("properties").show(ui, |ui, _| {
+        rows_of(ui, |ui| {
+            for property in Property::ALL {
+                check_row(ui, format, property_name(property, words), counts.property(property), &mut filters.properties, &[property]);
+            }
+        });
+    });
+
+    Section::fixed(words.look_filter.clone()).strength(HeaderStrength::Overline).id_salt("look").show(ui, |ui, _| {
+        for measure in measures {
+            look_range(ui, format, counts.look(*measure), &mut filters.looks, *measure, words);
+        }
+    });
+}
+
 /// One choice that narrows the families, which its chip above the list takes out.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Choice {
+pub(crate) enum Choice {
     /// A ticked source, by its id.
     Source(String),
     /// The status other than Any.
@@ -164,7 +171,7 @@ pub(super) enum Choice {
 
 impl Choice {
     /// Takes the choice out of `filters`, leaving the others.
-    pub(super) fn remove(&self, filters: &mut Filters) {
+    pub(crate) fn remove(&self, filters: &mut Filters) {
         match self {
             Choice::Source(id) => filters.sources.retain(|each| each != id),
             Choice::Status => filters.status = ShowFonts::All,
@@ -197,6 +204,14 @@ pub(super) fn chosen(library: &Library, words: &LibraryWords) -> Vec<(Choice, La
         ShowFonts::Active => chosen.push((Choice::Status, words.badge_active.clone())),
         ShowFonts::Inactive => chosen.push((Choice::Status, words.badge_inactive.clone())),
     }
+    chosen.extend(chosen_shared(filters, &Measure::ALL, words));
+    chosen
+}
+
+/// The choices of `filters` in the sections of [`shared_sections`] with these `measures`, each with its name, in
+/// the column's order.
+pub(crate) fn chosen_shared(filters: &Filters, measures: &[Measure], words: &LibraryWords) -> Vec<(Choice, Label)> {
+    let mut chosen = Vec::new();
     let categories = filters.categories();
     for row in CATEGORY_ROWS.into_iter().filter(|row| row.iter().any(|c| categories.contains(c))) {
         chosen.push((Choice::Categories(row), category_row_name(row, words).clone()));
@@ -212,10 +227,10 @@ pub(super) fn chosen(library: &Library, words: &LibraryWords) -> Vec<(Choice, La
     for property in Property::ALL.into_iter().filter(|p| filters.properties.contains(p)) {
         chosen.push((Choice::Property(property), property_name(property, words).clone()));
     }
-    for measure in Measure::ALL {
-        if let Some(range) = filters.looks.iter().find(|range| range.measure == measure && range.narrows()) {
-            let name = words.look_chip.fill(&[("measure", measure_name(measure, words).as_str()), ("range", &range_name(range, words))]);
-            chosen.push((Choice::Look(measure), Label::from(name.to_string())));
+    for measure in measures {
+        if let Some(range) = filters.looks.iter().find(|range| range.measure == *measure && range.narrows()) {
+            let name = words.look_chip.fill(&[("measure", measure_name(*measure, words).as_str()), ("range", &range_name(range, words))]);
+            chosen.push((Choice::Look(*measure), Label::from(name.to_string())));
         }
     }
     chosen

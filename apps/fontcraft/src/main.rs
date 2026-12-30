@@ -14,9 +14,12 @@ mod look;
 mod menus;
 mod prefs;
 mod remote;
+mod scrolls;
 mod settings;
 mod shortcuts;
 mod startup;
+mod tray;
+mod updates;
 mod words;
 
 use std::process::ExitCode;
@@ -47,9 +50,15 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--deactivate-all") {
         return deactivate_all();
     }
+    let in_tray = std::env::args().nth(1).as_deref() == Some(tray::ARGUMENT);
+    if tray::hand_over(in_tray) {
+        return ExitCode::SUCCESS;
+    }
     let placement = Arc::new(Mutex::new(Store::open(prefs::SETTINGS_ID)));
     let spec = AppSpec::new(APP_ID, NAME, Defaults::new([1180.0, 760.0], [720.0, 480.0])).placement(placement).icon(APP_ICON_PNG);
-    match run(spec, app::FontCraft::new) {
+    // The window shows for a moment before it hides, which must not take the focus from another app.
+    let spec = if in_tray { spec.automated() } else { spec };
+    match run(spec, move |ctx| app::FontCraft::new(ctx, in_tray)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fontcraft: {e}");
@@ -60,21 +69,31 @@ fn main() -> ExitCode {
 
 /// `--deactivate-all`: deactivates every font the app activated, without a window, for
 /// uninstallers, and leaves those off that the app would turn on again after a move to the trash or
-/// a deletion that was cut short. Fails while the app runs.
+/// a deletion that was cut short. Fails while the app runs, and when a portable copy leaves fonts
+/// on the old record of an installed app.
 fn deactivate_all() -> ExitCode {
-    let (data, library_data) = match prefs::data_place() {
-        prefs::DataPlace::Nowhere => (None, None),
-        prefs::DataPlace::At { library, .. } => (craft::settings::paths::data_dir(prefs::SETTINGS_ID), Some(library)),
+    let place = prefs::data_place();
+    let record = library::activation::record_dir(&place);
+    let left = library::activation::left_on_old_record(&place);
+    let library_data = match place {
+        prefs::DataPlace::Nowhere => None,
+        prefs::DataPlace::At { library, .. } => Some(library),
     };
-    match data.map(|d| d.join(craft_font_activation::FOLDER)).filter(|d| d.is_dir()) {
-        None => println!("fontcraft: no fonts are active"),
-        Some(dir) => match craft_font_activation::deactivate_everything(dir, &*craft_font_activation::for_this_system()) {
-            Ok(files) => println!("fontcraft: deactivated every font ({files} files)"),
-            Err(e) => {
-                eprintln!("fontcraft: fonts could not be deactivated: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
+    match library::activation::deactivate_recorded(record, &*craft_font_activation::for_this_system()) {
+        Ok(None) if left.is_none() => println!("fontcraft: no fonts are active"),
+        Ok(None) => {}
+        Ok(Some(files)) => println!("fontcraft: deactivated every font ({files} files)"),
+        Err(e) => {
+            eprintln!("fontcraft: fonts could not be deactivated: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(old) = left {
+        eprintln!(
+            "fontcraft: the record in {} lists fonts this portable copy can't turn off: it leaves that record to an installed FontCraft",
+            old.display()
+        );
+        return ExitCode::FAILURE;
     }
     if library_data.is_none_or(|data| library::trash::leave_all_off(&data)) {
         return ExitCode::SUCCESS;

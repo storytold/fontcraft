@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use craft_font_library::{LibraryService, Options, Replaced, Snapshot, Wake, WatchMode, cache};
+use craft_font_library::{FileKey, LibraryService, Options, Replaced, Snapshot, Stamp, Wake, WatchMode, cache};
 use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
 use crate::{TempDir, edited, hack_id};
@@ -63,6 +63,81 @@ fn an_unusable_cache_is_read_again_and_written_anew() {
         let index = cache::read(&path).expect("the cache is written again");
         assert!(index.files.iter().any(|f| !f.faces.is_empty()), "the fonts were read again");
     }
+}
+
+/// Gives the index at `path` the version whose files were read without unnamed fonts.
+fn make_version_10(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[8..12].copy_from_slice(&10u32.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_to_read_again_that_cannot_be_read_keeps_its_fonts_until_it_can() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new();
+    let font = tmp.write("fonts/Hack-Regular.otc", HACK_REGULAR);
+    let roots = vec![tmp.0.join("fonts")];
+    let path = tmp.0.join("cache").join(cache::FILE_NAME);
+    {
+        let (library, wakes) = start(roots.clone(), Some(&path));
+        wait_for(&library, &wakes, has_hack);
+    }
+    let allow = |mode: u32| std::fs::set_permissions(&font, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    // The system's administrator may read it all the same.
+    if std::fs::File::open(&font).is_ok() {
+        return;
+    }
+    // The file is as it was when the index was saved.
+    let mut index = cache::read(&path).unwrap();
+    index.files[0].key.stamp = Stamp::at(&font).unwrap();
+    cache::write(&path, &index).unwrap();
+    make_version_10(&path);
+
+    let (library, wakes) = start(roots, Some(&path));
+    let is_read = |s: &Snapshot| s.files.iter().any(|f| Stamp::at(&font) == Some(f.key.stamp));
+    library.rescan();
+    let unread = wait_for(&library, &wakes, |_| !library.rescanning());
+    assert!(has_hack(&unread) && !is_read(&unread));
+    allow(0o644);
+    library.rescan();
+    assert!(has_hack(&wait_for(&library, &wakes, is_read)));
+}
+
+#[test]
+fn an_index_from_before_unnamed_fonts_moves_no_marks_off_a_face_an_offline_folder_holds() {
+    let tmp = TempDir::new();
+    let a = tmp.write("a/Hack-Regular.ttf", HACK_REGULAR);
+    // By its extension it can be a collection, so it is one of the files read again.
+    let b = tmp.write("b/Hack-Regular.otc", HACK_REGULAR);
+    let (online, offline) = (tmp.0.join("b"), tmp.0.join("b-offline"));
+    let roots = vec![tmp.0.join("a"), online.clone()];
+    let path = tmp.0.join("cache").join(cache::FILE_NAME);
+    let old = {
+        let (library, wakes) = start(roots.clone(), Some(&path));
+        hack_id(&wait_for(&library, &wakes, |s| s.files.len() == 2))
+    };
+    make_version_10(&path);
+    std::fs::write(&a, edited(HACK_REGULAR)).unwrap();
+    std::fs::rename(&online, &offline).unwrap();
+    {
+        let (library, wakes) = start(roots.clone(), Some(&path));
+        let after = wait_for(&library, &wakes, |s| s.files.iter().any(|f| f.key.path == a && f.faces.iter().any(|face| face.id != old)));
+        assert!(library.pending_replaced().is_empty());
+        assert!(after.face(old).is_some(), "the offline folder keeps its fonts");
+    }
+
+    // The index was saved in this version while the folder was offline.
+    std::fs::rename(&offline, &online).unwrap();
+    let is_read = |key: &FileKey| key.path == b && Stamp::at(&b) == Some(key.stamp);
+    let index = cache::read(&path).unwrap();
+    assert_eq!(index.files.len(), 2);
+    assert!(!index.files.iter().any(|f| is_read(&f.key)), "the file still has to be read");
+    let (library, wakes) = start(roots, Some(&path));
+    wait_for(&library, &wakes, |s| s.files.iter().any(|f| is_read(&f.key)));
 }
 
 #[test]
@@ -171,7 +246,7 @@ fn a_path_that_is_not_utf8_round_trips_through_the_cache() {
     use std::os::unix::ffi::OsStrExt;
 
     use craft_font_library::cache::{Index, PlacedFace};
-    use craft_font_library::{FaceId, FileEntry, FileKey, Stamp};
+    use craft_font_library::{FaceId, FileEntry};
 
     let tmp = TempDir::new();
     let font = Path::new(std::ffi::OsStr::from_bytes(b"/fonts/Hack-\xff.ttf")).to_path_buf();

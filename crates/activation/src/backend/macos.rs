@@ -72,13 +72,19 @@ impl OsFonts for MacOs {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, PoisonError};
+
     use epaint_default_fonts::HACK_REGULAR;
 
     use super::*;
 
+    /// The session holds one font of a name at a time, so the tests that register Hack take turns.
+    static HACK: Mutex<()> = Mutex::new(());
+
     // Registers a real font with the system, so it runs only on a Mac.
     #[test]
     fn registers_and_unregisters_a_copy_of_hack_for_the_session() {
+        let _turn = HACK.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("craft-font-activation-macos-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Hack-Regular.ttf");
@@ -97,5 +103,27 @@ mod tests {
         assert!(!shim::session_registered(&path));
         assert_eq!(b.unregister(std::slice::from_ref(&a)), vec![Ok(())], "unregistering again is a no-op");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Registers a real font with the system, so it runs only on a Mac.
+    #[test]
+    fn a_registered_file_is_found_when_its_folder_is_spelled_in_another_case() {
+        let _turn = HACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let base = std::env::temp_dir().join(format!("craft-font-activation-macos-case-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("Fonts")).unwrap();
+        std::fs::write(base.join("Fonts/Hack-Regular.ttf"), HACK_REGULAR).unwrap();
+        let path = base.join("fonts/Hack-Regular.ttf");
+        // On a case-sensitive volume the other spelling is no file.
+        if path.exists() {
+            let artifact = Artifact::Session { url: path.clone() };
+            let job = FileJob { path, sha256: "0123456789abcdef0123".into(), full_names: vec!["Hack Regular".into()] };
+            let b = MacOs::new();
+            assert_eq!(b.register(std::slice::from_ref(&job)).remove(0), Ok(artifact.clone()));
+            let found = b.is_registered(&artifact);
+            assert_eq!(b.unregister(std::slice::from_ref(&artifact)), vec![Ok(())]);
+            assert!(found, "registered, by the other spelling of its folder");
+            assert!(!b.is_registered(&artifact));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

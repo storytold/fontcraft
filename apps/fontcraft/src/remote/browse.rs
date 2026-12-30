@@ -1,4 +1,4 @@
-//! The tabs and search, the filters, the sample toolbar and the list of family cards.
+//! The tabs and search, the filters and the list of family cards.
 
 pub(crate) mod cards;
 
@@ -14,18 +14,18 @@ use craft::theme::variant::{Emphasis, Tone};
 use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Access, Bind, Collection, CollectionEvent, CollectionProps, CollectionResponse, Common, Component, ContainerProps, Cx, Entry, ItemOutput,
-    MeasureCx, Name, NoValue, Outcome, Pad, PartsCx, Props as _, Role, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, clicked,
+    Access, Bind, Collection, CollectionEvent, CollectionProps, CollectionResponse, Common, Component, ContainerProps, Cx, Entry, Gap, ItemOutput,
+    MeasureCx, Name, NoValue, Outcome, PartsCx, Props as _, Role, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::display::{Badge, Progress, Shade, Spinner, Text};
-use craft::ui::form::{SliderField, SliderFieldLayout};
+
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::TextRun;
 use craft::ui::runtime::commands::{self, FireSource};
-use craft::ui::runtime::env::{Env, Label, UnitKind};
+use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::style::{ComponentStyle, Ink, RuleKind, Stateful, StyleCx, TextLook, TypeRole, Variant};
 use craft::ui::tabs::{DialogTabLook, Tab as TabItem, TabStrip};
@@ -33,18 +33,22 @@ use craft::ui::text::TextField;
 
 use crate::filter_rows::radio_column;
 use crate::library::commands::LibraryCommand;
-use crate::prefs::SAMPLE_CHARS;
+use crate::library::filters::{Choice, chosen_shared, shared_sections};
+use crate::library::toolbar::chip_bar;
 use crate::remote::app::{
-    Detail, FontsPanel, FontsPanelWords, Origin, Pending, Preset, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
+    Detail, FontsPanel, FontsPanelWords, Origin, Pending, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
 };
 use crate::remote::clash::store_owner;
 use crate::remote::faces::Owner;
+use crate::remote::facets::{MEASURES, script_set};
 use crate::remote::jobs::Kind;
 use crate::remote::samples;
 use crate::remote::specimen::{FontSample, HeldFace};
 use crate::remote::subsets::{Row as SubsetRow, Subsets};
-use craft::font_manager::index::{Category, Family, Index, source_label};
+use crate::words::LibraryWords;
+use craft::font_manager::index::{Family, Index, source_label};
 use craft::font_manager::{FaceInfo, Source};
+use craft_font_library::Coverage;
 
 /// The most source problems the panel spells out.
 const SOURCE_NOTICES: usize = 4;
@@ -54,7 +58,7 @@ pub(crate) const SCAN_POLL_SECONDS: f64 = 0.1;
 pub use cards::{CardData, CardEvent, CardKeys, CardState, FamilyCard, FamilyCards};
 
 craft::ui::words! {
-    /// The words of the panel's tabs, filters, toolbar, notes and family cards.
+    /// The words of the panel's tabs, filters, notes and family cards.
     pub struct FontsBrowseWords {
         tabs: "fontsBrowse.tabs" = "Fonts";
         tab_browse: "fontsBrowse.tabBrowse" = "Browse";
@@ -69,28 +73,23 @@ craft::ui::words! {
         system_fonts: "fontsBrowse.systemFonts" = "System fonts";
         craft_apps_only: "fontsBrowse.craftAppsOnly" = "Keep fonts in Craft apps only";
         craft_apps_only_hint: "fontsBrowse.craftAppsOnlyHint" = "Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.";
-        category: "fontsBrowse.category" = "Category";
-        all_categories: "fontsBrowse.allCategories" = "All categories";
-        language: "fontsBrowse.language" = "Language";
+        /// The filter by one language a font supports, such as Polish, below the library's filter by writing system.
+        supports: "fontsBrowse.supports" = "Supported language";
         any_language: "fontsBrowse.anyLanguage" = "Any language";
-        script: "fontsBrowse.script" = "Script";
-        any_script: "fontsBrowse.anyScript" = "Any script";
+        look_note: "fontsBrowse.lookNote" = "X-height and contrast can be compared once a font is installed.";
+        /// After the count of families, with "Only fonts with every character": how many of them may still lack one.
+        not_checked: template "fontsBrowse.notChecked" = "{n} not checked yet";
         source: "fontsBrowse.source" = "Source";
         all_sources: "fontsBrowse.allSources" = "All sources";
-        show: "fontsBrowse.show" = "Show";
+
         all_fonts: "fontsBrowse.allFonts" = "All fonts";
         installed: "fontsBrowse.installed" = "Installed";
         /// `{source}`: a collection of fonts ("Google Fonts"), which a family of the same name was installed from.
         installed_from: template "fontsBrowse.installedFrom" = "Installed from {source}";
         not_installed: "fontsBrowse.notInstalled" = "Not installed";
-        clear_filters: "fontsBrowse.clearFilters" = "Clear filters";
+
         installed_note: "fontsBrowse.installedNote" = "Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.";
-        sample: "fontsBrowse.sample" = "Sample";
-        sentence: "fontsBrowse.sentence" = "Sentence";
-        alphabet: "fontsBrowse.alphabet" = "Alphabet";
-        numerals: "fontsBrowse.numerals" = "Numerals";
-        sample_text: "fontsBrowse.sampleText" = "Sample text";
-        size: "fontsBrowse.size" = "Size";
+
         downloads_off: "fontsBrowse.downloadsOff" = "Downloads are off";
         installs_off_text: "fontsBrowse.installsOffText" = "Nothing is installed until you allow downloads.";
         previews_unavailable: "fontsBrowse.previewsUnavailable" = "Font previews are unavailable";
@@ -136,6 +135,12 @@ craft::ui::words! {
     }
 }
 
+/// The id of the catalogue's list of families. It is fixed, so the list can take the keyboard focus from the chip that
+/// goes with the last filter.
+fn cards_id() -> Id {
+    Id::unique("fonts-catalogue-cards")
+}
+
 /// The tabs in display order.
 struct Tabs;
 
@@ -153,10 +158,24 @@ impl DisplayOrder<Tab> for Tabs {
 
 impl ItemSource<Tab> for Tabs {}
 
+/// One choice that narrows the catalogue, which its chip above the cards takes out.
+#[derive(Debug)]
+enum Chosen {
+    Source,
+    /// The install state.
+    Show,
+    /// A choice shared with the library's filters.
+    Shared(Choice),
+    /// The supported language.
+    Supports,
+}
+
 /// The words and number format a pass builds cards from.
 pub(crate) struct Texts<'a> {
     pub panel: &'a FontsPanelWords,
     pub browse: &'a FontsBrowseWords,
+    /// The words of the filters shared with the library, and of what a font lacks.
+    pub library: &'a LibraryWords,
     pub format: &'a Format,
 }
 
@@ -212,10 +231,11 @@ impl FontsPanel {
     pub(crate) fn filters(&mut self, ui: &mut Ui, texts: &Texts<'_>) {
         let browse = texts.browse;
         // Padded, headed and with overlined sections, as the library's filter column is.
-        Stack::new().fill().pad(Pad::Regular).scroll(Scroll::vertical()).label(browse.filters.clone()).show(ui, |ui, _| {
+        crate::scrolls::padded(ui, Stack::new().fill().label(browse.filters.clone()), Gap::Row, |ui| {
             Row::new().show(ui, |ui, _| {
                 Text::new(browse.filters.clone()).role(TypeRole::BodyStrong).show(ui);
-                if self.tab == Tab::Catalogue && clicked(&Link::new(browse.clear_filters.clone()).enabled(self.filtered()).show(ui)) {
+                let clear = || Link::new(texts.library.clear_all_filters.clone()).enabled(!self.chosen(texts).is_empty());
+                if self.tab == Tab::Catalogue && clicked(&clear().show(ui)) {
                     self.clear_filters();
                 }
             });
@@ -247,42 +267,13 @@ impl FontsPanel {
         });
     }
 
+    /// The library's filter column for the online fonts: where they come from and whether they are installed, the
+    /// sections the two share, and the languages the index knows.
     fn catalogue_filters(&mut self, ui: &mut Ui, texts: &Texts<'_>) {
-        let (browse, panel) = (texts.browse, texts.panel);
+        let (browse, library) = (texts.browse, texts.library);
         let Ok(c) = &self.catalogue else { return };
         let index = Arc::clone(&c.index);
         let languages: Vec<usize> = c.search.languages().to_vec();
-        let scripts: Vec<usize> = c.search.scripts().to_vec();
-
-        let mut rows = vec![(None, browse.all_categories.clone(), self.category_counts[0] as u64)];
-        rows.extend(
-            Category::ALL
-                .iter()
-                .enumerate()
-                .filter_map(|(n, c)| Some((Some(*c), panel.category(*c)?.clone(), self.category_counts.get(n + 1).copied().unwrap_or(0) as u64))),
-        );
-        Section::fixed(browse.category.clone()).strength(HeaderStrength::Overline).id_salt("category").show(ui, |ui, _| {
-            radio_column(ui, browse.category.clone(), texts.format, &mut self.query.category, &rows);
-        });
-
-        let mut entries = vec![Entry::new(None, browse.any_language.clone())];
-        entries.extend(languages.iter().filter_map(|&i| {
-            let l = index.languages().get(i)?;
-            let label = match l.autonym.as_deref() {
-                Some(autonym) if autonym != l.name => format!("{} · {autonym}", l.name),
-                _ => l.name.clone(),
-            };
-            Some(Entry::new(Some(i), label))
-        }));
-        Section::fixed(browse.language.clone()).strength(HeaderStrength::Overline).id_salt("language").show(ui, |ui, _| {
-            Select::new(browse.language.clone(), Bind::bound(&mut self.query.language), &entries).searchable().sizing(Sizing::FillWidth).show(ui);
-        });
-
-        let mut entries = vec![Entry::new(None, browse.any_script.clone())];
-        entries.extend(scripts.iter().filter_map(|&i| index.scripts().get(i)).map(|s| Entry::new(Some(s.id.clone()), s.name.clone())));
-        Section::fixed(browse.script.clone()).strength(HeaderStrength::Overline).id_salt("script").show(ui, |ui, _| {
-            Select::new(browse.script.clone(), Bind::bound(&mut self.query.script), &entries).show(ui);
-        });
 
         if index.sources().len() > 1 {
             let mut entries = vec![Entry::new(None, browse.all_sources.clone())];
@@ -293,30 +284,108 @@ impl FontsPanel {
         }
 
         let rows = [
-            (ShowFilter::All, browse.all_fonts.clone(), self.show_counts[0] as u64),
-            (ShowFilter::Installed, browse.installed.clone(), self.show_counts[1] as u64),
-            (ShowFilter::NotInstalled, browse.not_installed.clone(), self.show_counts[2] as u64),
+            (ShowFilter::All, browse.all_fonts.clone(), u64::from(self.show_counts[0])),
+            (ShowFilter::Installed, browse.installed.clone(), u64::from(self.show_counts[1])),
+            (ShowFilter::NotInstalled, browse.not_installed.clone(), u64::from(self.show_counts[2])),
         ];
-        Section::fixed(browse.show.clone()).strength(HeaderStrength::Overline).id_salt("show").show(ui, |ui, _| {
-            radio_column(ui, browse.show.clone(), texts.format, &mut self.show, &rows);
+        Section::fixed(library.status_filter.clone()).strength(HeaderStrength::Overline).id_salt("show").show(ui, |ui, _| {
+            radio_column(ui, library.status_filter.clone(), texts.format, &mut self.show, &rows);
+        });
+
+        shared_sections(ui, texts.format, &mut self.view.filters, &self.counts, &MEASURES, library);
+        Text::new(browse.look_note.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+
+        let mut entries = vec![Entry::new(None, browse.any_language.clone())];
+        entries.extend(languages.iter().filter_map(|&i| {
+            let l = index.languages().get(i)?;
+            let label = match l.autonym.as_deref() {
+                Some(autonym) if autonym != l.name => format!("{} · {autonym}", l.name),
+                _ => l.name.clone(),
+            };
+            Some(Entry::new(Some(i), label))
+        }));
+        Section::fixed(browse.supports.clone()).strength(HeaderStrength::Overline).id_salt("supports").show(ui, |ui, _| {
+            Select::new(browse.supports.clone(), Bind::bound(&mut self.query.language), &entries).searchable().sizing(Sizing::FillWidth).show(ui);
         });
     }
 
-    /// Whether a catalogue filter narrows the list.
-    fn filtered(&self) -> bool {
-        self.query.category.is_some()
-            || self.query.language.is_some()
-            || self.query.script.is_some()
-            || self.show != ShowFilter::All
-            || self.source.is_some()
+    /// The choices that narrow the catalogue, each with its name, in the column's order.
+    fn chosen(&self, texts: &Texts<'_>) -> Vec<(Chosen, Label)> {
+        let index = self.index();
+        let mut chosen = Vec::new();
+        if let Some(id) = &self.source {
+            let name = index.as_ref().and_then(|index| index.source(id)).map_or_else(|| id.clone(), |source| source.name.clone());
+            chosen.push((Chosen::Source, Label::from(name)));
+        }
+        match self.show {
+            ShowFilter::All => {}
+            ShowFilter::Installed => chosen.push((Chosen::Show, texts.browse.installed.clone())),
+            ShowFilter::NotInstalled => chosen.push((Chosen::Show, texts.browse.not_installed.clone())),
+        }
+        let shared = chosen_shared(&self.view.filters, &MEASURES, texts.library);
+        chosen.extend(shared.into_iter().map(|(choice, name)| (Chosen::Shared(choice), name)));
+        if let Some(language) = self.query.language {
+            let name = index.as_ref().and_then(|index| index.languages().get(language)).map(|language| language.name.clone());
+            chosen.push((Chosen::Supports, Label::from(name.unwrap_or_default())));
+        }
+        chosen
     }
 
-    fn clear_filters(&mut self) {
-        self.query.category = None;
-        self.query.language = None;
-        self.query.script = None;
+    /// Takes `choice` out of the filters.
+    fn take_out(&mut self, choice: &Chosen) {
+        match choice {
+            Chosen::Source => self.source = None,
+            Chosen::Show => self.show = ShowFilter::All,
+            Chosen::Shared(choice) => choice.remove(&mut self.view.filters),
+            Chosen::Supports => self.query.language = None,
+        }
+    }
+
+    /// Clears the filters the catalogue is narrowed by. What the library alone filters by stays.
+    pub(crate) fn clear_filters(&mut self) {
         self.source = None;
         self.show = ShowFilter::All;
+        self.query.language = None;
+        let filters = &mut self.view.filters;
+        filters.categories.clear();
+        filters.language.clear();
+        filters.every_char = false;
+        filters.properties.clear();
+        filters.looks.retain(|range| !MEASURES.contains(&range.measure));
+    }
+
+    /// Whether a filter narrows the catalogue that [`FontsPanel::clear_filters`] takes out.
+    pub(crate) fn narrowed(&self) -> bool {
+        let filters = &self.view.filters;
+        self.source.is_some()
+            || self.show != ShowFilter::All
+            || self.query.language.is_some()
+            || !filters.categories().is_empty()
+            || !filters.language.trim().is_empty()
+            || filters.every_char
+            || !filters.properties.is_empty()
+            || filters.looks.iter().any(|range| MEASURES.contains(&range.measure) && range.narrows())
+    }
+
+    /// The chips of the filters set, as over the library's families; nothing while none is. Focus moves to the families
+    /// when the row goes, or to the search field `search` while there are none to show.
+    fn filter_chips(&mut self, ui: &mut Ui, texts: &Texts<'_>, search: Id) {
+        let chosen = self.chosen(texts);
+        if chosen.is_empty() {
+            return;
+        }
+        let chips = chip_bar(ui, &chosen, texts.library);
+        if let Some((choice, _)) = chips.removed.and_then(|at| chosen.get(at)) {
+            self.take_out(choice);
+        }
+        if chips.clear {
+            self.clear_filters();
+        }
+        if (chips.removed.is_some() || chips.clear) && self.chosen(texts).is_empty() {
+            let field = if self.host_search { crate::library::topbar::search_id() } else { search };
+            let target = if self.results.is_empty() { field } else { cards_id() };
+            focus::request(ui.ctx(), FocusTarget::Id(target));
+        }
     }
 
     fn installed_filters(&mut self, ui: &mut Ui, texts: &Texts<'_>) {
@@ -333,12 +402,14 @@ impl FontsPanel {
         });
     }
 
-    /// The toolbar, the notices and the cards; the positions of the catalogue cards on screen, or `None` while it shows
+    /// The filters set, the notices and the cards; the positions of the catalogue cards on screen, or `None` while it shows
     /// none.
-    pub(crate) fn main(&mut self, ui: &mut Ui, texts: &Texts<'_>, folder: &Folder, host: Option<&Arc<Host>>) -> Option<Range<usize>> {
+    pub(crate) fn main(&mut self, ui: &mut Ui, texts: &Texts<'_>, folder: &Folder, host: Option<&Arc<Host>>, search: Id) -> Option<Range<usize>> {
         let shown = Stack::new().fill().show(ui, |ui, _| {
-            self.toolbar(ui, texts.browse);
-            self.subsets.typed(format!("{:?}\n{:?}\n{}", self.settings.preset, self.query.language, self.settings.sample));
+            if self.tab == Tab::Catalogue {
+                self.filter_chips(ui, texts, search);
+            }
+            self.subsets.typed(format!("{:?}\n{}\n{}", self.query.language, self.view.rtl, self.view.sample));
             if let Some(problem) = &self.notice {
                 Notice::new(Tone::Bad, Label::from(problem.text(texts.panel))).show(ui);
             }
@@ -358,34 +429,6 @@ impl FontsPanel {
             }
         });
         shown.inner.flatten()
-    }
-
-    fn toolbar(&mut self, ui: &mut Ui, browse: &FontsBrowseWords) {
-        Row::new().fill_width().show(ui, |ui, _| {
-            let presets = [
-                Entry::new(Preset::Sentence, browse.sentence.clone()),
-                Entry::new(Preset::Alphabet, browse.alphabet.clone()),
-                Entry::new(Preset::Numerals, browse.numerals.clone()),
-            ];
-            let before = self.settings.preset;
-            Select::new(browse.sample.clone(), Bind::bound(&mut self.settings.preset), &presets).show(ui);
-            if self.settings.preset != before {
-                self.settings.sample.clear();
-            }
-            let index = self.index();
-            let latin = index.as_ref().and_then(|index| index.sample("Latn")).map(|sample| sample.text.as_str());
-            let hint = self.sample_for(latin, ["Latn"]);
-            TextField::new(browse.sample_text.clone(), Bind::bound(&mut self.settings.sample))
-                .placeholder(Label::from(hint))
-                .limit(SAMPLE_CHARS)
-                .show(ui);
-            let mut size = f64::from(self.settings.size);
-            SliderField::new(browse.size.clone(), Bind::bound(&mut size), 12.0..=120.0)
-                .unit_kind(UnitKind::Points)
-                .layout(SliderFieldLayout::Inline)
-                .show(ui);
-            self.settings.size = size as f32;
-        });
     }
 
     fn download_note(&mut self, ui: &mut Ui, browse: &FontsBrowseWords) {
@@ -417,7 +460,13 @@ impl FontsPanel {
             }
         };
         self.source_problems(ui, texts, &index, host);
-        Text::new(Label::from(texts.families(self.results.len()))).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+        let mut count = texts.families(self.results.len());
+        let unchecked = self.unchecked();
+        if unchecked > 0 {
+            // A font shows what it lacks once its preview is here, so the ones out of view may still leave the list.
+            count = [count, browse.not_checked.fill(&[("n", &texts.format.integer(unchecked as u64))])].join(" · ");
+        }
+        Text::new(Label::from(count)).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
         if self.results.is_empty() {
             self.empty(ui, browse, &browse.no_match, &browse.no_match_hint, true);
             return None;
@@ -426,7 +475,9 @@ impl FontsPanel {
         let shown = {
             let me = &*self;
             let keys = CardKeys::new(&results, |i| index.families().get(i).map(|f| f.family.as_str()));
-            FamilyCards::new(browse.cards.clone()).show_items(ui, &keys, &mut |key, _| FamilyCard::new(me.catalogue_card(&index, *key, texts)))
+            FamilyCards::new(browse.cards.clone())
+                .id(cards_id())
+                .show_items(ui, &keys, &mut |key, _| FamilyCard::new(me.catalogue_card(&index, *key, texts)))
         };
         for event in shown.events {
             match event {
@@ -450,15 +501,46 @@ impl FontsPanel {
     }
 
     /// Asks the preview service for the subsets of the catalogue cards on screen, at the positions `visible` of the
-    /// results, and round them; cancels what the list asked for when it shows no card.
-    pub(crate) fn request_subsets(&mut self, visible: Option<Range<usize>>) {
+    /// results, and round them; cancels what the list asked for when it shows no card. Returns whether a family that
+    /// "Only fonts with every character" keeps in the list is now known to lack one.
+    pub(crate) fn request_subsets(&mut self, visible: Option<Range<usize>>) -> bool {
         let Some((visible, index)) = visible.zip(self.index()) else {
             self.subsets.cancel_all();
-            return;
+            return false;
         };
         let window = Subsets::window(&visible, self.results.len());
-        let rows: Vec<Option<SubsetRow<'_>>> = window.clone().map(|n| self.subset_row(&index, *self.results.get(n)?)).collect();
-        self.subsets.request(&index, window.start, &rows, visible);
+        let rows: Vec<Option<SubsetRow<'_>>> = window
+            .clone()
+            .map(|n| {
+                let i = *self.results.get(n)?;
+                self.subset_row(&index, i).or_else(|| self.judged_row(&index, i))
+            })
+            .collect();
+        let every_char = self.view.filters.every_char;
+        self.subsets.request(&index, window.start, &rows, visible, every_char);
+        let looked = window
+            .clone()
+            .filter_map(|n| self.results.get(n).copied())
+            .filter(|&i| !self.looked_at(i))
+            .filter_map(|i| Some((i, self.missing(&*self.covers(&index, i)?))))
+            .collect();
+        self.note_fit(looked) && every_char
+    }
+
+    /// The family at `i` in the index with the text the user typed: its subset shows what the font lacks. `None` when it
+    /// shows a sample of its own, or is drawn in a font of its name that didn't come from the index, which can have
+    /// other characters.
+    fn judged_row<'a>(&self, index: &'a Index, i: usize) -> Option<SubsetRow<'a>> {
+        let family = index.families().get(i)?;
+        if self.own_faces(index, i).any(|face| face.source != Source::Store) {
+            return None;
+        }
+        Some((family, self.family_sample(index, family))).filter(|(_, sample)| self.judges(sample))
+    }
+
+    /// The characters of the typed text the family at `i` in the index has, once known.
+    fn covers(&self, index: &Index, i: usize) -> Option<Arc<Coverage>> {
+        self.subsets.covers(index, &self.judged_row(index, i)?)
     }
 
     /// The family at `i` in the index as a row drawn with a subset: `None` when it is installed or previewed whole.
@@ -472,14 +554,15 @@ impl FontsPanel {
 
     /// The sample a family of the index shows.
     pub(crate) fn family_sample(&self, index: &Index, family: &Family) -> String {
-        self.sample_for(samples::of_family(index, family), family.scripts.iter().map(String::as_str))
+        let scripts = script_set(family);
+        self.sample_for(samples::of_family(index, family), scripts, family.scripts.iter().map(String::as_str))
     }
 
-    /// The sample the installed family `name` shows: that of the index's family of the name, else the preset's.
+    /// The sample the installed family `name` shows: that of the index's family of the name, else the one for no family.
     pub(crate) fn installed_sample(&self, name: &str) -> String {
         let index = self.index();
         let family = index.as_deref().and_then(|index| Some((index, index.family(name)?)));
-        family.map_or_else(|| self.sample_for(None, []), |(index, family)| self.family_sample(index, family))
+        family.map_or_else(|| self.sample_for(None, 0, []), |(index, family)| self.family_sample(index, family))
     }
 
     /// Sources that couldn't be loaded, one note each above the list; the others show as usual.
@@ -595,13 +678,21 @@ impl FontsPanel {
             }
         };
         let (source, curated) = source_label(index, family);
-        let meta = [texts.styles(style_count(family)), category_label(texts.panel, family), source.to_owned()].join(" · ");
+        let covers = self.covers(index, i);
+        let missing = covers.as_deref().map_or(0, |covers| self.missing(covers));
+        let mut meta = vec![texts.styles(style_count(family)), category_label(texts.panel, family), source.to_owned()];
+        if missing > 0 && self.view.mark_missing {
+            meta.push(texts.library.missing_chars.text(missing as u64, &texts.format.integer(missing as u64)).to_string());
+        }
+        let meta = meta.join(" · ");
         let face = match (installed, previewed) {
             (Some(face), _) => Some(HeldFace::local(Owner::Installed, face, &self.catalog)),
             (None, Some(face)) => Some(HeldFace::local(Owner::Preview, face, &self.previews)),
             (None, None) => row.as_ref().and_then(|row| self.subsets.font(index, row)).map(HeldFace::Subset),
         };
-        CardData { name: family.family.clone(), meta, sample: self.family_sample(index, family), points: self.settings.size, curated, state, face }
+        let sample = self.family_sample(index, family);
+        let look = self.look_of(&sample, covers);
+        CardData { name: family.family.clone(), meta, sample, look, points: self.view.size, curated, state, face }
     }
 
     /// What an installed family's card shows.
@@ -616,11 +707,13 @@ impl FontsPanel {
                 None => CardState::System,
             },
         };
+        let sample = self.installed_sample(&family.name);
         CardData {
             name: family.name.clone(),
             meta,
-            sample: self.installed_sample(&family.name),
-            points: self.settings.size,
+            look: self.look_of(&sample, None),
+            sample,
+            points: self.view.size,
             curated: true,
             state,
             face: regular(&family.faces).cloned().map(|face| HeldFace::local(Owner::Installed, face, &self.catalog)),

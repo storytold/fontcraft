@@ -212,7 +212,7 @@ pub fn css(sources: &[Source]) -> String {
     let rules: Vec<Rule> = sources
         .iter()
         .map(|source| {
-            let data = source.variable.then(|| std::fs::read(&source.path).ok()).flatten();
+            let data = source.variable.then(|| craft_font_library::read_font_file(&source.path).ok()).flatten();
             Rule::of(source, file_name(&source.path), css_format(&source.path), data.as_deref())
         })
         .collect();
@@ -443,7 +443,7 @@ pub fn run(job: &Job, progress: &Running, wake: &dyn Fn()) -> Outcome {
                 Ok(_) => outcome.fonts += 1,
                 Err(e) => outcome.failed.push((name, e.to_string())),
             },
-            Kind::WebKit => match std::fs::read(path) {
+            Kind::WebKit => match craft_font_library::read_font_file(path) {
                 Ok(data) => {
                     let of_file: Vec<&Source> = job.sources.iter().filter(|source| source.path == *path).collect();
                     match kit_font(&data, &name, &mut names, &job.into) {

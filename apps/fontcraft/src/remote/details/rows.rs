@@ -3,6 +3,7 @@
 //! face under them.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, Flow, Insets, ItemSource, Proposal, Selection, SpanLayout};
 use craft::egui::{Pos2, Rect, Response, Vec2};
@@ -17,9 +18,10 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, Metrics, Stateful, StyleCx, TextLook, TypeRole, Variant};
 
 use super::DetailsWords;
-use crate::remote::specimen::{FontSample, HeldFace};
+use crate::remote::specimen::{FontSample, HeldFace, SampleLook};
 use craft::font_manager::FaceInfo;
 use craft::font_manager::axes::AxisValues;
+use craft_font_library::Coverage;
 
 /// What a style row offers at its end.
 #[derive(Clone, Debug)]
@@ -39,6 +41,10 @@ pub(super) struct StyleLine {
     pub label: String,
     /// The face the sample is drawn in.
     pub face: Option<HeldFace>,
+    /// The characters of the typed sample the face has, once known.
+    pub covers: Option<Arc<Coverage>>,
+    /// How many of them it lacks, in words, for the sample's accessible name.
+    pub lacks: Option<String>,
     /// The variation coordinates the face is drawn at.
     pub coords: AxisValues,
     /// The line follows the sheet's axis sliders, so it is no style of its own.
@@ -49,12 +55,17 @@ pub(super) struct StyleLine {
 impl StyleLine {
     /// A style drawn in `face` as it is.
     pub(super) fn new(label: impl Into<String>, face: Option<HeldFace>, action: Action) -> Self {
-        StyleLine { label: label.into(), face, coords: AxisValues::new(), sliders: false, action }
+        StyleLine { label: label.into(), face, covers: None, lacks: None, coords: AxisValues::new(), sliders: false, action }
     }
 
     /// The style at `coords` of its face.
     pub(super) fn at(self, coords: AxisValues) -> Self {
         StyleLine { coords, ..self }
+    }
+
+    /// The style in a face that has the characters `covers` of the sample.
+    pub(super) fn covering(self, covers: Option<Arc<Coverage>>) -> Self {
+        StyleLine { covers, ..self }
     }
 }
 
@@ -190,6 +201,7 @@ pub(super) struct StyleRow<'r> {
     family: &'r str,
     sample: &'r str,
     points: f32,
+    look: &'r SampleLook,
     words: &'r DetailsWords,
     pressed: bool,
     /// The width of the action, measured in the pass's measure step and read by its paint.
@@ -197,9 +209,10 @@ pub(super) struct StyleRow<'r> {
 }
 
 impl<'r> StyleRow<'r> {
-    /// The row of `line`, a style of `family`, with the sample `sample` at `points`.
-    pub(super) fn new(line: &'r StyleLine, family: &'r str, sample: &'r str, points: f32, words: &'r DetailsWords) -> Self {
-        StyleRow { common: Common::new(), line, family, sample, points, words, pressed: false, action: Cell::new(0.0) }.label(line.label.clone())
+    /// The row of `line`, a style of `family`, with the sample `sample` at `points`, drawn as `look` says.
+    pub(super) fn new(line: &'r StyleLine, family: &'r str, sample: &'r str, points: f32, look: &'r SampleLook, words: &'r DetailsWords) -> Self {
+        StyleRow { common: Common::new(), line, family, sample, points, look, words, pressed: false, action: Cell::new(0.0) }
+            .label(line.label.clone())
     }
 
     fn style_name(&self) -> [(&'static str, &str); 1] {
@@ -224,7 +237,13 @@ impl<'r> StyleRow<'r> {
 
     fn sample_leaf(&self) -> FontSample<'r> {
         let face = HeldFace::sample(self.line.face.as_ref());
-        FontSample::new(format!("{} {}: {}", self.family, self.line.label, self.sample), self.sample, face, self.points).coords(&self.line.coords)
+        let mut name = format!("{} {}: {}", self.family, self.line.label, self.sample);
+        if let Some(lacks) = &self.line.lacks {
+            name = [name.as_str(), lacks.as_str()].join(" · ");
+        }
+        FontSample::new(name, self.sample, face, self.points)
+            .coords(&self.line.coords)
+            .drawn(SampleLook { covers: self.line.covers.clone(), ..self.look.clone() })
     }
 }
 

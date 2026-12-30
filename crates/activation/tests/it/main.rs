@@ -239,6 +239,32 @@ fn second_instance_is_read_only_and_follows_the_first() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A file that is active already and has a face its record lacks: the record takes the face, and the
+/// system is not called.
+#[test]
+fn an_active_file_registered_with_more_faces_has_them_in_its_record() {
+    let root = temp_dir("more-faces");
+    let lib = Library::new(&root, 1);
+    let data = root.join("activation");
+    let os = Fake::default();
+    let mut journal = Journal::open(&data);
+    journal.apply(&os, Batch { want: vec![lib.face(0)], register: vec![lib.new_file(0)], ..Batch::default() }).unwrap();
+    let calls = os.calls().len();
+
+    let mut more = lib.new_file(0);
+    more.faces.insert(0, FaceId(9));
+    more.postscript.insert(0, String::new());
+    let mut fewer = lib.new_file(0);
+    (fewer.faces, fewer.postscript) = (Vec::new(), Vec::new());
+    for new in [more, fewer] {
+        journal.apply(&os, Batch { register: vec![new], ..Batch::default() }).unwrap();
+        let file = journal.ledger().file(&lib.files[0]).unwrap();
+        assert_eq!((file.faces.clone(), file.postscript.clone()), (vec![FaceId(9), lib.face(0)], vec![String::new(), "Font0".to_owned()]));
+    }
+    assert_eq!(os.calls().len(), calls);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A crash leaves the ledger naming our link under a name someone else's link now has (the system
 /// holds that name for another file): finishing the batch and reconciling leave the other link.
 #[test]
@@ -288,6 +314,31 @@ fn deactivating_everything_fails_when_a_crashed_batch_cannot_be_finished() {
 
     os.fail(&lib.files[0], OsError::Failed("in use".into()));
     assert!(deactivate_everything(&data, &os).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A batch too large for one call tells how far it has come, and each file gets its own answer.
+#[test]
+fn a_large_batch_reports_its_steps_and_keeps_the_file_the_system_holds() {
+    let root = temp_dir("large");
+    let lib = Library::new(&root, 600);
+    let data = root.join("activation");
+    let os = Fake::default();
+    let mut journal = Journal::open(&data);
+    let all: Vec<usize> = (0..lib.files.len()).collect();
+    let on = Batch { want: all.iter().map(|&i| lib.face(i)).collect(), register: all.iter().map(|&i| lib.new_file(i)).collect(), ..Batch::default() };
+    journal.apply(&os, on).unwrap();
+    assert_eq!(os.registered().len(), lib.files.len());
+
+    os.fail(&lib.files[500], OsError::Failed("in use".into()));
+    let off = Batch { unwant: all.iter().map(|&i| lib.face(i)).collect(), unregister: lib.files.clone(), ..Batch::default() };
+    let mut steps = Vec::new();
+    let applied = journal.apply_reporting(&os, off, &mut |step| steps.push(step)).unwrap();
+    assert!(steps.len() > 1 && steps.windows(2).all(|pair| pair[0].done < pair[1].done), "each step is further on: {steps:?}");
+    assert!(steps.iter().all(|step| !step.activate && step.done < step.total && step.total == lib.files.len()), "{steps:?}");
+    let failed: Vec<&PathBuf> = applied.unregistered.iter().filter(|(_, answer)| answer.is_err()).map(|(path, _)| path).collect();
+    assert_eq!(failed, [&lib.files[500]]);
+    assert_eq!(journal.ledger().files.iter().map(|file| &file.path).collect::<Vec<_>>(), [&lib.files[500]]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

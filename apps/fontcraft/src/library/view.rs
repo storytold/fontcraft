@@ -59,7 +59,12 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
                 fonts.set_tab(Tab::Catalogue);
                 // The library's search field searches the catalogue too: the window has one.
                 fonts.search(&library.search);
-                fonts.show(ui);
+                if std::mem::take(&mut library.clear_online) {
+                    fonts.clear_filters(&mut library.view);
+                    library.save_view();
+                }
+                fonts.show(ui, &mut library.view);
+                library.online_filtered = fonts.narrowed();
             }
             Place::Library(view) if library_only(&view) && library.marks().data().folders.is_empty() => {
                 let notice = Notice::new(Tone::Neutral, words.empty_text.clone())

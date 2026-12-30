@@ -26,17 +26,25 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft_font_library::coverage::text_chars;
 use craft_font_library::style_names::{Named, spelled_out_in_family};
+use craft_font_library::{Coverage, FacetCounts};
 
 use crate::library::documents::{Downloads, NotDownloaded, Reason, Wanted, places};
+use crate::library::faces::Missing;
+use crate::library::samples::{self, Pick};
+use crate::prefs::{Filters, LibraryView};
 use crate::remote::browse::{FontsBrowseWords, Texts};
 use crate::remote::clash::{Clash, own_faces};
 use crate::remote::details::DetailsSheet;
+use crate::remote::facets::{self, Asked, FamilyFacts};
 use crate::remote::i18n::LANGUAGES;
 use crate::remote::jobs::{self, Finished, Jobs, Kind, Request};
 use crate::remote::legal::LegalTexts;
-use crate::remote::samples;
+use crate::remote::samples as index_samples;
+use crate::remote::specimen::SampleLook;
 use crate::remote::subsets::Subsets;
+use crate::words::LibraryWords;
 use craft::font_manager::axes::AxisValues;
 
 /// Installs the standalone app's interface fonts in `ctx`: craft-ui's font stack for `language`, with `craft_faces`
@@ -52,7 +60,7 @@ const FILTERS: f32 = 248.0;
 const NARROW_FILTERS: f32 = 212.0;
 
 /// The filters column `filters` wide, the line beside it in the room of the row gap that used to part them, and the
-/// list and toolbar in the rest, for a grid with no gaps.
+/// list in the rest, for a grid with no gaps.
 fn panes(filters: f32, gap: f32) -> [ColumnWidth; 3] {
     [ColumnWidth::Fixed(filters), ColumnWidth::Fixed(gap), ColumnWidth::fill(1.0)]
 }
@@ -101,44 +109,19 @@ impl FontsPanelWords {
     }
 }
 
-/// What a sample shows when the user hasn't typed one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub enum Preset {
-    /// A sentence in the language filtered by, or in the family's own script.
-    #[default]
-    Sentence,
-    /// The Latin alphabet, both cases.
-    Alphabet,
-    /// Digits and common symbols.
-    Numerals,
-}
-
 /// What the panel keeps between runs: the `fonts_panel` section of the app's settings, through the
-/// [`Host`](craft::host::Host).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// [`Host`](craft::host::Host). The sample text, its size and the filters are the library's
+/// ([`FontsPanel::follow_view`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct FontsPanelSettings {
-    /// The sample text; empty for the preset.
-    #[serde(deserialize_with = "crate::prefs::sample_text")]
-    pub sample: String,
-    /// Which sample text shows while `sample` is empty.
-    pub preset: Preset,
-    /// Sample size in points, 12 to 120.
-    pub size: f32,
     /// The user closed the note that downloads are off.
     pub hide_download_note: bool,
 }
 
 impl Section for FontsPanelSettings {
     const KEY: &'static str = "fonts_panel";
-}
-
-impl Default for FontsPanelSettings {
-    fn default() -> Self {
-        FontsPanelSettings { sample: String::new(), preset: Preset::Sentence, size: 36.0, hide_download_note: false }
-    }
 }
 
 /// A tab of the panel.
@@ -299,7 +282,50 @@ pub(crate) struct Failure {
 pub(crate) struct Catalogue {
     pub index: Arc<Index>,
     pub search: Search,
+    /// What the filters ask of each family, in the index's order.
+    pub facts: Vec<FamilyFacts>,
 }
+
+impl Catalogue {
+    fn new(index: Index) -> Catalogue {
+        Catalogue { search: Search::new(&index), facts: index.families().iter().map(FamilyFacts::of).collect(), index: Arc::new(index) }
+    }
+}
+
+/// How the catalogue's families meet the sample text the user typed, as far as the preview service has shown.
+#[derive(Default)]
+pub(crate) struct Fit {
+    /// The text, as the samples show it.
+    text: String,
+    /// The text's characters a font has to have.
+    chars: Vec<char>,
+    /// How many of them each family looked at lacks, by its position in the index.
+    missing: HashMap<usize, usize>,
+    /// How many of the families looked at lack one.
+    lacking: usize,
+}
+
+impl Fit {
+    fn of(text: String) -> Fit {
+        Fit { chars: text_chars(&text), text, ..Fit::default() }
+    }
+
+    fn lacks(&self, i: usize) -> bool {
+        self.missing.get(&i).is_some_and(|missing| *missing > 0)
+    }
+}
+
+/// Whether the family at `i` in `facts` shows the typed text, given the scripts `own` whose families show a sentence of
+/// their own in place of it ([`FontsPanel::own_scripts`]): those, which lack nothing of the typed text, aren't judged
+/// by it.
+fn shows_typed(facts: &[FamilyFacts], own: u128, i: usize) -> bool {
+    own == 0 || facts.get(i).is_some_and(|facts| !facts.has_script_in(own))
+}
+
+/// What the results were worked out for: the search, the panel's own filters, the installed fonts, the library's
+/// filters, and with "Only fonts with every character" the sample text, whether samples are right to left and how many
+/// families are known to lack some of it.
+type ResultsFor = (Query, ShowFilter, Option<String>, Option<u64>, Filters, Option<(String, bool, usize)>);
 
 /// The Fonts panel's state: the installed fonts and the catalogue with the search, the filters, the downloads in
 /// progress and the settings. Build it with `Options`; the host shows it with [`FontsPanelView`] once per frame.
@@ -318,14 +344,17 @@ pub struct FontsPanel {
     pub(crate) query: Query,
     pub(crate) show: ShowFilter,
     pub(crate) results: Vec<usize>,
-    results_for: Option<(Query, ShowFilter, Option<String>, Option<u64>)>,
+    results_for: Option<ResultsFor>,
+    /// The library's view: the sample text, how samples are drawn and the filters the two share.
+    pub(crate) view: LibraryView,
+    pub(crate) fit: Fit,
     /// Only this source's families (a source ID).
     pub(crate) source: Option<String>,
     /// The indexes being downloaded again (the sources' Update).
     sources_job: Option<std::sync::mpsc::Receiver<Result<Index, StoreError>>>,
-    /// Families per category (all first) and per install state, for the other filters as set.
-    pub(crate) category_counts: [usize; 6],
-    pub(crate) show_counts: [usize; 3],
+    /// How many families each choice of the shared filters, and each install state, would show.
+    pub(crate) counts: FacetCounts,
+    pub(crate) show_counts: [u32; 3],
     pub(crate) installed: Vec<InstalledFamily>,
     /// Installed faces by lower-case family name, every source together.
     pub(crate) installed_by_name: HashMap<String, Vec<FaceInfo>>,
@@ -436,7 +465,7 @@ impl FontsPanel {
     /// A panel whose settings are the Host's `fonts_panel` section, read on its first frame and written when the
     /// panel changes them; defaults kept in memory without a Host.
     pub fn new(options: Options) -> FontsPanel {
-        let catalogue = options.index.map(|index| Catalogue { search: Search::new(&index), index: Arc::new(index) });
+        let catalogue = options.index.map(Catalogue::new);
         let previews = Arc::new(Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false));
         let subsets = Subsets::new(Arc::clone(&options.installer));
         FontsPanel {
@@ -454,9 +483,11 @@ impl FontsPanel {
             show: ShowFilter::All,
             results: Vec::new(),
             results_for: None,
+            view: LibraryView::default(),
+            fit: Fit::default(),
             source: None,
             sources_job: None,
-            category_counts: [0; 6],
+            counts: FacetCounts::default(),
             show_counts: [0; 3],
             installed: Vec::new(),
             installed_by_name: HashMap::new(),
@@ -510,8 +541,9 @@ impl FontsPanel {
     /// Shows `index` (after the host fetched the sources, say). The details sheet closes, as family positions
     /// change.
     pub fn set_index(&mut self, index: Result<Index, String>) {
-        self.catalogue = index.map(|index| Catalogue { search: Search::new(&index), index: Arc::new(index) });
+        self.catalogue = index.map(Catalogue::new);
         self.results_for = None;
+        self.fit = Fit::default();
         self.detail = None;
         self.asking = None;
         self.clash = None;
@@ -546,6 +578,14 @@ impl FontsPanel {
         self.sources_job.is_some()
     }
 
+    /// Whether an install, removal, download or source fetch is queued or running, so a window that
+    /// closes now cuts it short. It takes in a source fetch's answer first: the panel does that only
+    /// while it shows, and a fetch whose answer nobody reads is over.
+    pub fn is_busy(&mut self) -> bool {
+        self.poll_sources();
+        self.jobs.busy() || self.fetching_sources()
+    }
+
     pub(crate) fn poll_sources(&mut self) {
         let Some(rx) = &self.sources_job else { return };
         match rx.try_recv() {
@@ -562,25 +602,16 @@ impl FontsPanel {
         }
     }
 
-    /// Starts the catalogue filtered to sans-serif families and to the language of `language` (a tag such as `de` or
-    /// `pt-BR`; the most spoken language of the index with that ISO 639 code), or to English when the index has none for
-    /// it. A host calls it once, after building the panel; the user changes both filters from there.
-    pub fn use_default_filters(&mut self, language: &str) {
-        let Ok(c) = &self.catalogue else { return };
-        let raw = language.split(['-', '_']).next().unwrap_or("");
-        // Normalize legacy ISO 639-1 Hebrew tag `iw` to canonical `he`.
-        let code = if raw.eq_ignore_ascii_case("iw") { "he".to_owned() } else { raw.to_ascii_lowercase() };
-        let best = |code: &str| {
-            c.index
-                .languages()
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| !l.historical && l.id.split('_').next().is_some_and(|id| id.eq_ignore_ascii_case(code)))
-                .max_by_key(|(_, l)| l.population)
-                .map(|(i, _)| i)
-        };
-        self.query.category = Some(Category::SansSerif);
-        self.query.language = best(&code).or_else(|| best("en"));
+    /// Shows the samples and filters the catalogue as the library's `view` says, from the next pass on.
+    pub fn follow_view(&mut self, view: &LibraryView) {
+        if self.view != *view {
+            self.view.clone_from(view);
+        }
+    }
+
+    /// The filters shared with the library, as the user left them in the panel.
+    pub fn filters_set(&self) -> &Filters {
+        &self.view.filters
     }
 
     /// Whether the panel shows its own "Allow downloads" switch. A host with the switch in its own settings turns it
@@ -589,7 +620,14 @@ impl FontsPanel {
         self.downloads_switch = show;
     }
 
-    /// The panel's own settings: the sample text, preset and size, and whether the downloads note was closed.
+    /// Whether the panel copies the store's shared families into the OS user font folder when it is first shown. A
+    /// host whose store travels between computers turns it off; an install or "Make available to all apps" still copies.
+    pub fn share_at_start(&mut self, share: bool) {
+        // `shared_at_start` says the start-up copy is done (or not wanted).
+        self.shared_at_start = !share;
+    }
+
+    /// The panel's own settings: whether the downloads note was closed.
     #[cfg(test)]
     pub fn settings(&self) -> &FontsPanelSettings {
         &self.settings
@@ -871,49 +909,84 @@ impl FontsPanel {
                 by_postscript.entry(name.to_lowercase()).or_default().push(face.clone());
             }
         }
+        // What was read of the index's font stops being valid for a family another font now draws, one of its name from
+        // outside the font store, which may have other characters. The others keep what was found.
+        match &self.catalogue {
+            Ok(c) => self.fit.missing.retain(|&i, _| !own_faces(&self.installed_by_name, &c.index, i).any(|face| face.source != Source::Store)),
+            Err(_) => self.fit.missing.clear(),
+        }
+        self.fit.lacking = self.fit.missing.values().filter(|&&missing| missing > 0).count();
     }
 
     fn refresh_results(&mut self) {
+        let typed = samples::one_line(samples::typed(&self.view.sample));
+        if self.fit.text != typed {
+            self.fit = Fit::of(typed);
+        }
         let Ok(c) = &self.catalogue else { return };
-        let key = (self.query.clone(), self.show, self.source.clone(), self.installed_generation);
+        let every_char = self.view.filters.every_char.then(|| (self.fit.text.clone(), self.view.rtl, self.fit.lacking));
+        let key = (self.query.clone(), self.show, self.source.clone(), self.installed_generation, self.view.filters.clone(), every_char);
         if self.results_for.as_ref() == Some(&key) {
             return;
         }
+        let every_char = key.5.is_some();
+        let own = self.own_scripts();
         let from = |i: usize, source: &Option<String>| source.as_ref().is_none_or(|s| c.index.families().get(i).is_some_and(|f| &f.source == s));
         let by_name = &self.installed_by_name;
         let installed = |i: usize| own_faces(by_name, &c.index, i).next().is_some();
-        let shows = |show: ShowFilter, i: usize| match show {
-            ShowFilter::All => true,
-            ShowFilter::Installed => installed(i),
-            ShowFilter::NotInstalled => !installed(i),
-        };
-        let mut any_category = self.query.clone();
-        any_category.category = None;
-        let mut by_category = [0usize; 6];
-        let mut by_state = [0usize; 3];
-        for i in c.search.families(&c.index, &any_category) {
-            let Some(f) = c.index.families().get(i) else { continue };
-            let in_category = self.query.category.is_none_or(|q| categories(f).any(|fc| fc == q));
-            if !from(i, &self.source) {
-                continue;
-            }
-            if shows(self.show, i) {
-                by_category[0] += 1;
-                for fc in categories(f) {
-                    if let Some(pos) = Category::ALL.iter().position(|x| *x == fc) {
-                        by_category[pos + 1] += 1;
-                    }
-                }
-            }
-            if in_category {
-                by_state[0] += 1;
-                by_state[if installed(i) { 1 } else { 2 }] += 1;
+        let candidates = c
+            .search
+            .families(&c.index, &self.query)
+            .into_iter()
+            .filter(|&i| from(i, &self.source) && !(every_char && self.fit.lacks(i) && shows_typed(&c.facts, own, i)));
+        let asked = Asked { filters: &self.view.filters, show: self.show, installed: &installed };
+        let found = facets::find(&c.facts, candidates, &asked);
+        (self.results, self.counts, self.show_counts) = (found.families, found.counts, found.shows);
+        self.results_for = Some(key);
+    }
+
+    /// Whether `sample` is the text the user typed, which a font can lack characters of. A family's own sample is in a
+    /// script it covers.
+    pub(crate) fn judges(&self, sample: &str) -> bool {
+        !self.fit.chars.is_empty() && sample == self.fit.text
+    }
+
+    /// How many of the typed characters a font that has `covers` lacks.
+    pub(crate) fn missing(&self, covers: &Coverage) -> usize {
+        covers.missing(&self.fit.chars)
+    }
+
+    /// Takes in how the families of `looked` (positions in the index) meet the typed text. Returns whether one of them
+    /// is found to lack a character.
+    pub(crate) fn note_fit(&mut self, looked: Vec<(usize, usize)>) -> bool {
+        let before = self.fit.lacking;
+        for (i, missing) in looked {
+            if self.fit.missing.insert(i, missing).is_none() && missing > 0 {
+                self.fit.lacking += 1;
             }
         }
-        self.category_counts = by_category;
-        self.show_counts = by_state;
-        self.results = c.search.families(&c.index, &self.query).into_iter().filter(|&i| shows(self.show, i) && from(i, &self.source)).collect();
-        self.results_for = Some(key);
+        self.fit.lacking > before
+    }
+
+    /// How many of the families listed have not been looked at for "Only fonts with every character".
+    pub(crate) fn unchecked(&self) -> usize {
+        if !self.view.filters.every_char || self.fit.chars.is_empty() {
+            return 0;
+        }
+        let Ok(c) = &self.catalogue else { return 0 };
+        let own = self.own_scripts();
+        self.results.iter().filter(|&&i| !self.fit.missing.contains_key(&i) && shows_typed(&c.facts, own, i)).count()
+    }
+
+    /// The scripts whose families show a sentence of their own in place of the typed text: with right-to-left samples,
+    /// the right-to-left ones, for text that isn't right to left itself.
+    fn own_scripts(&self) -> u128 {
+        samples::own_scripts(samples::typed(&self.view.sample), Pick::of(&self.view))
+    }
+
+    /// Whether `i` was already looked at for the typed text.
+    pub(crate) fn looked_at(&self, i: usize) -> bool {
+        self.fit.missing.contains_key(&i)
     }
 
     /// The installed families the Installed tab shows, by position in [`FontsPanel::installed`].
@@ -937,19 +1010,35 @@ impl FontsPanel {
         self.installed_shown.0.clone()
     }
 
-    /// The sample for a family with `scripts`, whose own sample in the index is `own`: what the user typed, else the
-    /// preset.
-    pub(crate) fn sample_for<'a>(&self, own: Option<&str>, scripts: impl IntoIterator<Item = &'a str>) -> String {
-        if !self.settings.sample.trim().is_empty() {
-            return self.settings.sample.clone();
+    /// The sample for a family with the scripts `codes`, in the library's bits `scripts`, whose own sample in the index
+    /// is `own`: what the library's view has it show ([`samples::for_family`]), and with no text typed a sentence in the
+    /// language filtered by, else its own. With right-to-left samples and no text typed, a language that reads right to
+    /// left (Persian, Urdu) gives its own sentence in place of its script's.
+    pub(crate) fn sample_for<'a>(&self, own: Option<&str>, scripts: u128, codes: impl IntoIterator<Item = &'a str>) -> String {
+        let pick = Pick::of(&self.view);
+        let typed = samples::typed(&self.view.sample);
+        let language = self.catalogue.as_ref().ok().zip(self.query.language).and_then(|(c, l)| c.index.languages().get(l));
+        let language = language.and_then(|l| index_samples::for_language(&l.id));
+        if typed.is_empty()
+            && pick.rtl
+            && let Some(sentence) = language.filter(|sentence| samples::reads_rtl(sentence))
+        {
+            return samples::one_line(sentence);
         }
-        match self.settings.preset {
-            Preset::Alphabet => samples::ALPHABET.to_owned(),
-            Preset::Numerals => samples::NUMERALS.to_owned(),
-            Preset::Sentence => {
-                let language = self.catalogue.as_ref().ok().zip(self.query.language).and_then(|(c, l)| c.index.languages().get(l));
-                language.and_then(|l| samples::for_language(&l.id)).or(own).unwrap_or_else(|| samples::for_scripts(scripts)).to_owned()
-            }
+        let text = samples::for_family(typed, scripts, "", pick);
+        if !typed.is_empty() || (pick.rtl && samples::reads_rtl(text)) {
+            return samples::one_line(text);
+        }
+        language.or(own).unwrap_or_else(|| index_samples::for_scripts(codes)).to_owned()
+    }
+
+    /// How a sample of `text` is drawn, in a font that has the characters `covers`.
+    pub(crate) fn look_of(&self, text: &str, covers: Option<Arc<Coverage>>) -> SampleLook {
+        SampleLook {
+            covers,
+            missing: if self.view.mark_missing { Missing::Boxes } else { Missing::Letters },
+            inverted: self.view.inverted,
+            align: samples::align_for(self.view.align, text, Pick::of(&self.view)),
         }
     }
 
@@ -1127,7 +1216,7 @@ impl Outcome for FontsPanelOutput {
 }
 
 /// The Fonts panel over a [`FontsPanel`]: the Installed and Browse tabs with a search field across the top, the
-/// filters at the reading start, the toolbar for the sample and the list of family cards. A press or Enter on a card
+/// filters at the reading start and the list of family cards. The host's sample bar holds the sample text. A press or Enter on a card
 /// opens its details sheet; the download consent is a prompt.
 ///
 /// - **Keys.** The Find command (Cmd or Ctrl+F) focuses the search field; with the host's search field in place of the
@@ -1156,7 +1245,8 @@ impl<'a> FontsPanelView<'a> {
         let view = env.view();
         let words = env.words::<FontsPanelWords>();
         let browse = env.words::<FontsBrowseWords>();
-        let texts = Texts { panel: &words, browse: &browse, format: view.format() };
+        let library = env.words::<LibraryWords>();
+        let texts = Texts { panel: &words, browse: &browse, library: &library, format: view.format() };
         let host = view.host().cloned();
         panel.prepare(host.as_ref(), view.shell().window.active);
         let search = ui.scope_id().with("search");
@@ -1184,13 +1274,18 @@ impl<'a> FontsPanelView<'a> {
                 panel.filters(ui, &texts);
                 // A line down the body sets the filters apart from the list, as in the library.
                 Divider::vertical().show(ui);
-                panel.main(ui, &texts, &folder, host.as_ref())
+                panel.main(ui, &texts, &folder, host.as_ref(), search)
             });
             shown.inner.flatten()
         });
         // A measuring run has no rows on screen, and a pass that runs again may have the wrong ones.
         let rerun = craft::ui::runtime::frame::will_rerun(ui.ctx());
-        let real = shown.settle(|_, visible| (!rerun).then(|| panel.request_subsets(visible.take()))).flatten().is_some();
+        let real = shown.settle(|_, visible| (!rerun).then(|| panel.request_subsets(visible.take()))).flatten();
+        if real == Some(true) {
+            // A family found to lack a character leaves the list on the next pass.
+            ui.ctx().request_repaint();
+        }
+        let real = real.is_some();
         if panel.detail.is_some() {
             if DetailsSheet::new(panel).show(ui).closed {
                 panel.detail = None;

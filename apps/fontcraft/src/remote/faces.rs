@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-use craft::egui::{Color32, Pos2, Rect};
-use craft::i18n::{Direction, base_direction};
+use craft::egui::{Color32, Rect};
 use craft::theme::Srgba;
 use craft::ui::fonts::{FaceBytes, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, TextLayout};
@@ -78,14 +77,6 @@ const BASELINE_PROBE: &str = "x";
 /// scaled by the ratio its ink crossed by can still cross by a pixel; the next step settles it.
 const FIT_STEPS: usize = 3;
 
-/// A sample laid out for its band: the layout and the baseline it sits on, below the band's top.
-pub(crate) struct SampleLine {
-    /// The sample at the size it is drawn at.
-    pub(crate) layout: TextLayout,
-    /// The band's baseline, from its top.
-    pub(crate) baseline: f32,
-}
-
 /// A sample's text and the face, size and colour it is drawn in.
 #[derive(Clone, Copy)]
 pub(crate) struct Sample<'a> {
@@ -114,7 +105,7 @@ impl<'a> Sample<'a> {
 /// the band, as a control's line sets its texts. The sample is laid out at `points`, or, where its ink (what the
 /// layout draws, as `Galley::mesh_bounds` holds it) would cross the band's top or bottom from that baseline, at the
 /// largest size whose ink stays inside the band.
-pub(crate) fn sample_line(layout: impl Fn(&DocText<'_>) -> TextLayout, sample: Sample<'_>, band: f32, room: Option<f32>) -> SampleLine {
+pub(crate) fn sample_line(layout: impl Fn(&DocText<'_>) -> TextLayout, sample: Sample<'_>, band: f32, room: Option<f32>) -> TextLayout {
     let Sample { text, font, coords, points, color } = sample;
     let probe = [DocRun::new(BASELINE_PROBE, FontRef::proportional(), points, color)];
     let line = layout(&DocText::new(&probe));
@@ -139,7 +130,7 @@ pub(crate) fn sample_line(layout: impl Fn(&DocText<'_>) -> TextLayout, sample: S
         size *= fit;
         laid = at(size);
     }
-    SampleLine { layout: laid, baseline }
+    laid
 }
 
 /// The share of `ink` that `room` holds, at most all of it.
@@ -154,18 +145,4 @@ pub(crate) fn sample_ink(painter: &ContentPainterCx<'_>, rect: Rect, on_white: b
     }
     painter.painter.rect_filled(rect, 0.0, Color32::from(Srgba::WHITE));
     DataColor::new(Color32::from(Srgba::BLACK))
-}
-
-/// `sample` on one line in the band `rect` ([`sample_line`]), at the reading start of `rect`, clipped to `rect`. The
-/// sample keeps its own direction whatever the interface's.
-pub(crate) fn paint_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample<'_>) {
-    let line = sample_line(|doc| painter.layout(doc), sample, rect.height(), Some(rect.width()));
-    let size = line.layout.size();
-    let x = match base_direction(sample.text) {
-        Some(Direction::Rtl) => rect.right() - size.x,
-        _ => rect.left(),
-    };
-    let at = Pos2::new(x, rect.top() + line.baseline - line.layout.first_baseline);
-    let clip = rect.intersect(painter.painter.clip_rect());
-    painter.painter.with_clip_rect(clip).galley(at, line.layout.galley, Color32::PLACEHOLDER);
 }

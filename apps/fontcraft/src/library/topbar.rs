@@ -29,7 +29,7 @@ pub struct State {
 }
 
 /// The id of the library's search field, which Find focuses.
-pub(super) fn search_id() -> Id {
+pub(crate) fn search_id() -> Id {
     Id::unique("library-search")
 }
 

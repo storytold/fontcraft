@@ -817,6 +817,11 @@ impl State {
         self.plans().any(|plan| plan.moves(path))
     }
 
+    /// Whether a move is under way or waits its turn.
+    pub(super) fn busy(&self) -> bool {
+        self.moving.is_some() || !self.waiting.is_empty()
+    }
+
     /// The files on their way to the trash.
     pub(super) fn leaving_files(&self) -> BTreeSet<PathBuf> {
         self.plans().flat_map(Plan::paths).map(Path::to_path_buf).collect()

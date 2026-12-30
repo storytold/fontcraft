@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use craft::font_catalog::{Catalog, Os};
 use craft_font_activation::conflicts::{Answer, Finding, Places};
 use craft_font_activation::fake::Call;
-use craft_font_activation::ledger::LEDGER;
+use craft_font_activation::ledger::{BACKUP, LEDGER};
 use craft_font_activation::{
     ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, OsError, OsFonts as _, ReadOnly, Refused, Request,
     Resolution, Waiting, deactivate_everything, sha256_file,
@@ -183,6 +183,115 @@ fn a_shared_file_stays_registered_until_its_last_wanted_face_goes() {
     let state = service.state();
     assert_eq!((state.face(a), state.face(b)), (&FaceState::Inactive, &FaceState::Inactive));
     assert!(os.registered().is_empty());
+}
+
+/// `entry` with a check that found nothing.
+fn sound(mut entry: FileEntry) -> FileEntry {
+    entry.check = Some(Check::Ok);
+    entry
+}
+
+/// `entry`, of one face, as a collection with the face `id` before it.
+fn with_first(entry: &FileEntry, id: FaceId) -> FileEntry {
+    let mut entry = entry.clone();
+    let mut first = entry.faces[0].clone();
+    (first.id, first.postscript_name) = (id, Some("First".into()));
+    entry.faces[0].index = 1;
+    entry.faces.insert(0, first);
+    entry
+}
+
+/// The content of an active collection changes before the library listed all its faces, while it can
+/// be reached or while its folder is unavailable: the active face stays active under its new id.
+#[test]
+fn an_active_face_stays_active_when_its_changed_file_has_a_face_before_it() {
+    for away in [false, true] {
+        let setup = Setup::new("svc-changed-first");
+        let before = sound(setup.font("Pair.ttc", HACK_REGULAR));
+        let old = before.faces[0].id;
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![before.clone()], &os);
+        run(&service, Request::Activate(vec![old]));
+        if away {
+            run(&service, Request::LibraryChanged(setup.snapshot(vec![before]), setup.status(true)));
+            assert!(os.registered().is_empty());
+        }
+
+        let changed = with_first(&sound(setup.font("Pair.ttc", &edited(HACK_REGULAR))), FaceId(u128::MAX - 2));
+        let (first, new) = (changed.faces[0].id, changed.faces[1].id);
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![changed]), setup.status(false)));
+        let state = service.state();
+        assert_eq!((state.face(new), state.face(first)), (&FaceState::Active, &FaceState::Implied), "away: {away}");
+        assert!(setup.ledger().wants(new) && !setup.ledger().wants(old));
+    }
+}
+
+/// A face the library lists only later in an active file, before the one that is active: it shows
+/// as the system has it, and can be turned on, without a system call. When the content changes
+/// later, the active face stays active under its new id.
+#[test]
+fn a_face_listed_later_in_an_active_file_joins_its_record() {
+    let setup = Setup::new("svc-later-face");
+    let before = sound(setup.font("Pair.ttc", HACK_REGULAR));
+    let (a, b) = (before.faces[0].id, FaceId(u128::MAX - 1));
+    let after = with_first(&before, b);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![before.clone()], &os);
+    run(&service, Request::Activate(vec![a]));
+    let record = || setup.ledger().files[0].faces.clone();
+
+    // An entry that isn't of the file as it is, and one of a file that couldn't be read.
+    let mut outdated = after.clone();
+    outdated.key.stamp.platform[3] = u64::MAX;
+    let mut unread = before;
+    unread.faces.clear();
+    for entry in [outdated, unread] {
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![entry]), setup.status(false)));
+        assert_eq!(service.state().face(a), &FaceState::Active);
+        assert_eq!(record(), [a]);
+    }
+
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after]), setup.status(false)));
+    let state = service.state();
+    assert_eq!((state.face(a), state.face(b)), (&FaceState::Active, &FaceState::Implied));
+    assert_eq!(record(), [b, a]);
+    run(&service, Request::Activate(vec![b]));
+    assert_eq!(service.state().face(b), &FaceState::Active);
+    run(&service, Request::Deactivate(vec![b]));
+    assert_eq!(service.state().face(b), &FaceState::Implied);
+    assert_eq!(registrations(&os), 1);
+    assert!(!os.calls().iter().any(|c| matches!(c, Call::Unregister(_))));
+
+    let changed = with_first(&sound(setup.font("Pair.ttc", &edited(HACK_REGULAR))), FaceId(u128::MAX - 2));
+    let new = changed.faces[1].id;
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed]), setup.status(false)));
+    assert_eq!(service.state().face(new), &FaceState::Active);
+}
+
+#[test]
+fn a_deactivation_shows_its_progress_until_its_result_is_out() {
+    let setup = Setup::new("svc-progress");
+    let entries = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+    let faces: Vec<FaceId> = entries.iter().map(|entry| entry.faces[0].id).collect();
+    let os = Arc::new(Fake::default());
+    let service = setup.start(entries.to_vec(), &os);
+    run(&service, Request::Activate(faces.clone()));
+    assert_eq!(service.progress(), None);
+    assert!(!service.working());
+
+    let slow = os.hold();
+    service.send(Request::Deactivate(faces.clone()));
+    assert!(service.working(), "a request that waits is work");
+    wait_for(&service, |_| service.progress().is_some());
+    assert!(service.working(), "and so is one being handled");
+    let step = service.progress().expect("under way");
+    assert_eq!((step.activate, step.total), (false, faces.len()));
+    assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Pending), "the fonts wait for the system");
+    drop(slow);
+    assert!(service.wait_idle(WAIT));
+    assert!(!service.working());
+    assert_eq!(service.progress(), None);
+    assert!(faces.iter().all(|&face| *service.state().face(face) == FaceState::Inactive));
 }
 
 #[test]
@@ -1631,6 +1740,8 @@ struct SlowNotice {
     os: Arc<Fake>,
     go: Mutex<std::sync::mpsc::Receiver<()>>,
     waited_out: Arc<std::sync::atomic::AtomicBool>,
+    /// A notice has begun.
+    began: Arc<AtomicBool>,
 }
 
 impl craft_font_activation::OsFonts for SlowNotice {
@@ -1647,6 +1758,7 @@ impl craft_font_activation::OsFonts for SlowNotice {
         self.os.is_registered(artifact)
     }
     fn refresh(&self) {
+        self.began.store(true, Ordering::SeqCst);
         if self.go.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_err() {
             self.waited_out.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1667,7 +1779,7 @@ fn a_deactivation_shows_before_the_system_s_programs_are_told() {
     let h = hack.faces[0].id;
     let (go, gate) = std::sync::mpsc::channel();
     let waited_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let os = SlowNotice { os: Arc::new(Fake::default()), go: Mutex::new(gate), waited_out: Arc::clone(&waited_out) };
+    let os = SlowNotice { os: Arc::new(Fake::default()), go: Mutex::new(gate), waited_out: Arc::clone(&waited_out), began: Arc::default() };
     let config = Config {
         dir: setup.dir(),
         os: Box::new(os),
@@ -1685,6 +1797,81 @@ fn a_deactivation_shows_before_the_system_s_programs_are_told() {
         go.send(()).unwrap();
         assert!(service.wait_idle(WAIT), "the worker did not finish");
         assert!(!waited_out.load(std::sync::atomic::Ordering::SeqCst), "{shown:?} showed only after the notice gave up waiting");
+    }
+}
+
+/// A font activated and deactivated right after shows as off while the system's programs are still
+/// being told of the activation. They are told of the deactivation too before the app is gone,
+/// whether or not it deactivates every font as it quits.
+#[test]
+fn a_deactivation_right_after_an_activation_does_not_wait_for_the_notice_of_it() {
+    for quits_off in [false, true] {
+        let setup = Setup::new("svc-notice-next");
+        let mut hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        hack.check = Some(Check::Ok);
+        let h = hack.faces[0].id;
+        let (go, gate) = channel();
+        let (waited_out, began) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let fake = Arc::new(Fake::default());
+        let os = SlowNotice { os: Arc::clone(&fake), go: Mutex::new(gate), waited_out: Arc::clone(&waited_out), began: Arc::clone(&began) };
+        let config = Config {
+            dir: setup.dir(),
+            os: Box::new(os),
+            catalog: Catalog::of_files(Vec::new()),
+            places: Places { os: Os::Unix, shipped: Vec::new(), store: None },
+            link_dir: None,
+            snapshot: setup.snapshot(vec![hack]),
+        };
+        let service = ActivationService::start(config, Arc::new(|| {}));
+        assert!(service.wait_idle(WAIT), "the worker did not start");
+
+        service.send(Request::Activate(vec![h]));
+        wait_for(&service, |state| *state.face(h) == FaceState::Active && began.load(Ordering::SeqCst));
+        service.send(Request::Deactivate(vec![h]));
+        wait_for(&service, |state| *state.face(h) == FaceState::Inactive);
+        assert!(!waited_out.load(Ordering::SeqCst) && !fake.calls().contains(&Call::Refresh), "the first notice still waits");
+        let programs_answer = std::thread::spawn(move || {
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = go.send(());
+            }
+        });
+        assert!(service.quit(quits_off), "every font is off");
+        drop(service);
+        let told = fake.calls().iter().filter(|call| **call == Call::Refresh).count();
+        assert_eq!(told, 2, "deactivates all as it quits: {quits_off}");
+        programs_answer.join().unwrap();
+    }
+}
+
+/// An activation that waits for a scan of the installed fonts is given up once all of its faces are
+/// deactivated again, and only then: a face not among them is still activated after the scan.
+#[test]
+fn an_activation_is_given_up_when_its_fonts_are_deactivated_while_it_waits_for_a_scan() {
+    for (name, off, kept) in [("both", &[0, 1][..], false), ("one", &[0], true)] {
+        let mut setup = Setup::new("svc-give-up");
+        let files = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+        let faces = [files[0].faces[0].id, files[1].faces[0].id];
+        let os = Arc::new(Fake::default());
+        let (held, catalog) = HeldScans::over(&mut setup, &os);
+        let service = setup.start_over(files.to_vec(), &os, catalog);
+
+        // The activation scans the fonts itself.
+        held.hold.store(true, Ordering::SeqCst);
+        held.touch();
+        service.send(Request::Activate(faces.to_vec()));
+        held.wait_listed();
+        service.send(Request::Deactivate(off.iter().map(|&at| faces[at]).collect()));
+        if !kept {
+            wait_at_most(Duration::from_secs(5), &service, |state| faces.iter().all(|face| *state.face(*face) == FaceState::Inactive));
+            assert_eq!(registrations(&os), 0, "{name}: nothing was registered");
+        }
+        held.go.send(()).unwrap();
+        assert!(service.wait_idle(WAIT), "{name}: the scan ends");
+        assert_eq!(service.state().face(faces[0]), &FaceState::Inactive, "{name}");
+        assert_eq!(*service.state().face(faces[1]) == FaceState::Active, kept, "{name}");
+        run(&service, Request::Activate(faces.to_vec()));
+        assert!(faces.iter().all(|face| *service.state().face(*face) == FaceState::Active), "{name}: both can be activated again");
     }
 }
 
@@ -1744,6 +1931,39 @@ fn the_system_s_programs_are_told_of_a_batch_whose_outcome_can_t_be_saved() {
     assert!(told(&os), "{:?}", os.calls());
 }
 
+/// Why what the user asked for could not be saved is told until they ask for something else,
+/// whatever the app asks for by itself in between, and the same failure again counts as a new one.
+#[test]
+fn a_failure_of_the_user_s_request_is_told_until_their_next_one() {
+    let setup = Setup::new("svc-error-stays");
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let snapshot = setup.snapshot(vec![hack.clone()]);
+    let service = setup.start(vec![hack], &Arc::new(Fake::default()));
+    run(&service, Request::Activate(vec![h]));
+    assert_eq!((service.state().error.clone(), service.state().failures), (None, 0));
+
+    // A folder in the backup's place, so no change of the ledger is saved.
+    let backup = setup.dir().join(BACKUP);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::create_dir(&backup).unwrap();
+    for failures in [1, 2] {
+        run(&service, Request::Deactivate(vec![h]));
+        let by_itself = [Request::CheckInstalled, Request::Leaving(Vec::new()), Request::LibraryChanged(Arc::clone(&snapshot), setup.status(false))];
+        for request in by_itself {
+            run(&service, request.clone());
+            let state = service.state();
+            assert!(state.error.is_some(), "{request:?} takes the user's failure away");
+            assert_eq!(state.failures, failures);
+        }
+    }
+
+    std::fs::remove_dir(&backup).unwrap();
+    run(&service, Request::Deactivate(vec![h]));
+    let state = service.state();
+    assert_eq!((state.face(h), &state.error), (&FaceState::Inactive, &None));
+}
+
 /// `font` as an uncompressed WOFF file: each table stored as it is, which the format allows.
 fn woff(font: &[u8]) -> Vec<u8> {
     let be32 = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap());
@@ -1799,6 +2019,126 @@ fn a_web_font_is_activated_as_its_unpacked_plain_font_which_deactivating_removes
     run(&service, Request::Deactivate(vec![face]));
     assert!(os.registered().is_empty());
     assert!(!plain.exists(), "the plain font goes with its registration");
+}
+
+/// The activation folder can move with its app: the unpacked plain font is then gone while the
+/// system still lists it, and the font loads nothing. The next start unpacks it again.
+#[test]
+fn a_web_font_whose_unpacked_file_is_gone_is_unpacked_again_at_the_next_start() {
+    let setup = Setup::new("svc-woff-moved");
+    let entry = setup.font("Hack-Regular.woff", &woff(HACK_REGULAR));
+    let face = entry.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry.clone()], &os);
+    run(&service, Request::Activate(vec![face]));
+    let plain = os.registered().into_iter().next().expect("the font is registered").file().to_path_buf();
+    drop(service);
+
+    std::fs::remove_file(&plain).expect("the unpacked font goes");
+    assert_eq!(os.registered().len(), 1, "the system still lists it");
+    let service = setup.start(vec![entry], &os);
+    assert_eq!(service.state().face(face), &FaceState::Active);
+    let registered: Vec<Artifact> = os.registered().into_iter().collect();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert!(registered[0].file().exists(), "the registered file is there again");
+}
+
+/// `font` with its table `tag` under a tag no program knows.
+fn without(font: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let at = (0..tables).map(|i| 12 + 16 * i).find(|&at| font[at..at + 4] == *tag).unwrap();
+    font[at + 3] = b'~';
+    font
+}
+
+/// A web font without names is in a file called as an installed font, as a kind of font, or as
+/// neither: the first two wait for the user, whose "activate anyway" is remembered.
+#[test]
+fn an_unnamed_web_font_called_as_an_installed_font_waits_for_the_user() {
+    for (file, asks) in [("hack.woff", true), ("Hack-Regular.woff", true), ("monospace.woff", true), ("other.woff", false)] {
+        let mut setup = Setup::new("svc-woff-called");
+        setup.install("Hack-Regular.ttf", HACK_REGULAR);
+        let entry = setup.font(file, &woff(&without(UBUNTU_LIGHT, b"name")));
+        let (face, path) = (entry.faces[0].id, entry.key.path.clone());
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![entry], &os);
+        run(&service, Request::Activate(vec![face]));
+        assert_eq!(service.state().decision.is_some(), asks, "{file}");
+        assert_eq!(os.registered().is_empty(), asks, "{file}");
+        if let Some(decision) = service.state().decision.clone() {
+            let answer = Resolution::Finding { path, face, answer: Answer::ActivateAnyway };
+            run(&service, Request::Resolve(Answers { decision: decision.id, answers: vec![answer] }));
+            assert_eq!(service.state().face(face), &FaceState::Active, "{file}");
+            run(&service, Request::Deactivate(vec![face]));
+            run(&service, Request::Activate(vec![face]));
+        }
+        assert_eq!(service.state().face(face), &FaceState::Active, "{file}");
+    }
+}
+
+/// The file of an active web font without names is renamed to an installed font's name, which the font
+/// would take: it goes off until the user answers.
+#[test]
+fn an_active_unnamed_web_font_renamed_to_an_installed_name_waits_for_the_user() {
+    let mut setup = Setup::new("svc-woff-renamed");
+    setup.install("Hack-Regular.ttf", HACK_REGULAR);
+    let entry = setup.font("other.woff", &woff(&without(UBUNTU_LIGHT, b"name")));
+    let (face, old) = (entry.faces[0].id, entry.key.path.clone());
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry], &os);
+    run(&service, Request::Activate(vec![face]));
+    assert_eq!(service.state().face(face), &FaceState::Active);
+
+    let path = setup.library.join("hack regular.woff");
+    std::fs::rename(&old, &path).unwrap();
+    let renamed = read_file(&path).unwrap();
+    assert_eq!(renamed.faces[0].id, face);
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![renamed]), setup.status(false)));
+    let decision = service.state().decision.clone().expect("a decision");
+    assert!(os.registered().is_empty());
+
+    let answer = Resolution::Finding { path, face, answer: Answer::ActivateAnyway };
+    run(&service, Request::Resolve(Answers { decision: decision.id, answers: vec![answer] }));
+    assert_eq!(service.state().face(face), &FaceState::Active);
+    assert_eq!(os.registered().len(), 1);
+}
+
+/// Two web fonts with one file name and no names inside: each is activated as a plain font named after
+/// the file, with a PostScript name of its own. One damaged otherwise is refused.
+#[test]
+fn web_fonts_without_names_are_activated_under_their_file_name() {
+    let setup = Setup::new("svc-woff-unnamed");
+    let font = |folder: &str, bytes: &[u8]| {
+        std::fs::create_dir_all(setup.library.join(folder)).unwrap();
+        setup.font(&format!("{folder}/font.woff"), &woff(&without(bytes, b"name")))
+    };
+    let entries = [font("a", HACK_REGULAR), font("b", UBUNTU_LIGHT), font("c", &without(HACK_REGULAR, b"cmap"))];
+    let [a, b, damaged] = [0, 1, 2].map(|i: usize| entries[i].faces[0].id);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(entries.to_vec(), &os);
+    let copies = || -> Vec<(PathBuf, Vec<u8>)> {
+        os.registered().iter().map(|artifact| (artifact.file().to_path_buf(), std::fs::read(artifact.file()).unwrap())).collect()
+    };
+
+    run(&service, Request::Activate(vec![a, b, damaged]));
+    let state = service.state();
+    assert_eq!((state.face(a), state.face(b)), (&FaceState::Active, &FaceState::Active));
+    assert!(matches!(state.face(damaged), FaceState::Blocked(Blocked::Damaged(_))), "{:?}", state.face(damaged));
+    let first = copies();
+    assert_eq!(first.len(), 2);
+    let mut postscript = BTreeSet::new();
+    for (path, _) in &first {
+        let copy = read_file(path).unwrap();
+        assert_eq!((copy.faces[0].family.as_str(), copy.faces[0].style.as_str()), ("font", "Regular"));
+        postscript.extend(copy.faces[0].postscript_name.clone());
+    }
+    assert_eq!(postscript.len(), 2, "{postscript:?}");
+
+    run(&service, Request::Deactivate(vec![a, b]));
+    assert!(first.iter().all(|(path, _)| !path.exists()), "the plain fonts go with their registrations");
+    run(&service, Request::Activate(vec![a, b]));
+    assert!(copies() == first, "the same plain fonts again");
 }
 
 /// On a disk that ignores case, a web font renamed only in case would otherwise have its new

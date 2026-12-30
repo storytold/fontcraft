@@ -33,6 +33,8 @@ canonical artwork. Licence: see `LICENSE.txt`.
 | `fontcraft-small.svg` | lighter vector (traced at 1024 px) |
 | `fontcraft-1024.png` | full tile, 1024 px (docs, store listings) |
 | `fontcraft-macos-512.png` | tile with Apple's margin, 512 px (runtime Dock icon on macOS) |
+| `fontcraft-menubar.svg` | the platypus as a silhouette in one colour, for the macOS menu bar: drawn by hand over `fontcraft.svg`, with the eye and the edge of the bill left open |
+| `fontcraft-menubar-36.png` | that silhouette at 18 pt, twice as dense: black and transparent only, as macOS colours it (embedded by `apps/fontcraft/src/tray/icon.rs`) |
 | `fontcraft.icns` | macOS icon set, 16 to 1024 px (`CFBundleIconFile`) |
 | `fontcraft.ico` | Windows icon, 16 to 256 px (embed in the `.exe` from `build.rs`) |
 | `hicolor/<size>/apps/ai.storyteller.fontcraft.png` | Linux theme icons, 16 to 512 px; use the 256 one as the runtime icon on Windows and Linux and the 128 one as the brand mark in the app bar |

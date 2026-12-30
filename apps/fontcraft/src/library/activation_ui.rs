@@ -9,7 +9,7 @@ use craft::i18n::Format;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Politeness, Scroll, Show as _, ShowContainer as _, announce};
+use craft::ui::contract::{Bind, Entry, Gap, Politeness, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{
     Dialog, DialogHost, DialogId, DialogResult, DialogStack, PromptAnswer, PromptChoice, StackDialog, StandardPrompt, dialog_id,
 };
@@ -27,6 +27,7 @@ use craft_font_library::{FaceId, FamilyKey};
 use super::commands::{LibraryCommand, Reach};
 use super::sources::Sources;
 use super::{Library, Place};
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The key of the decision dialog in the window's dialog stack.
@@ -40,6 +41,9 @@ pub struct State {
     answered: Option<u64>,
     /// The decision announced to the live region.
     announced: Option<u64>,
+    /// The error the user dismissed, with its [`ActivationState::failures`]: the next failure shows
+    /// also when it says the same.
+    dismissed: Option<(u64, String)>,
     summary: Summary,
     /// Why an activation command had nothing to act on, until it is said.
     pub(super) unmet: Option<Unmet>,
@@ -50,6 +54,11 @@ pub struct State {
 }
 
 impl State {
+    /// Whether `state` holds a decision the user hasn't answered.
+    pub(super) fn asks(&self, state: &ActivationState) -> bool {
+        state.decision.as_ref().is_some_and(|decision| self.answered != Some(decision.id))
+    }
+
     /// Whether active fonts are missing from the library, as the notices last read it.
     pub(super) fn has_missing(&self) -> bool {
         self.summary.missing > 0
@@ -58,6 +67,14 @@ impl State {
     /// Whether the system refused active fonts, as the notices last read it.
     pub(super) fn has_failed(&self) -> bool {
         self.summary.failed > 0
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// The [`Decision::id`] that the dialog open in `dialogs` asks about.
+    pub(crate) fn asked_in(&self, dialogs: &DialogHost) -> Option<u64> {
+        dialogs.get::<DecisionDialog>().map(|dialog| dialog.decision.id)
     }
 }
 
@@ -142,31 +159,33 @@ impl Summary {
     }
 }
 
-/// Once a pass: opens, refreshes and closes the decision dialog to match the worker's state, and
-/// sends the user's answer.
+/// Once a pass: sends the user's answer, then opens, refreshes and closes the decision dialog to
+/// match the worker's state.
+///
+/// The worker's decision can go, or give way to another, under the open dialog: the icon's menu
+/// turns its fonts off, or the library changes. An answer is only to the decision the dialog showed,
+/// which its [`Answers::decision`] names; one to a decision that is gone, with none after it, is
+/// dropped. A dialog without a decision closes, and that is no answer.
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords) {
-    let decision = library.activation.state().decision.clone();
-    match dialogs.take::<DecisionDialog>() {
-        Some(DialogResult::Ok(answers)) => {
-            library.activation_ui.answered = Some(answers.decision);
-            library.activation.request(craft_font_activation::Request::Resolve(answers));
-        }
-        Some(DialogResult::Cancel) => {
-            if let Some(decision) = &decision {
-                library.activation_ui.answered = Some(decision.id);
-                library.activation.request(craft_font_activation::Request::Resolve(skip_all(decision)));
-            }
-        }
-        _ => {}
+    let answers = dialogs.take::<DecisionDialog>();
+    if let Some(DialogResult::Ok(answers)) = answers
+        && library.activation.state().decision.is_some()
+    {
+        library.activation_ui.answered = Some(answers.decision);
+        library.activation.request(craft_font_activation::Request::Resolve(answers));
     }
-    let decision = library.activation.state().decision.clone();
-    match (decision, dialogs.get_mut::<DecisionDialog>()) {
-        (Some(decision), Some(dialog)) => dialog.refresh(&decision, words, &library.sources),
-        (Some(decision), None) if library.activation_ui.answered != Some(decision.id) => {
-            dialogs.open(DecisionDialog::new(&decision, words, &library.sources));
+    let Some(decision) = library.activation.state().decision.clone() else {
+        library.activation_ui.answered = None;
+        if dialogs.cancel::<DecisionDialog>(&library.repaint) {
+            // Its result, so it doesn't wait for the next decision.
+            let _ = dialogs.take::<DecisionDialog>();
         }
-        (None, _) => library.activation_ui.answered = None,
-        (Some(_), _) => {}
+        return;
+    };
+    if let Some(dialog) = dialogs.get_mut::<DecisionDialog>() {
+        dialog.refresh(&decision, words, &library.sources);
+    } else if library.activation_ui.answered != Some(decision.id) {
+        dialogs.open(DecisionDialog::new(&decision, words, &library.sources));
     }
 }
 
@@ -273,9 +292,20 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
             .show(ui);
     } else if let Some(why) = library.activation.refused(words) {
         Notice::new(Tone::Warn, why).layout(NoticeLayout::Bar).show(ui);
+    } else if !library.activation.is_running() {
+        Notice::new(Tone::Bad, words.trash_no_worker.clone()).layout(NoticeLayout::Bar).show(ui);
     }
-    if let Some(error) = &state.error {
-        Notice::new(Tone::Bad, words.act_error.fill(&[("error", error)])).layout(NoticeLayout::Bar).show(ui);
+    if let Some(folder) = library.activation.elsewhere() {
+        Notice::new(Tone::Warn, words.act_old_record.fill(&[("folder", &folder.display().to_string())])).layout(NoticeLayout::Bar).show(ui);
+    }
+    let error = state.error.clone().map(|error| (state.failures, error));
+    if error.is_none() {
+        library.activation_ui.dismissed = None;
+    } else if let Some((_, why)) = &error
+        && library.activation_ui.dismissed != error
+        && Notice::new(Tone::Bad, words.act_error.fill(&[("error", why)])).layout(NoticeLayout::Bar).dismiss().show(ui).dismissed
+    {
+        library.activation_ui.dismissed = error;
     }
     let summary = &library.activation_ui.summary;
     for (folder, count) in &summary.waiting {
@@ -410,14 +440,15 @@ impl DecisionDialog {
         self.clashes.clear();
         self.blocked.clear();
         for finding in &decision.conflicts.faces {
-            let title = finding.postscript.clone();
+            let title = finding.name.clone();
             let mine = detail(words, &finding.path, decision.version(&finding.path, finding.face), None);
             let mut lines = vec![words.act_in_library.fill(&[("detail", &mine)]).to_string()];
             let (options, answer) = match &finding.conflict {
-                Conflict::WithInstalled { others, remembered: false } => {
+                Conflict::WithInstalled { others, generic, remembered: false } => {
                     for other in others {
                         lines.push(words.act_on_system.fill(&[("detail", &installed_detail(words, &decision, other, sources))]).to_string());
                     }
+                    lines.extend(generic.as_ref().map(|name| words.act_generic_name.fill(&[("name", name)]).to_string()));
                     ([Answer::Skip, Answer::ActivateAnyway], Answer::Skip)
                 }
                 Conflict::WithActive(active) => {
@@ -454,7 +485,7 @@ impl DecisionDialog {
     }
 
     fn body(&mut self, ui: &mut Ui, words: &LibraryWords) {
-        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        scrolls::nested(ui, Stack::new().fill(), Gap::Row, |ui| {
             Text::new(words.act_decision_note.clone()).show(ui);
             let mut apply: Option<(usize, Answer)> = None;
             let rows = self.findings.len();
@@ -532,7 +563,8 @@ impl StackDialog for DecisionDialog {
         self.open = open;
         shown.output.closed.map(|_| match shown.output.picked {
             Some(0) => DialogResult::Ok(self.answers()),
-            _ => DialogResult::Cancel,
+            // An answer too, which names the decision it is to.
+            _ => DialogResult::Ok(skip_all(&self.decision)),
         })
     }
 
@@ -585,7 +617,7 @@ mod tests {
         craft_font_activation::conflicts::Finding {
             path: PathBuf::from(format!("/library/{name}.ttf")),
             face: FaceId(name.len() as u128),
-            postscript: name.to_owned(),
+            name: name.to_owned(),
             conflict,
         }
     }
@@ -595,7 +627,7 @@ mod tests {
     #[test]
     fn chosen_answers_and_cancel_make_the_resolve_payload() {
         let installed = InstalledFace { path: PathBuf::from("/system/A.ttf"), index: 0, face: None, origin: Origin::User };
-        let with_installed = Conflict::WithInstalled { others: vec![installed], remembered: false };
+        let with_installed = Conflict::WithInstalled { others: vec![installed], generic: None, remembered: false };
         let with_active = Conflict::WithActive(Vec::new());
         let decision = Decision {
             id: 7,

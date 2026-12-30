@@ -273,6 +273,8 @@ craft::ui::words! {
         act_activate: "fontLibrary.actActivate" = "Activate";
         act_in_library: template "fontLibrary.actInLibrary" = "In your library: {detail}";
         act_on_system: template "fontLibrary.actOnSystem" = "Already on this system: {detail}";
+        /// For a font called as one of the names for a kind of font, such as "serif" or "monospace".
+        act_generic_name: template "fontLibrary.actGenericName" = "Programs ask for {name} to get this system's default font of that kind. This font could take its place.";
         act_active_ours: template "fontLibrary.actActiveOurs" = "Active from your library: {detail}";
         act_origin_os: "fontLibrary.actOriginOs" = "shipped with the system";
         act_origin_store: "fontLibrary.actOriginStore" = "font store";
@@ -301,8 +303,14 @@ craft::ui::words! {
         activate_many_yes: count "fontLibrary.activateManyYes" = "Activate {n} Font" | "Activate {n} Fonts";
         act_failed: count "fontLibrary.actFailed" = "{n} font couldn't be activated or deactivated." | "{n} fonts couldn't be activated or deactivated.";
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
+        /// `{folder}` the folder of the record this copy left alone.
+        act_old_record: template "fontLibrary.actOldRecord" = "Fonts activated before are on the record in {folder}, which this copy leaves to an installed FontCraft. This copy can't turn them off.";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
+        activating: "fontLibrary.activating" = "Activating fonts…";
+        activating_count: template "fontLibrary.activatingCount" = "Activating fonts: {done} of {total}";
+        deactivating: "fontLibrary.deactivating" = "Deactivating fonts…";
+        deactivating_count: template "fontLibrary.deactivatingCount" = "Deactivating fonts: {done} of {total}";
         act_page: "fontLibrary.actPage" = "Activation";
         appearance_page: "fontLibrary.appearancePage" = "Appearance";
         interface_language_help: "fontLibrary.interfaceLanguageHelp" = "The language of the menus, buttons and messages. Automatic follows the system's language.";
@@ -400,6 +408,10 @@ craft::ui::words! {
         fact_checks: "fontLibrary.factChecks" = "Integrity";
         fact_technical_notes: "fontLibrary.factTechnicalNotes" = "Technical notes";
         fact_no_findings: "fontLibrary.factNoFindings" = "No problems found";
+        /// In place of "No problems found" for a font without a family name in a web font file (WOFF,
+        /// WOFF2), and for the other fonts of a web font file in which one lacks a name programs need.
+        fact_no_name: "fontLibrary.factNoName" = "The font has no family name inside. It is activated under its file name.";
+        fact_names_missing: "fontLibrary.factNamesMissing" = "A font in this file lacks a valid name for programs to find it by. It gets one when it is activated.";
         // Rows and cards.
         badge_inactive: "fontLibrary.badgeInactive" = "Inactive";
         empty_collection_title: "fontLibrary.emptyCollectionTitle" = "No fonts in this collection yet";
@@ -614,7 +626,7 @@ craft::ui::words! {
         clear_all: "fontLibrary.clearAll" = "Clear Filters";
         // Task A6, fonts that can't show the sample text: the line over the families, a row's
         // caption and the filter column's checkbox under Language.
-        unfit_families: count "fontLibrary.unfitFamilies" = "{n} font can't show this text" | "{n} fonts can't show this text";
+        unfit_families: count "fontLibrary.unfitFamilies" = "{n} font can't show this text fully" | "{n} fonts can't show this text fully";
         show_unfit: "fontLibrary.showUnfit" = "Show them";
         hide_unfit: "fontLibrary.hideUnfit" = "Hide them";
         missing_chars: count "fontLibrary.missingChars" = "Missing {n} character" | "Missing {n} characters";
@@ -759,8 +771,9 @@ craft::ui::words! {
         // Task settings, the Settings window's Online page: the suite's font store settings.
         online_downloads: "fontLibrary.onlineDownloads" = "Allow font downloads";
         online_downloads_help: "fontLibrary.onlineDownloadsHelp" = "Every Craft app shares this setting. Installing fonts from Google Fonts, Noto and Craft Fonts needs it.";
+        online_downloads_help_own: "fontLibrary.onlineDownloadsHelpOwn" = "This copy of FontCraft keeps the setting in its own folder. Installing fonts from Google Fonts, Noto and Craft Fonts needs it.";
         online_previews: "fontLibrary.onlinePreviews" = "Show font previews";
-        online_previews_help: "fontLibrary.onlinePreviewsHelp" = "Fonts you haven't installed show a sample from the font preview server.";
+        online_previews_help: "fontLibrary.onlinePreviewsHelp" = "Fonts you haven't installed show a sample from the font preview server. To show your own sample text in them, FontCraft can send the server the characters in that text.";
         online_advanced: "fontLibrary.onlineAdvanced" = "Advanced";
         online_server: "fontLibrary.onlineServer" = "Font preview server";
         online_server_help: "fontLibrary.onlineServerHelp" = "Leave it empty to use the suite's server. Previews come from this server, and installs try it first.";
@@ -925,6 +938,15 @@ craft::ui::words! {
         startup_sign_in: "fontLibrary.startupSignIn" = "Start at sign-in";
         startup_sign_in_help_mac: "fontLibrary.startupSignInHelpMac" = "FontCraft opens when you log in and turns your active fonts back on.";
         startup_sign_in_help_other: "fontLibrary.startupSignInHelpOther" = "FontCraft opens when you sign in to this computer.";
+        startup_sign_in_help_tray: "fontLibrary.startupSignInHelpTray" = "FontCraft starts in the system tray when you sign in to this computer.";
+        startup_tray: "fontLibrary.startupTray" = "Close to system tray";
+        startup_tray_help: "fontLibrary.startupTrayHelp" = "Closing the window keeps FontCraft running. To quit, right-click its icon in the system tray, or use File › Quit.";
+        startup_sign_in_help_menu_bar: "fontLibrary.startupSignInHelpMenuBar" = "FontCraft starts in the menu bar when you log in and turns your active fonts back on.";
+        startup_menu_bar: "fontLibrary.startupMenuBar" = "Close to menu bar";
+        startup_menu_bar_help: "fontLibrary.startupMenuBarHelp" = "Closing the window keeps FontCraft running, with its icon in the menu bar and not in the Dock. To quit, click that icon and choose Quit FontCraft, or press ⌘Q.";
+        tray_show: "fontLibrary.trayShow" = "Show FontCraft";
+        tray_quit: "fontLibrary.trayQuit" = "Quit FontCraft";
+        tray_deactivate_all: "fontLibrary.trayDeactivateAll" = "Deactivate All Fonts";
         startup_unavailable: "fontLibrary.startupUnavailable" = "This installation of FontCraft can't start at sign-in.";
         /// `{error}` why the system refused the change.
         startup_failed: template "fontLibrary.startupFailed" = "Start at sign-in couldn't be changed: {error}";
@@ -1159,6 +1181,7 @@ craft::ui::words! {
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
         about_page: "fontLibrary.aboutPage" = "About";
         about_version: template "fontLibrary.aboutVersion" = "Version {version}";
+        about_updates: "fontLibrary.aboutUpdates" = "Updates";
         about_help: "fontLibrary.aboutHelp" = "Help";
         about_search_guide: "fontLibrary.aboutSearchGuide" = "How the search box works: leaving words out with -, picking among words with +, and filters such as in:, is:, style: and has:.";
         duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: the same font in several files, for example in two project folders. Tick the copies you want to delete. Fonts installed on this computer are not listed.";

@@ -25,6 +25,7 @@ use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRende
 use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::runtime::pointer::hover_point_in;
+use craft::ui::runtime::{frame, measure};
 use craft::ui::style::{DataColor, StyleCx};
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, PictureEdge, ThumbnailSlider, Tile, TileGrid, TileGroup};
@@ -122,6 +123,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         script: Box::new(move |code| script_words.script_name(code).as_str().to_owned()),
     };
     let (source, status) = glyphs.source(&snapshot, face, &preview.coords, names);
+    measure_again_on_change(ui.ctx(), &mut glyphs.measured, status);
 
     // The style.
     let mut picked = face.id;
@@ -150,6 +152,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     Row::new().fill_width().show(ui, |ui, _| {
         TextField::search(words.glyphs_search.clone(), Bind::bound(&mut glyphs.query))
             .placeholder(words.glyphs_search_hint.clone())
+            // The hint is cut in a narrow pane.
+            .tooltip(words.glyphs_search_hint.clone())
             .sizing(Sizing::FillWidth)
             .show(ui);
         ThumbnailSlider::new(gw.zoom.clone(), Bind::bound(&mut zoom), ZOOM).show(ui);
@@ -252,6 +256,24 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     }
     if let Some(text) = copied {
         library.ask(Action::CopyText(text));
+    }
+}
+
+/// Notes how the face stands (`status`) in a measuring run, and runs the pass again when it stands
+/// otherwise in a real run, as when the face landed after the run that measured the spinner. The
+/// pane's bounded body keeps the height a measuring run found and takes it again in later frames,
+/// so the grid would stay clipped to the spinner's height; the pass run again measures the body
+/// with what it shows.
+fn measure_again_on_change(ctx: &Context, measured: &mut Option<Status>, status: Status) {
+    if measure::active(ctx) {
+        *measured = Some(status);
+    } else if measured.is_some_and(|was| was != status) {
+        if frame::discardable(ctx) {
+            frame::discard_pass(ctx, "the glyph face changed since the tab was measured");
+        } else {
+            // The frame's last pass paints as it is: the next frame's first pass runs again.
+            ctx.request_repaint();
+        }
     }
 }
 

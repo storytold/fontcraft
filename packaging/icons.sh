@@ -26,6 +26,8 @@ render() { resvg -w "$2" -h "$2" "$1" "$3" </dev/null; }
 render "$SVG" 1024 "$DIR/fontcraft-1024.png"
 # Runtime window/Dock icon on macOS (embedded by apps/fontcraft/src/main.rs).
 render "$MAC" 512 "$DIR/fontcraft-macos-512.png"
+# Menu bar icon on macOS (embedded by apps/fontcraft/src/tray/icon.rs), from its own drawing.
+render "$DIR/fontcraft-menubar.svg" 36 "$DIR/fontcraft-menubar-36.png"
 
 # Linux hicolor theme (the 256 one is also the runtime icon on Windows and Linux).
 for s in 16 24 32 48 64 128 256 512; do

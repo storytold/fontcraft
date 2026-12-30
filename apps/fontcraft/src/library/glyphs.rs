@@ -438,9 +438,12 @@ pub struct Glyphs {
     pub block: String,
     /// The cells of the category shown, with what they were read for.
     cells: Option<(CellsKey, Arc<Listed>)>,
+    /// How the face stood when a measuring run last laid the tab out.
+    pub measured: Option<Status>,
 }
 
 /// Whether the tab can show its grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// The face is being read.
     Loading,
@@ -465,6 +468,7 @@ impl Glyphs {
             headings: Vec::new(),
             block: String::new(),
             cells: None,
+            measured: None,
         }
     }
 

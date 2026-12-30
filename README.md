@@ -86,8 +86,9 @@
 
   A family can also be made available to every other program on the computer.
 
-The app follows the theme, mode and sizes chosen in any Craft app, and shows its interface in the
-system's language where it has translations (English otherwise).
+The app follows the theme, mode and sizes chosen in any Craft app (the portable version has its
+own, see below), and shows its interface in the system's language where it has translations
+(English otherwise).
 
 ## Looking at a family
 
@@ -119,6 +120,29 @@ Colour fonts draw in colour when their glyphs are COLR, sbix or CBDT. SVG glyphs
 such a font shows its outline glyphs, and Info names the SVG table as not shown. A font with
 bitmap glyphs only and no outlines, as some emoji fonts are, is not listed.
 
+## System tray and menu bar
+
+On Windows, closing the window keeps FontCraft running, with an icon in the system tray. Click the
+icon, or start FontCraft again, to get the window back. To quit, right-click the icon and choose Quit
+FontCraft, or use File › Quit. If FontCraft starts at sign-in, it starts in the tray, without a window.
+Turn this off in Settings › Start-up › Close to system tray, and closing the window quits.
+
+On macOS, closing the window keeps FontCraft running with its icon in the menu bar, and takes its icon
+out of the Dock. To get the window back, click the icon and choose Show FontCraft, or open FontCraft
+again. To quit, choose Quit FontCraft from the icon or press ⌘Q. If FontCraft starts at sign-in, it
+starts in the menu bar, without a window. Turn this off in Settings › Start-up › Close to menu bar, and
+closing the window quits.
+
+The icon's menu also turns fonts on and off without opening the window:
+
+- Deactivate All Fonts turns off every font FontCraft activated.
+- Collections lists your collections. A check mark shows that all of a collection's fonts that can be
+  activated are on. On macOS, a dash shows that only some are. Picking a collection does what its
+  switch in the sidebar does.
+
+When FontCraft has something to ask, such as before it activates many fonts at once, or an error to
+report, it shows the window.
+
 ## Activation
 
 Activating a font makes it available to every program on the computer, from the file where it
@@ -133,9 +157,13 @@ in Settings (the Settings button on the rail at the window's edge, or Cmd or Ctr
 - **Linux**: the app links the files in `~/.local/share/fonts/fontcraft`. Programs that
   are already running may need a restart. Flatpak and Snap programs may not see the fonts.
 
-Damaged fonts are never activated. A font that would replace a font of the system is not
-activated either, unless you choose "Activate anyway" in the dialog that asks. A folder that is
-not connected keeps its active fonts waiting, and the library says so.
+Damaged fonts are never activated. A web font (WOFF, WOFF2) that has no family name inside is
+activated under its file name; its file is not changed. The app asks first when that name is one of
+an installed font (`arial-bold` counts as Arial Bold), or on Linux one that programs use for a default
+font, such as `serif`. It also asks when a font has the PostScript name of a different installed font.
+The font is activated only if you choose "Activate anyway". When its own PostScript name is that of a
+different font that comes with the system, the app never activates it. A folder that is not connected
+keeps its active fonts waiting, and the library says so.
 
 ### Fonts of the documents you open
 
@@ -157,18 +185,46 @@ Illustrator files that list their fonts. Settings says when a document could not
 To deactivate everything without opening the app, for example in an uninstaller, run
 `fontcraft --deactivate-all`.
 
+## Portable version
+
+The portable zip for Windows keeps everything of its own beside `fontcraft.exe`, in the folder
+`config`: the settings, collections and tags, the library's index, its themes, the record of the
+fonts you activated, and the fonts you download in the app with their previews. Apart from the
+fonts you install for other programs (below), it writes nothing to `AppData`. Copy the whole folder
+to move FontCraft or to update it by hand.
+
+- The fonts of your library stay in your own folders.
+- Fonts you activate are registered with Windows for your user, as other programs could not see
+  them otherwise. Deactivate them before you delete the folder. On another computer FontCraft
+  starts with no active fonts, and copies no font there by itself.
+- Fonts you install from the catalogue for other programs (the default, and "Make available to all
+  apps") are also copied to the Windows user font folder in `AppData`,
+  `%LOCALAPPDATA%\Microsoft\Windows\Fonts\Craft`. Deactivating doesn't remove those copies: remove
+  the fonts in FontCraft, or keep them in Craft apps only, before you delete the folder.
+- It has its own theme and downloaded fonts, not those the other Craft apps share, and its own
+  "Allow font downloads" and font preview settings. The first start takes over those of the user's
+  font store, if it has any; changing them here changes nothing in the other Craft apps.
+- "Start at sign-in" in Settings is kept by Windows, not in the folder: turn it off before you
+  delete the folder.
+
 ## Network use
 
-Font downloads are allowed by default, and nothing is downloaded at startup. Turn off "Allow font
-downloads" to stop them. The setting belongs to the suite's font store, so it holds for every
-Craft app, and a choice you make is kept. Files come from the preview service below, else from
+The app looks for a newer version of itself when it starts, and when you choose Check for Updates in
+the Help menu or in Settings › About. It downloads an update only when you ask for it.
+
+Font downloads are allowed by default, and no font is downloaded at startup. Turn off "Allow font
+downloads" to stop them. The setting belongs to the font store, so it holds for every Craft app
+that shares the suite's store (the portable version has its own, see above), and a choice you make is
+kept. Files come from the preview service below, else from
 each collection's repositories at the commit its index records, through jsDelivr (raw GitHub as
 the fallback), and each is checked against the index's size and sha256 before it is used.
 
 A font preview service draws samples of fonts you haven't installed. The app uses the suite's font
 mirror, `https://fonts.artcraft.build`, unless `CRAFT_FONT_PREVIEW_URL=https://…` or the setting in
 a Craft app names another service. The app fetches small preview subsets of the fonts on screen
-without asking, unless the suite's font store settings turn previews off.
+without asking, unless the suite's font store settings turn previews off. When the sample text you
+typed or chose needs characters those subsets lack, the request names the characters of that text,
+each once and in code order, not the text itself.
 
 ## Building
 

@@ -26,6 +26,7 @@ use crate::library::faces::{Sample, Shown, lay_out_block, paint_line, paint_wrap
 use crate::library::features_ui::SampleFaces;
 use crate::library::preview::Tag;
 use crate::prefs::SampleAlign;
+use crate::scrolls;
 use crate::words::LibraryWords;
 
 /// The narrowest tab that shows the details beside the list or the axes.
@@ -71,7 +72,7 @@ pub fn tab<S>(
         // The sample stays in view while the list scrolls under it.
         top(ui, state, false);
         ui.add_space(Env::of(ui).tokens.space.gap.item);
-        Stack::new().fill().gap(Gap::Item).scroll(Scroll::vertical()).show(ui, |ui, _| {
+        scrolls::nested(ui, Stack::new().fill(), Gap::Item, |ui| {
             card(ui, |ui| main(ui, state, Sizing::FillWidth));
             side(ui, state);
             bottom(ui, state);
@@ -97,7 +98,10 @@ pub fn tab<S>(
         .pad(Pad::Regular)
         .gap(Gap::Item)
         .show_at(ui, main_rect, |ui, _| main(ui, state, Sizing::Fill));
-    Stack::new().sizing(Sizing::Fill).gap(Gap::Item).scroll(Scroll::vertical()).show_at(ui, side_rect, |ui, _| side(ui, state));
+    Stack::new()
+        .sizing(Sizing::Fill)
+        .scroll(Scroll::vertical())
+        .show_at(ui, side_rect, |ui, _| scrolls::clear_of_bar(ui, Gap::Item, |ui| side(ui, state)));
     let drawn = in_room(ui, bottom_rect, |ui| {
         let before = ui.cursor().top();
         bottom(ui, state);

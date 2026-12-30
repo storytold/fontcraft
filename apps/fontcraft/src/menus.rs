@@ -7,10 +7,10 @@ use std::sync::Arc;
 use craft::egui::{Context, Ui};
 use craft::i18n::{I18n, Lang};
 use craft::menu::{
-    Gate, Item, ItemRole, ItemState, LanguageLabels, LayoutOptions, Menu, MenuBar, MenuBarUi, MenuRole, NativeMenu, Node, Target, apply_keymap,
-    apply_state, layout, mac, mac_layout,
+    Gate, Item, ItemRole, ItemState, LanguageLabels, Layout, LayoutOptions, Menu, MenuBar, MenuBarUi, MenuRole, NativeMenu, Node, Target,
+    apply_keymap, apply_state, layout, mac, mac_layout,
 };
-use craft::ui::contract::{ShowContainer as _, Tracked};
+use craft::ui::contract::{CommandSet as _, ShowContainer as _, Tracked};
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::{self, CommandRef, EditCommands, FireSource, QuitCommand};
 use craft::ui::runtime::env::Env;
@@ -27,6 +27,8 @@ pub struct Menus {
     built: Option<Built>,
     /// The language changed since the menus were built: their labels are built again.
     relabel: bool,
+    /// What the system menu bar chose while no pass ran, for the next one.
+    waiting: Vec<CommandRef>,
 }
 
 /// The menus once built.
@@ -42,7 +44,7 @@ struct Built {
 impl Menus {
     /// Menus whose layout labels (`Quit {app}`, `Preferences…`) come from `i18n` in `lang`.
     pub fn new(i18n: Arc<I18n>, lang: Lang) -> Self {
-        Menus { i18n, lang, built: None, relabel: false }
+        Menus { i18n, lang, built: None, relabel: false, waiting: Vec::new() }
     }
 
     /// Labels the menus in `lang` from the next pass on.
@@ -77,7 +79,7 @@ impl Menus {
         }
         let built = self.built.get_or_insert_with(|| {
             let model = fresh();
-            let native = mac::install(ctx, &mac_layout(&model, &options).bar);
+            let native = mac::install(ctx, &mac_menus(&model, &options).bar);
             let drawn = native.is_none().then(|| Tracked::new(layout(&model, target, &options).bar));
             Built { model: Tracked::new(model), native, drawn }
         });
@@ -88,7 +90,7 @@ impl Menus {
         if let Some(native) = &mut built.native {
             native.poll(ctx);
             native.set_gate(gate(ctx));
-            for command in native.take_clicks(ctx) {
+            for command in std::mem::take(&mut self.waiting).into_iter().chain(native.take_clicks(ctx)) {
                 commands::fire(ctx, command, FireSource::Menu);
             }
             if let Some(keymap) = commands::keymap(ctx) {
@@ -96,10 +98,22 @@ impl Menus {
             }
             apply_state(&mut built.model, |command| state(ctx, command));
             let model = &built.model;
-            for clash in native.sync_with(model, || mac_layout(model, &options)) {
+            for clash in native.sync_with(model, || mac_menus(model, &options)) {
                 log::info!("menu: {} is {} on macOS and {} in the app; {}", clash.shortcut, clash.system, clash.command.id, clash.resolution);
             }
         }
+    }
+
+    /// While the window is minimized, hidden or covered, when no pass runs: reads what the system menu
+    /// bar chose. Returns whether that was Quit, which can't wait for the window to come back. The other
+    /// commands do.
+    pub fn quit_unseen(&mut self, ctx: &Context) -> bool {
+        let Some(native) = self.built.as_mut().and_then(|built| built.native.as_mut()) else { return false };
+        native.poll(ctx);
+        native.set_gate(gate(ctx));
+        let (quit, others): (Vec<_>, Vec<_>) = native.take_clicks(ctx).into_iter().partition(|command| QuitCommand::from_ref(command).is_some());
+        self.waiting.extend(others);
+        !quit.is_empty()
     }
 
     /// Whether the window draws the menu bar: there is no native one.
@@ -115,6 +129,25 @@ impl Menus {
             });
         }
     }
+}
+
+/// The menus as macOS lays them out. ⌘Q reaches the app as a click of Quit, as an item whose shortcut
+/// the layout gave does: as a key press it would wait for a pass, and a minimized window runs none.
+fn mac_menus(model: &MenuBar, options: &LayoutOptions) -> Layout {
+    fn mark(nodes: &mut [Node]) {
+        for node in nodes {
+            match node {
+                Node::Item(item) if item.role == Some(ItemRole::Quit) => item.layout_shortcut = true,
+                Node::Submenu { children, .. } => mark(children),
+                _ => {}
+            }
+        }
+    }
+    let mut laid = mac_layout(model, options);
+    for menu in &mut laid.bar.menus {
+        mark(&mut menu.children);
+    }
+    laid
 }
 
 /// What holds the system menu bar's shortcuts back: a text field that has the keys. Without one they
@@ -223,8 +256,12 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         Node::Separator,
         library(LibraryCommand::CleanFontCaches),
     ];
-    let help =
-        vec![library(LibraryCommand::SearchGuide), library(LibraryCommand::KeyboardShortcuts), tagged(LibraryCommand::About.into(), ItemRole::About)];
+    let help = vec![
+        library(LibraryCommand::SearchGuide),
+        library(LibraryCommand::KeyboardShortcuts),
+        library(LibraryCommand::CheckForUpdates),
+        tagged(LibraryCommand::About.into(), ItemRole::About),
+    ];
     MenuBar::new(vec![
         Menu::new(words.file_menu.as_str(), file).english("File").role(MenuRole::File),
         Menu::new(words.edit_menu.as_str(), edit).english("Edit").role(MenuRole::Edit),
@@ -253,4 +290,82 @@ pub(crate) fn paths(ctx: &Context, words: &LibraryWords) -> Vec<(CommandRef, Vec
         walk(&menu.children, &[menu.title], &mut paths);
     }
     paths
+}
+
+/// What a test chooses in a system menu bar.
+#[cfg(test)]
+pub(crate) type Clicks = std::rc::Rc<std::cell::RefCell<Vec<craft::menu::Event>>>;
+
+/// A system menu bar that only reports the choices of a test.
+#[cfg(test)]
+struct Clicked(Clicks);
+
+#[cfg(test)]
+impl craft::menu::Backend for Clicked {
+    fn sync(&mut self, _: &MenuBar) {}
+
+    fn drain(&mut self) -> Vec<craft::menu::Event> {
+        self.0.take()
+    }
+
+    fn attach(&mut self, _: craft::menu::Dispatch) {}
+}
+
+#[cfg(test)]
+impl Menus {
+    /// Shows the menus in a system menu bar, on whatever system, in which a test makes `clicks`.
+    pub(crate) fn show_natively(&mut self, ctx: &Context, words: &LibraryWords, clicks: Clicks) {
+        let native = NativeMenu::new(Box::new(Clicked(clicks)));
+        self.built = Some(Built { model: Tracked::new(model(ctx, words, None)), native: Some(native), drawn: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use craft::keymap::{Chord, Key, Mods};
+    use craft::menu::Event;
+    use craft::ui::runtime::frame;
+    use craft::ui::testing::Fixture;
+
+    use super::*;
+
+    #[test]
+    fn quit_is_read_while_no_pass_runs_and_the_other_choices_run_once_in_the_next() {
+        let clicks = Clicks::default();
+        let menus = Rc::new(RefCell::new(Menus::new(Arc::new(crate::words::catalogs()), Lang::EN)));
+        let language = Language::new(Arc::new(crate::words::catalogs()), crate::language::AUTOMATIC);
+        let (shown, system) = (Rc::clone(&menus), Rc::clone(&clicks));
+        let mut fx = Fixture::new(move |ui| {
+            let mut menus = shown.borrow_mut();
+            if menus.built.is_none() {
+                menus.show_natively(ui.ctx(), &Env::of(ui).words::<LibraryWords>(), Rc::clone(&system));
+            }
+            menus.frame(ui, &language);
+        });
+        fx.settle();
+        let _ = frame::take_output(fx.ctx());
+
+        let settings = CommandRef::from(LibraryCommand::Settings);
+        clicks.borrow_mut().extend([Event::Click(settings.clone()), Event::Click(QuitCommand::Quit.into())]);
+        assert!(menus.borrow_mut().quit_unseen(fx.ctx()));
+        assert!(!menus.borrow_mut().quit_unseen(fx.ctx()), "one choice quits once");
+        fx.settle();
+        let fired: Vec<_> = frame::take_output(fx.ctx()).fired.into_iter().map(|fired| fired.command).collect();
+        assert_eq!(fired, [settings], "the other choice waited for the pass");
+        fx.settle();
+        assert!(frame::take_output(fx.ctx()).fired.is_empty());
+    }
+
+    #[test]
+    fn the_shortcut_of_quit_is_a_click_on_macos_also_when_the_keymap_gives_it() {
+        let quit = Item::new(QuitCommand::Quit, "Quit").shortcut(Chord::new(Mods::CMD, Key::Q)).role(ItemRole::Quit);
+        let model = MenuBar::new(vec![Menu::new("File", vec![quit.into()]).role(MenuRole::File)]);
+        let laid = mac_menus(&model, &LayoutOptions::new(crate::NAME));
+        let items = laid.bar.items();
+        let quit = items.iter().find(|item| item.role == Some(ItemRole::Quit)).expect("macOS lists Quit");
+        assert!(quit.shortcut.is_some() && quit.layout_shortcut);
+    }
 }

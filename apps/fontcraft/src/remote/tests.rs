@@ -20,9 +20,12 @@ use craft::ui::contract::Role;
 use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Room, Target};
 
+use craft_font_library::{LookRange, Measure};
+
 use super::app::{Detail, FontsPanelSettings, ShowFilter};
 use super::samples;
 use super::{FontsPanel, FontsPanelView, Options, install_interface_fonts};
+use crate::prefs::LibraryView;
 
 const HACK: &str = "ofl/hack/Hack-Regular.ttf";
 const UBUNTU: &str = "ufl/ubuntu/Ubuntu-Light.ttf";
@@ -275,7 +278,7 @@ fn host_settings_update_preserves_panel_state_and_persists() {
     rig.open("Hack");
     let results = rig.panel.borrow().results();
     let mut settings = rig.panel.borrow().settings().clone();
-    settings.size = 72.0;
+    settings.hide_download_note = true;
     rig.panel.borrow_mut().set_settings(settings.clone());
     rig.fx.settle();
     {
@@ -288,7 +291,7 @@ fn host_settings_update_preserves_panel_state_and_persists() {
 
     // The host can change the persisted section while the panel is hidden.
     let mut other = settings.clone();
-    other.size = 48.0;
+    other.hide_download_note = false;
     host.set_setting(&other);
     rig.panel.borrow_mut().set_settings(settings.clone());
     rig.fx.settle();
@@ -307,7 +310,7 @@ fn queued_installs_run_one_runner_in_request_order() {
 
     // A host-side settings update must preserve queued installs.
     let mut settings = rig.panel.borrow().settings().clone();
-    settings.size = 48.0;
+    settings.hide_download_note = true;
     rig.panel.borrow_mut().set_settings(settings);
     rig.fx.settle();
 
@@ -321,6 +324,34 @@ fn queued_installs_run_one_runner_in_request_order() {
     assert!(rig.store.calls().is_empty(), "nothing runs before the runner does");
     spawned.remove(0)();
     assert_eq!(rig.store.calls(), [Call::Install("Amiri".into()), Call::Install("Hack".into()), Call::MakeAvailable("Hack".into())]);
+}
+
+#[test]
+fn an_install_keeps_the_panel_busy_from_its_request_until_its_runner_has_ended() {
+    let deferred = Arc::new(Deferred::default());
+    let mut rig = setup_jobs("busy", Arc::new(MemorySections::default()), deferred.clone());
+    rig.allow();
+    // The runners spawned so far, except the framework's face loads.
+    let run_spawned = || {
+        let spawned: Vec<Task> = std::mem::take(&mut *deferred.0.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_iter()
+            .filter(|(name, _)| name != FACE_JOBS)
+            .map(|(_, job)| job)
+            .collect();
+        let count = spawned.len();
+        for runner in spawned {
+            runner();
+        }
+        count
+    };
+    // The panel's own start-up work comes first.
+    run_spawned();
+    assert!(!rig.panel.borrow_mut().is_busy(), "nothing was asked for");
+    rig.click("Install");
+    assert!(rig.panel.borrow_mut().is_busy(), "the install waits for its runner");
+    assert_eq!(run_spawned(), 1, "one runner drains the queue");
+    // No pass of the panel has read the job's result yet, and the install is over all the same.
+    assert!(!rig.panel.borrow_mut().is_busy(), "the install ended");
 }
 
 impl Rig {
@@ -372,6 +403,9 @@ fn installs_are_copied_to_the_system_fonts_folder_unless_kept_in_craft_apps() {
 
     // The setting decides what Install does from now on; Hack stays as it is.
     rig.key(Key::Escape);
+    // The switch is the filter column's last, below the filters it shares with the library.
+    let column = rig.fx.by_label("Monospaced").expect("the filter column shows").center();
+    rig.fx.frame(vec![Event::PointerMoved(column)]).frame(vec![craft::ui::testing::pointer::wheel(-100_000.0)]).settle();
     rig.click("Keep fonts in Craft apps only");
     assert!(rig.store.craft_apps_only());
     assert_eq!(rig.store.calls().len(), 2);
@@ -408,6 +442,25 @@ fn each_family_keeps_its_system_fonts_choice_across_starts() {
     let root = std::env::temp_dir().join("fontcraft-panel").join("os-choice");
     let again = start(&root, rig.store.clone(), Arc::new(MemorySections::default()), Arc::new(InlineJobs));
     assert_eq!(again.store.calls().len(), 2);
+}
+
+#[test]
+fn a_panel_that_does_not_share_at_start_copies_nothing_until_asked() {
+    // Ubuntu, installed by an earlier run with no copy in the system's fonts folder: where the store
+    // travels with the app, the system on this computer has none of its files.
+    let root = root("os-no-start-copy");
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(store_dir.join("Ubuntu")).unwrap();
+    std::fs::write(store_dir.join("Ubuntu/Ubuntu-Light.ttf"), epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+    let store = Arc::new(FakeStore::new(store_dir, HashMap::new()));
+    let mut panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(index())));
+    panel.share_at_start(false);
+    let mut rig = show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
+    assert!(rig.store.calls().is_empty(), "nothing is copied at start");
+
+    rig.open("Ubuntu");
+    rig.click("Make available to all apps");
+    assert_eq!(rig.store.calls(), [Call::MakeAvailable("Ubuntu".into())]);
 }
 
 /// A single click on a card's name area opens its details; a click on its Install control does only its own thing.
@@ -450,6 +503,8 @@ struct FakeService {
     no_samples: AtomicBool,
     /// Answers every subset with HTTP 500.
     failing: AtomicBool,
+    /// Answers the subsets of these families, by number, with HTTP 404.
+    refused: Mutex<Vec<usize>>,
 }
 
 impl Fetch for FakeService {
@@ -465,6 +520,10 @@ impl Fetch for FakeService {
         }
         self.answered.lock().unwrap_or_else(PoisonError::into_inner).push(url.to_owned());
         if self.no_samples.load(Ordering::SeqCst) && url.contains("/sample-") {
+            return Err(FetchError::Failed("HTTP 404".into()));
+        }
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|n| url.contains(&format!("/{n:02x}")));
+        if refused {
             return Err(FetchError::Failed("HTTP 404".into()));
         }
         if self.failing.load(Ordering::SeqCst) {
@@ -577,9 +636,17 @@ impl Rig {
         panic!("previews kept loading");
     }
 
+    /// Changes the library's view, which the panel follows.
+    fn view(&mut self, change: impl FnOnce(&mut LibraryView)) {
+        let mut view = self.panel.borrow().view.clone();
+        change(&mut view);
+        self.panel.borrow_mut().follow_view(&view);
+        self.fx.settle();
+    }
+
     /// Types `text` as the sample, waits for the pause and loads what it asks for.
     fn sample(&mut self, text: &str) {
-        self.type_into("Sample text", text);
+        self.view(|view| view.sample = text.to_owned());
         self.fx.advance(1.0);
         self.load();
     }
@@ -823,15 +890,214 @@ fn a_notice_is_read_only_when_asked_while_downloads_are_off() {
     assert!(rig.fx.texts().iter().any(|painted| painted.text.contains("Copyright Noticed")), "read once downloads are allowed");
 }
 
+/// The preview service leaves out of a subset what the font lacks (its test font has the A and no B): the card and the
+/// style's row say so, unless the marks are off. A family's own sample is never judged.
 #[test]
-fn default_filters_are_sans_serif_and_the_system_language() {
-    let mut rig = setup("default-filters");
-    rig.panel.borrow_mut().use_default_filters("ja-JP");
-    rig.fx.settle();
-    assert_eq!(rig.panel.borrow().results(), ["Noto Sans JP"]);
-    rig.panel.borrow_mut().use_default_filters("fr");
-    rig.fx.settle();
-    assert_eq!(rig.panel.borrow().results(), ["Noto Sans JP", "Ubuntu"], "no French in the index: English");
+fn a_font_not_installed_says_which_typed_characters_it_lacks() {
+    let service = Arc::new(FakeService::default());
+    let mut rig = service_rig("missing-characters", &service, latin_index());
+    rig.set_previews(true);
+    rig.load();
+    let says = |rig: &Rig| rig.cards().iter().filter(|name| name.contains("Missing")).count();
+    assert_eq!(says(&rig), 0, "no text is typed");
+    rig.sample("A");
+    assert_eq!(says(&rig), 0, "the font has it: {:?}", rig.cards());
+    rig.sample("AB");
+    assert!(rig.cards().iter().all(|name| name.contains("Missing 1 character")), "{:?}", rig.cards());
+
+    rig.open("Family 01");
+    rig.load();
+    assert!(rig.present("Family 01 Regular: AB · Missing 1 character"), "the sheet's row says so");
+    rig.key(Key::Escape);
+
+    rig.view(|view| view.mark_missing = false);
+    assert_eq!(says(&rig), 0, "the marks are off");
+}
+
+/// "Only fonts with every character" takes out the families whose preview shows they lack one, and says how many it
+/// could not look at.
+#[test]
+fn only_fonts_with_every_character_leaves_out_what_the_previews_show_to_lack_one() {
+    let service = Arc::new(FakeService::default());
+    *service.refused.lock().unwrap() = vec![2];
+    let mut rig = service_rig("every-character", &service, latin_index());
+    rig.set_previews(true);
+    rig.view(|view| view.filters.every_char = true);
+    rig.sample("A");
+    assert_eq!(rig.panel.borrow().results().len(), 60, "every family has the A, or may");
+    rig.sample("AB");
+    assert_eq!(rig.panel.borrow().results(), ["Family 02"], "the one the service has no preview of may have both");
+    assert!(rig.present("1 family · 1 not checked yet"), "{:?}", rig.fx.texts().iter().map(|t| t.text.clone()).collect::<Vec<_>>());
+    rig.view(|view| view.filters.every_char = false);
+    assert_eq!(rig.panel.borrow().results().len(), 60);
+}
+
+/// With right-to-left samples an Arabic family shows its own sentence, so the typed text it lacks a character of takes
+/// it out no more.
+#[test]
+fn a_family_that_shows_its_own_right_to_left_sentence_is_not_judged_by_the_typed_text() {
+    let family = |name: &str, script: &str, n: &str| {
+        format!(
+            r#"{{"family":"{name}","categories":["SANS_SERIF"],"languages":[0],"scripts":["{script}"],"license":"OFL","files":[{{"path":"ofl/{n}/{n}-Regular.ttf","size":1000,"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":[]}}]}}"#,
+            n.repeat(32)
+        )
+    };
+    let service = Arc::new(FakeService::default());
+    let index = service_index(&[family("Arabic One", "Arab", "0a"), family("Latin One", "Latn", "0b")].join(","));
+    let mut rig = service_rig("rtl-own-sample", &service, index);
+    rig.set_previews(true);
+    rig.view(|view| view.filters.every_char = true);
+    rig.sample("AB");
+    assert!(rig.panel.borrow().results().is_empty(), "both lack the B: {:?}", rig.panel.borrow().results());
+    rig.view(|view| view.rtl = true);
+    rig.load();
+    assert_eq!(rig.panel.borrow().results(), ["Arabic One"]);
+    assert_eq!(rig.panel.borrow().unchecked(), 0, "there is nothing to check");
+}
+
+/// A font of the system that only shares its name with one of the index can have other characters, so the index's font
+/// says nothing about it.
+#[test]
+fn a_system_font_is_not_marked_by_what_the_font_of_its_name_online_lacks() {
+    let service = Arc::new(FakeService::default());
+    let root = root("system-namesake");
+    let system = root.join("usr/share/fonts");
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::create_dir_all(root.join("store")).unwrap();
+    std::fs::write(system.join("Ubuntu-Light.ttf"), epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+    let store = Arc::new(FakeStore::new(root.join("store"), HashMap::new()));
+    let previews = Previews::new(store.clone()).with_fetcher(service.clone()).with_cache(None);
+    let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(index()))).with_previews(previews);
+    let mut rig = show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
+    rig.set_previews(true);
+    rig.sample("AB");
+    let says = |family: &str| rig.cards().iter().any(|name| name.starts_with(family) && name.contains("Missing"));
+    assert!(says("Hack"), "{:?}", rig.cards());
+    assert!(!says("Ubuntu"), "Ubuntu has the B: {:?}", rig.cards());
+
+    // Nor does what was read of the index's font before the system got one of its name.
+    std::fs::write(system.join("Hack-Regular.ttf"), epaint_default_fonts::HACK_REGULAR).unwrap();
+    rig.panel.borrow().catalog.rescan();
+    rig.view(|view| view.filters.every_char = true);
+    rig.load();
+    assert_eq!(rig.panel.borrow().results(), ["Hack", "Ubuntu"]);
+}
+
+/// The panel over `index` with previews from `service` and the system's fonts folder under the returned root, which
+/// holds no font yet.
+fn system_rig(name: &str, service: &Arc<FakeService>, index: Index) -> (Rig, PathBuf) {
+    let root = root(name);
+    let system = root.join("usr/share/fonts");
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::create_dir_all(root.join("store")).unwrap();
+    let store = Arc::new(FakeStore::new(root.join("store"), HashMap::new()));
+    let previews = Previews::new(store.clone()).with_fetcher(service.clone()).with_cache(None);
+    let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(index))).with_previews(previews);
+    (show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs))), system)
+}
+
+/// A font installed or removed leaves what the previews showed of the other families as it was: the families already
+/// found to lack a character stay out of the list.
+#[test]
+fn a_font_installed_later_does_not_bring_back_the_families_found_to_lack_a_character() {
+    let service = Arc::new(FakeService::default());
+    // The previews of families 20 and up are refused, so they can't be checked and stay; the ones before them lack the B.
+    *service.refused.lock().unwrap() = (20..=60).collect();
+    let (mut rig, system) = system_rig("install-keeps-lacking", &service, latin_index());
+    rig.set_previews(true);
+    rig.view(|view| view.filters.every_char = true);
+    rig.sample("AB");
+    assert_eq!(rig.panel.borrow().results().len(), 41, "the 19 that lack the B left");
+
+    // The next pass after another font appears still leaves them out.
+    std::fs::write(system.join("Ubuntu-Light.ttf"), epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+    rig.panel.borrow().catalog.rescan();
+    rig.fx.frame(Vec::new());
+    assert_eq!(rig.panel.borrow().results().len(), 41, "they don't come back until they are looked at again");
+    rig.load();
+    assert_eq!(rig.panel.borrow().results().len(), 41);
+}
+
+/// With right-to-left samples and no text typed, the language filtered by gives its own sentence where it reads right to
+/// left, not the one of its script.
+#[test]
+fn a_right_to_left_language_shows_its_own_sentence_in_place_of_its_scripts() {
+    let file = format!(
+        r#"{{"path":"ofl/naskh/Naskh-Regular.ttf","size":1000,"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":[]}}"#,
+        "0a".repeat(32)
+    );
+    let family = format!(r#"{{"family":"Naskh","categories":["SANS_SERIF"],"languages":[0],"scripts":["Arab"],"license":"OFL","files":[{file}]}}"#);
+    let json = format!(
+        r#"{{"schema":1,"version":"1.2","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://cdn.jsdelivr.net/gh/google/fonts@45e3d5269e4a17d823f6d84470bc084dc5ae46f6/",
+        "languages":[{{"id":"ur_Arab","name":"Urdu","script":"Arab","population":1}}],
+        "scripts":[{{"id":"Arab","name":"Arabic"}}],
+        "families":[{family}]}}"#
+    );
+    let service = Arc::new(FakeService::default());
+    let mut rig = service_rig("rtl-language-sample", &service, Index::from_json(json.as_bytes()).unwrap());
+    rig.view(|view| view.rtl = true);
+    let shown = |rig: &Rig| {
+        let panel = rig.panel.borrow();
+        let index = panel.index().unwrap();
+        panel.family_sample(&index, &index.families()[0])
+    };
+    assert_eq!(Some(shown(&rig).as_str()), samples::for_script("Arab"), "no language: the script's sentence");
+    rig.panel.borrow_mut().query.language = Some(0);
+    let urdu = samples::for_language("ur_Arab").unwrap();
+    assert_eq!(shown(&rig), urdu);
+    assert_ne!(Some(urdu), samples::for_script("Arab"), "the language has a sentence of its own");
+    rig.view(|view| view.sample = "AB".to_owned());
+    assert_eq!(Some(shown(&rig).as_str()), samples::for_script("Arab"), "typed text keeps its present path: the language isn't read");
+}
+
+/// A family installed only on the system draws from the system's font, so its sheet asks the preview service for no
+/// subset of the index's files.
+#[test]
+fn the_details_of_a_family_installed_only_on_the_system_ask_for_no_previews() {
+    let file = |n: &str| {
+        format!(
+            r#"{{"path":"ofl/ubuntu/Ubuntu-{n}.ttf","size":1000,"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":[]}}"#,
+            n.repeat(32)
+        )
+    };
+    let family = format!(
+        r#"{{"family":"Ubuntu","categories":["SANS_SERIF"],"languages":[0],"scripts":["Latn"],"license":"OFL","files":[{},{}]}}"#,
+        file("0a"),
+        file("0b")
+    );
+    let service = Arc::new(FakeService::default());
+    let (mut rig, system) = system_rig("system-only-details", &service, service_index(&family));
+    std::fs::write(system.join("Ubuntu-Light.ttf"), epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+    rig.panel.borrow().catalog.rescan();
+    rig.set_previews(true);
+    rig.sample("AB");
+    service.urls();
+    rig.open("Ubuntu");
+    rig.load();
+    assert_eq!(service.urls(), Vec::<String>::new(), "nothing of the sheet is drawn from the service");
+}
+
+/// The library's filters narrow the catalogue by what the index says of its families, counted as the library counts.
+#[test]
+fn the_library_s_filters_narrow_the_catalogue() {
+    let mut rig = setup("shared-filters");
+    let results = |rig: &Rig| rig.panel.borrow().results();
+    rig.view(|view| view.filters.categories = vec!["mono".to_owned()]);
+    assert_eq!(results(&rig), ["Hack"]);
+    assert_eq!(rig.panel.borrow().counts.category(craft_font_library::Category::Sans), 2, "a category counts what choosing it would show");
+    rig.view(|view| {
+        view.filters.categories.clear();
+        view.filters.language = "Hani".to_owned();
+    });
+    assert_eq!(results(&rig), ["Noto Sans JP"], "Japanese writes with Han characters");
+    rig.view(|view| {
+        view.filters.language.clear();
+        view.filters.looks = vec![LookRange { measure: Measure::Weight, from: 8, to: 8 }];
+    });
+    assert!(results(&rig).is_empty(), "every file is a Regular: {:?}", results(&rig));
+    // A range the index has no figures for would hide every font, so it stays the library's own.
+    rig.view(|view| view.filters.looks = vec![LookRange { measure: Measure::XHeight, from: 1, to: 1 }]);
+    assert_eq!(results(&rig).len(), 4);
 }
 
 /// A host reads each source's families and sets the Source and Show filters, which the panel's controls show.
@@ -848,42 +1114,15 @@ fn a_host_sets_the_source_and_show_filters() {
     rig.panel.borrow_mut().set_source(Some("notofonts"));
     rig.fx.settle();
     assert!(rig.panel.borrow().results().is_empty());
-    rig.click("Clear filters");
+    rig.click("Clear Filters");
     assert_eq!((rig.panel.borrow().source(), rig.panel.borrow().show_filter()), (None, ShowFilter::All));
     assert_eq!(rig.panel.borrow().results().len(), 4);
     assert_eq!(rig.panel.borrow().source_counts(), counts, "the counts don't follow the filters");
 }
 
-/// Default catalogue filters and sample lookup recognize both canonical `he` and legacy `iw` tags.
+/// The sample lookup recognizes both canonical `he` and legacy `iw` tags.
 #[test]
-fn default_filters_and_samples_support_hebrew_and_legacy_iw() {
-    let file = |path: &str| {
-        format!(r#"{{"path":"{path}","size":1000,"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":[]}}"#, "0a".repeat(32))
-    };
-    let json = format!(
-        r#"{{"schema":1,"version":"1.0","source":"google/fonts","commit":"45e3d5269e4a17d823f6d84470bc084dc5ae46f6","base_url":"https://cdn.jsdelivr.net/gh/google/fonts@45e3d5269e4a17d823f6d84470bc084dc5ae46f6/","fallback_base_url":"https://raw.githubusercontent.com/google/fonts/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/",
-        "languages":[
-          {{"id":"en_Latn","name":"English","autonym":"English","script":"Latn","population":1000,"historical":false}},
-          {{"id":"he_Hebr","name":"Hebrew","autonym":"עברית","script":"Hebr","population":100,"historical":false}}],
-        "scripts":[{{"id":"Hebr","name":"Hebrew"}},{{"id":"Latn","name":"Latin"}}],
-        "families":[
-          {{"family":"Noto Sans Hebrew","designer":"","categories":["SANS_SERIF"],"languages":[1],"scripts":["Hebr"],"license":"OFL","license_path":null,"files":[{}]}},
-          {{"family":"Ubuntu","designer":"","categories":["SANS_SERIF"],"languages":[0],"scripts":["Latn"],"license":"UFL","license_path":null,"files":[{}]}}]}}"#,
-        file("ofl/notosanshebrew/NotoSansHebrew[wdth,wght].ttf"),
-        file(UBUNTU),
-    );
-    let idx = Index::from_json(json.as_bytes()).unwrap();
-    let root = root("default-filters-hebrew");
-    let store = Arc::new(FakeStore::new(root.join("store"), HashMap::new()));
-    let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(idx)));
-    let mut rig = show(panel, store, host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
-
-    for tag in ["he", "he-IL", "HE_IL", "iw", "iw-IL"] {
-        rig.panel.borrow_mut().use_default_filters(tag);
-        rig.fx.settle();
-        assert_eq!(rig.panel.borrow().results(), ["Noto Sans Hebrew"], "tag {tag:?} should select Hebrew families");
-    }
-
+fn samples_support_hebrew_and_legacy_iw() {
     let expected = Some("דג סקרן שט בים מאוכזב ולפתע מצא חברה");
     assert_eq!(samples::for_language("he_Hebr"), expected);
     assert_eq!(samples::for_language("iw_Hebr"), expected);

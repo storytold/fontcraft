@@ -3,10 +3,12 @@
 //! hash of the web font's sha256 and name, and that file is registered in its place. The ledger
 //! names the web font, its sha256 and the artifact made for the plain font, so the identity checks
 //! read the user's file, and the plain font goes when no ledger entry's artifact names it any more.
+//! A web font short of names gets them in its plain font ([`plain_copy`]), the same ones each time
+//! it is written.
 
 use std::path::{Path, PathBuf};
 
-use craft_font_library::{WebFont, plain_extension, unpack};
+use craft_font_library::{WebFont, plain_copy, plain_extension, read_font_file};
 
 use crate::backend::{FileJob, OsError};
 use crate::journal::sha256_bytes;
@@ -18,14 +20,19 @@ pub const FOLDER: &str = "unpacked";
 /// The job the backend gets for `job`: the same job for a plain font; for a web font, one that
 /// names the plain font it holds, written into `dir` (the activation folder) now.
 pub(crate) fn os_job(dir: &Path, job: &FileJob) -> Result<FileJob, OsError> {
-    if WebFont::of_file(&job.path).is_none() {
-        return Ok(job.clone());
+    // A file that is not a regular one (a pipe named like a font) is refused, not passed on. One
+    // that can't be opened goes on as a plain font: the system reports it when it registers it.
+    match WebFont::of_regular_file(&job.path) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(job.clone()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(OsError::Failed(format!("the file can't be read: {e}"))),
+        Err(_) => return Ok(job.clone()),
     }
-    let data = std::fs::read(&job.path).map_err(|e| OsError::Failed(format!("the file can't be read: {e}")))?;
+    let data = read_font_file(&job.path).map_err(|e| OsError::Failed(format!("the file can't be read: {e}")))?;
     if sha256_bytes(&data) != job.sha256 {
         return Err(OsError::Failed("the file changed while it was being activated".into()));
     }
-    let font = unpack(data).map_err(|e| OsError::Damaged(e.to_string()))?;
+    let font = plain_copy(data, &job.path).map_err(|e| OsError::Damaged(e.to_string()))?;
     let stem = job.path.file_stem().map_or_else(|| "font".into(), |s| s.to_string_lossy());
     // Names that differ only in case get different folders: on a disk that ignores case they would
     // be one file in one folder, which discarding the old name would delete.

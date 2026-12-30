@@ -7,9 +7,13 @@ use craft::behavior::Sense;
 use craft::egui::{Color32, Vec2};
 use craft::ui::contract::{Common, Component, Cx, DisabledLook, MeasureCx, PaintUi, Props as _, Role};
 use craft::ui::fonts::FontRef;
+use craft::ui::primitives::PaintShape;
 use craft::ui::runtime::env::Label;
-use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx};
+use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, UiTokens};
+use craft_font_library::Coverage;
 
+use crate::library::faces::{Missing, Sample as LibrarySample, paint_line};
+use crate::prefs::SampleAlign;
 use crate::remote::faces::{self, Owner, Sample, Shown};
 use crate::remote::subsets::SubsetFont;
 use craft::font_manager::Catalog;
@@ -91,7 +95,8 @@ impl HeldFace {
 
 /// A sample of `text` in `face`, `points` high. Until the face is ready (while it loads, and for good when it is not
 /// available) the sample shows nothing and keeps its band. `points` is the user's sample size (data, as
-/// `DocRun::size`), not a UI size. The label names the sample for a screen reader (the family and the sample text).
+/// `DocRun::size`), not a UI size. [`FontSample::drawn`] places it, turns its colours round and marks what the font
+/// lacks, as the library's samples are. The label names the sample for a screen reader (the family and the sample text).
 ///
 /// The sample is as high as its band ([`FontSample::band`], else [`LINE_EM`] of `points`) whatever its face, and sits
 /// on the band's baseline, smaller than `points` only where its ink would leave the band (`faces::sample_line`): every
@@ -117,12 +122,43 @@ pub(crate) struct FontSample<'a> {
     /// draws every named instance and every axis value.
     #[prop]
     coords: &'a [([u8; 4], f32)],
+    look: SampleLook,
+    /// Whether the sample takes the width it is offered, as a row's does, so it can sit anywhere across it.
+    fills: bool,
+}
+
+/// How the library's view has samples drawn, and what the sample's font has.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SampleLook {
+    /// The characters the font has: each other one of the text is marked as `missing` says. `None` while that isn't
+    /// known, and for a font's own sample.
+    pub(crate) covers: Option<Arc<Coverage>>,
+    pub(crate) missing: Missing,
+    /// Light on dark, or dark on light in a dark theme.
+    pub(crate) inverted: bool,
+    pub(crate) align: SampleAlign,
 }
 
 impl<'a> FontSample<'a> {
     /// A sample of `text` in `face` at `points`, named `label`.
     pub(crate) fn new(label: impl Into<Label>, text: impl Into<Cow<'a, str>>, face: SampleFace<'a>, points: f32) -> Self {
-        FontSample { common: Common::new(), text: text.into(), face, points, on_white: false, band: None, coords: &[] }.label(label)
+        FontSample {
+            common: Common::new(),
+            text: text.into(),
+            face,
+            points,
+            on_white: false,
+            band: None,
+            coords: &[],
+            look: SampleLook::default(),
+            fills: false,
+        }
+        .label(label)
+    }
+
+    /// A row's sample, across the width offered and drawn as `look` says.
+    pub(crate) fn drawn(self, look: SampleLook) -> Self {
+        FontSample { look, fills: true, ..self }
     }
 }
 
@@ -145,20 +181,37 @@ impl Component for FontSample<'_> {
 
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
         let band = self.band.unwrap_or(self.points * LINE_EM);
-        let Some(font) = self.face.ready(cx) else {
+        let Some(font) = self.face.ready(cx).filter(|_| !(self.fills && cx.room.is_some())) else {
             return Vec2::new(cx.room.unwrap_or(0.0), band);
         };
         let ink = DataColor::new(Color32::PLACEHOLDER);
         let sample = Sample::new(&self.text, &font, self.points, ink).at(self.coords);
         let line = faces::sample_line(|doc| cx.layout_doc(doc), sample, band, cx.room);
-        Vec2::new(line.layout.size().x, band)
+        Vec2::new(line.size().x, band)
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let painter = ui.content_painter(cx);
-        let ink = faces::sample_ink(&painter, cx.rect, self.on_white, cx.style.ink.egui());
+        let SampleLook { covers, missing, inverted, align } = &self.look;
+        let ink = if *inverted {
+            let style = painter.style_cx();
+            let colors = &style.tokens.color;
+            let band = PaintShape::Rect(cx.rect, UiTokens::corner(style.tokens.shape.radius.sm));
+            painter.with_draw(|draw| draw.fill(&band, style.color(colors.surface.inverse)));
+            DataColor::new(style.color(colors.text.on_inverse).egui())
+        } else {
+            faces::sample_ink(&painter, cx.rect, self.on_white, cx.style.ink.egui())
+        };
         if let Some(font) = self.face.ready(cx) {
-            faces::paint_sample(&painter, cx.content_rect, Sample::new(&self.text, &font, self.points, ink).at(self.coords));
+            // The library's own painter, so a sample looks the same on both sides, its missing characters too.
+            let sample = LibrarySample {
+                covers: covers.as_deref(),
+                missing: *missing,
+                inverted: *inverted,
+                coords: self.coords,
+                ..LibrarySample::new(&self.text, &font, self.points, ink)
+            };
+            paint_line(&painter, cx.content_rect, sample, *align);
         }
     }
 

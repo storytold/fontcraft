@@ -1,13 +1,13 @@
 //! The fixtures are the Hack and Ubuntu faces egui ships (`epaint_default_fonts`: Hack under the
-//! MIT and Bitstream Vera licences, Ubuntu under the Ubuntu Font Licence), and variants of Hack
-//! edited in the test.
+//! MIT and Bitstream Vera licences, Ubuntu under the Ubuntu Font Licence), variants of them
+//! edited in the test, and the app's own variable test font.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use craft::font_catalog::{Catalog, Os};
-use craft_font_library::{FileEntry, read_file};
+use craft_font_library::{FaceFlags, FileEntry, read_file};
 use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
 use super::*;
@@ -176,6 +176,137 @@ fn our_registered_files_are_never_installed_conflicts() {
             assert_eq!(conflict.question(), Some(Answer::KeepActive));
         }
         other => panic!("{other:?}"),
+    }
+    for name in ["Hack", "Hack-Regular"] {
+        let found = classify([&file_named(&mine, name, "Regular")], &mut index, &ledger, Some(&tmp.0.join("links")));
+        assert_eq!(found, Conflicts::default(), "nor for a font whose file is called {name}");
+    }
+}
+
+/// `entry`, of one face with the style `style`, as a web font without names in a file called `family`.
+fn file_named(entry: &FileEntry, family: &str, style: &str) -> FileEntry {
+    let mut entry = entry.clone();
+    let face = &mut entry.faces[0];
+    (face.family, face.style, face.postscript_name) = (family.to_owned(), style.to_owned(), None);
+    face.flags = face.flags.with(FaceFlags::FILE_NAMED, true);
+    entry
+}
+
+/// Ubuntu Light without its typographic names: its only family is Ubuntu Light.
+fn legacy_only(font: &[u8]) -> Vec<u8> {
+    edit(font, b"name", |name| {
+        let records = usize::from(u16::from_be_bytes([name[2], name[3]]));
+        for id in (0..records).map(|i| 6 + 12 * i + 6) {
+            if [[0, 16], [0, 17]].contains(&[name[id], name[id + 1]]) {
+                name[id] = 1;
+            }
+        }
+    })
+}
+
+/// Hack called Häck, in one character for the ä.
+fn accented(font: &[u8]) -> Vec<u8> {
+    edit(font, b"name", |name| {
+        let hack: Vec<u8> = "Hack".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for at in 0..name.len() - hack.len() {
+            if name[at..].starts_with(&hack) {
+                name[at + 3] = 0xE4;
+            }
+        }
+    })
+}
+
+/// The system ships one font. Ubuntu Light has the family Ubuntu, and Ubuntu Light for older
+/// programs; Hack has the full name Hack Regular; the variable font has an instance called Bold.
+#[test]
+fn a_font_named_after_its_file_asks_before_it_takes_a_name_of_an_installed_font() {
+    let tmp = TempDir::new();
+    let ubuntu = tmp.write("system/Ubuntu-Light.ttf", UBUNTU_LIGHT);
+    let ubuntu_legacy = tmp.write("system/Ubuntu-Legacy.ttf", &legacy_only(UBUNTU_LIGHT));
+    let hack = tmp.write("system/Hack-Regular.ttf", HACK_REGULAR);
+    let accented = tmp.write("system/Accented.ttf", &accented(HACK_REGULAR));
+    let slider = tmp.write("system/Slider.ttf", include_bytes!("../../../../apps/fontcraft/src/library/testdata/SliderTest-Variable.ttf"));
+    let web = entry(&tmp.write("library/web.ttf", &edited(HACK_REGULAR)));
+    // The installed font, the web font's file name and style, then the question: the name it is
+    // about, and how many installed files and which kind of font.
+    type Case<'a> = (Os, &'a Path, &'a str, &'a str, Option<(&'a str, usize, Option<&'a str>)>);
+    let cases: [Case<'_>; 23] = [
+        (Os::Unix, &ubuntu, "UBUNTU", "Regular", Some(("UBUNTU", 1, None))),
+        (Os::Unix, &ubuntu, "ubuntulight", "Regular", Some(("ubuntulight", 1, None))),
+        (Os::MacOs, &ubuntu, "ubuntulight", "Regular", Some(("ubuntulight", 1, None))),
+        (Os::Unix, &ubuntu, "ubuntu_light", "Regular", Some(("ubuntu_light", 1, None))),
+        (Os::Windows, &ubuntu, "ubuntu light", "Regular", Some(("ubuntu light", 1, None))),
+        (Os::Unix, &ubuntu, "Ubuntu Two", "Regular", None),
+        (Os::Windows, &ubuntu, "Hack", "Regular", None),
+        // Only the full name made from the file's name and the style is taken.
+        (Os::MacOs, &ubuntu_legacy, "Ubuntu", "Light", Some(("Ubuntu Light", 1, None))),
+        (Os::MacOs, &ubuntu_legacy, "Ubuntu", "Regular", None),
+        // An installed full name, and a PostScript name.
+        (Os::Windows, &hack, "Hack Regular", "Regular", Some(("Hack Regular", 1, None))),
+        (Os::MacOs, &hack, "hack-regular", "Regular", Some(("hack-regular", 1, None))),
+        (Os::Unix, &hack, "hack-regular", "Regular", Some(("hack-regular", 1, None))),
+        (Os::Windows, &hack, "hack_regular", "Regular", Some(("hack_regular", 1, None))),
+        (Os::MacOs, &hack, "Hack-Bold", "Regular", None),
+        // The names of a variable font's instance.
+        (Os::MacOs, &slider, "Slider Test Bold", "Regular", Some(("Slider Test Bold", 1, None))),
+        (Os::Windows, &slider, "SliderTest-Bold", "Regular", Some(("SliderTest-Bold", 1, None))),
+        (Os::MacOs, &slider, "Slider Test Italic", "Regular", None),
+        // The ä as a letter and an accent.
+        (Os::MacOs, &accented, "ha\u{308}ck", "Regular", Some(("ha\u{308}ck", 1, None))),
+        (Os::MacOs, &accented, "hack", "Regular", None),
+        (Os::Unix, &ubuntu, "Sans-Serif", "Regular", Some(("Sans-Serif", 0, Some("sans-serif")))),
+        (Os::Unix, &ubuntu, "Sans-Serif", "Light", Some(("Sans-Serif", 0, Some("sans-serif")))),
+        (Os::Unix, &ubuntu, "sans serif", "Regular", None),
+        (Os::MacOs, &ubuntu, "sans-serif", "Regular", None),
+    ];
+    for (os, installed, family, style, expected) in cases {
+        let what = format!("{family} {style} on {os:?}");
+        let mut index = index(Places { os, shipped: vec![tmp.0.join("system")], store: None }, vec![installed.to_path_buf()]);
+        let mine = file_named(&web, family, style);
+        let mut ledger = Ledger::default();
+        let found = classify([&mine], &mut index, &ledger, None);
+        let Some(expected) = expected else {
+            assert_eq!(found, Conflicts::default(), "{what}");
+            continue;
+        };
+        let [Finding { name, conflict: conflict @ Conflict::WithInstalled { others, generic, .. }, .. }] = found.faces.as_slice() else {
+            panic!("{what}: {found:?}")
+        };
+        assert_eq!((name.as_str(), others.len(), generic.as_deref()), expected, "{what}");
+        assert_eq!(conflict.question(), Some(Answer::Skip), "{what}");
+
+        ledger.choices.extend(others.iter().filter_map(|other| choice(mine.faces[0].id, other)));
+        ledger.choices.extend(generic.as_deref().map(|name| generic_choice(mine.faces[0].id, name)));
+        let found = classify([&mine], &mut index, &ledger, None);
+        assert_eq!(found.faces[0].conflict.question(), None, "{what}: the choice is remembered");
+
+        let mut named = mine;
+        named.faces[0].flags = web.faces[0].flags;
+        let found = classify([&named], &mut index, &Ledger::default(), None);
+        assert_eq!(found, Conflicts::default(), "{what}: a family name the font has isn't compared");
+    }
+}
+
+/// A variable web font's instance is called as a font the system ships is: after the file, or by a
+/// PostScript name of its own, which the plain copy keeps.
+#[test]
+fn a_variable_font_named_after_its_file_is_blocked_only_by_a_postscript_name_of_its_own() {
+    let tmp = TempDir::new();
+    let shipped = tmp.write("system/Hack-Regular.ttf", &edited(HACK_REGULAR));
+    let font = file_named(&entry(&tmp.write("library/Hack.ttf", HACK_REGULAR)), "Hack", "Regular");
+    let mut index = index(Places { shipped: vec![tmp.0.join("system")], ..unix() }, vec![shipped]);
+    for from_file in [true, false] {
+        let mut mine = font.clone();
+        let mut instance = mine.faces[0].clone();
+        (instance.id, instance.postscript_name) = (FaceId(1), Some("Hack-Regular".to_owned()));
+        instance.flags = instance.flags.with(FaceFlags::INSTANCE, true).with(FaceFlags::FILE_POSTSCRIPT, from_file);
+        mine.faces.push(instance);
+        let found = classify([&mine], &mut index, &Ledger::default(), None);
+        match conflicts(&found).as_slice() {
+            [Conflict::WithInstalled { .. }] => assert!(from_file, "{found:?}"),
+            [Conflict::WithInstalled { .. }, Conflict::OsShipped(_)] => assert!(!from_file, "{found:?}"),
+            _ => panic!("{found:?}"),
+        }
     }
 }
 
