@@ -1,4 +1,4 @@
-//! The sidebar: one tree of the library's views, the user's collections, smart filters and tags,
+//! The sidebar: one tree of the library's views, the user's collections, tags and smart filters,
 //! the library folders with the folders below them, and the online collections of the catalogue
 //! the Fonts panel shows.
 
@@ -13,7 +13,7 @@ use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
 use craft::keymap::Mods;
 use craft::theme::variant::Tone;
-use craft::theme::{ColorTokens, Mix as _, Opacity, Rgba, Srgba, non_text_contrast_min, over};
+use craft::theme::{ColorTokens, Mix as _, Opacity, Rgba, Srgba, contrast_ratio, non_text_contrast_min, over};
 
 use craft::ui::contract::{
     Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropAt, DropKind, DropPlace, Edit as _, EditResponse, LeadSource, MeasureCx,
@@ -30,7 +30,7 @@ use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::pointer::{self, PressState};
-use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::{ComponentStyle, DataColor, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::{ActivationState, FaceState};
 use craft_font_library::{Counts, FaceId, MarkId, View};
 
@@ -44,8 +44,8 @@ use crate::words::LibraryWords;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Head {
     Collections,
-    SmartFilters,
     Tags,
+    SmartFilters,
     Folders,
     Online,
 }
@@ -120,7 +120,7 @@ type Activity = HashMap<View, (u32, u32, u32)>;
 impl SidebarState {
     pub fn new() -> Self {
         let mut open = OpenSet::new();
-        for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
+        for head in [Head::Collections, Head::Tags, Head::SmartFilters, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
         SidebarState { open, activity: None, sections: None, picked: None, row_shown: None, clicks: 0 }
@@ -146,7 +146,7 @@ impl SidebarState {
     }
 }
 
-/// The sections Settings › Font List can hide: Collections, Smart Filters and Tags. A hidden
+/// The sections Settings › Font List can hide: Collections, Tags and Smart Filters. A hidden
 /// section keeps what is in it; fonts are still added to collections and tags from their menus.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sections {
@@ -498,7 +498,8 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         rows.push(Entry { key: Row::Hint(section), label: Label::Empty, depth: 1, group: false, count: None, total: None, unavailable: false });
     };
 
-    // Collections, smart filters and tags each show unless Settings › Font List hides them.
+    // Collections, tags and smart filters each show unless Settings › Font List hides them. The
+    // two whose rows have a colour come first, together.
     let sections = Sections::of(library);
     let data = library.marks().data();
     if sections.collections {
@@ -510,15 +511,6 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
             hint(&mut rows, Head::Collections);
         }
     }
-    if sections.smart_filters {
-        head(&mut rows, Head::SmartFilters, &words.smart_filters, true);
-        for f in &data.smart_filters {
-            rows.push(view(View::SmartFilter(f.id), Label::from(f.name.clone()), 1));
-        }
-        if data.smart_filters.is_empty() {
-            hint(&mut rows, Head::SmartFilters);
-        }
-    }
     if sections.tags {
         head(&mut rows, Head::Tags, &words.tags, true);
         for t in &data.tags {
@@ -526,6 +518,15 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         }
         if data.tags.is_empty() {
             hint(&mut rows, Head::Tags);
+        }
+    }
+    if sections.smart_filters {
+        head(&mut rows, Head::SmartFilters, &words.smart_filters, true);
+        for f in &data.smart_filters {
+            rows.push(view(View::SmartFilter(f.id), Label::from(f.name.clone()), 1));
+        }
+        if data.smart_filters.is_empty() {
+            hint(&mut rows, Head::SmartFilters);
         }
     }
 
@@ -653,13 +654,21 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 let mut row = ListRow::new(entry.label.clone()).depth(entry.depth);
                 // The dot leads the label, after the indent and the disclosure arrow.
                 if let (Some(view), Some(dot)) = (key.view(), shown_rows.dot(item.at)) {
-                    // A collection's or a tag's dot is drawn in its colour, which the row shows no other way.
+                    // A collection's or a tag's dot is drawn in its colour, and so is the stripe at the row's start,
+                    // which shows the colour in full whatever the dot's state.
                     let inks = if *key == shown_row { &selected_inks } else { &inks };
                     let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark));
                     let swatch = colour.and_then(|colour| marks_ui::swatch(&inks.colours, colour));
                     let installed = swatch.and_then(|(at, _)| inks.installed.get(at)).copied().unwrap_or(inks.installed_plain);
+                    let faint = swatch.and_then(|(at, _)| inks.faint.get(at)).copied().unwrap_or(inks.faint_plain);
+                    if let Some((_, colour)) = swatch {
+                        row = row.stripe(DataColor::new(colour.egui()), StrokeWidth::Heavy);
+                        if is_empty(dot) {
+                            row = row.ink(RowInk::Muted);
+                        }
+                    }
                     let colour = swatch.map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])));
-                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, installed);
+                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, DotFills { installed, faint });
                     let (view, pressed) = (view.clone(), &pressed);
                     row = row.lead_column(LeadColumn::new(Label::Empty).field(dot, move |out| {
                         if let Some(&on) = out.value() {
@@ -829,24 +838,31 @@ pub(super) fn dot_value((on, total, installed): (u32, u32, u32)) -> Mixed<bool> 
     }
 }
 
+/// Whether a row has no font to turn on and none installed on the system, from its [`count_view`].
+fn is_empty((_, total, installed): (u32, u32, u32)) -> bool {
+    total == 0 && installed == 0
+}
+
 /// The dot of a group row whose fonts are `on` out of the `total` activation can change, with
 /// `installed` more installed on the system, named for the row's `label`: off while none is on,
 /// mixed while some are, on while all are, and installed while the row holds installed fonts
 /// alone. It is off limits while the row has nothing to activate or activation is `refused`, and
 /// its tooltip says what a click does, why activation is refused, or that the fonts are installed.
-/// `installed_ink` is what the installed dot is filled with.
+/// `fills` are what the installed dot and the part of a dot that isn't on are filled with; the dot
+/// of a row with no font at all stays an empty ring.
 fn activation_dot(
     (on, total, installed): (u32, u32, u32),
     label: &str,
     words: &LibraryWords,
     refused: Option<&Label>,
     colour: Option<(StyleColor, String)>,
-    installed_ink: StyleColor,
+    fills: DotFills,
 ) -> ActivationDot {
     let only_installed = total == 0 && installed > 0;
     let value = dot_value((on, total, installed));
     let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
-    dot.installed = only_installed.then_some(installed_ink);
+    dot.installed = only_installed.then_some(fills.installed);
+    dot.faint = (!is_empty((on, total, installed))).then_some(fills.faint);
     let tip = match refused {
         _ if only_installed => Some(words.installed_always.clone()),
         Some(why) => Some(why.clone()),
@@ -890,17 +906,54 @@ pub struct ActivationDotStyle {
     surface: StyleColor,
 }
 
-/// The dot's radius as a share of its side, as the icon set draws its circles.
-const DOT_SHARE: f32 = 0.42;
+/// The dot's radius as a share of its side: it fills its field.
+const DOT_SHARE: f32 = 0.5;
 
 /// How far the installed dot's colour leans from the on colour toward the row's fill, as far as it still reads on it.
 const INSTALLED_TONE: f32 = 0.55;
+
+/// How much of the dot's colour is in the fill of the part that isn't on; the rest is the row's fill.
+const FAINT_SHARE: f32 = 0.3;
+
+/// The least contrast between the dot's colour and its faint fill, as a share of the contrast a control needs on its
+/// ground: a dot that is half on stays clearly unlike one that is off.
+const FAINT_CONTRAST: f64 = 2.0 / 3.0;
 
 /// The fills of a sidebar row at rest, under the pointer and pressed, as the list paints them over the sidebar.
 fn row_fills(colors: &ColorTokens, selected: bool) -> [Rgba; 3] {
     let state = &colors.state;
     let fills = if selected { [state.selected, state.selected_hover, state.selected_hover] } else { [Rgba::TRANSPARENT, state.hover, state.pressed] };
     fills.map(|fill| over(fill, colors.surface.chrome))
+}
+
+/// The faint fill of a dot: a share of the dot's own colour over the row's fill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Faint {
+    /// The share of the colour while some fonts are on.
+    on: f32,
+    /// The share of it while none is.
+    off: f32,
+    /// The row's fill at rest.
+    ground: StyleColor,
+}
+
+/// The share of `colour` in the faint fill on the row's fill `ground`: [`FAINT_SHARE`], or less where `colour` is so
+/// close to the row's fill that it wouldn't stand out from more.
+fn faint_share(cx: &StyleCx<'_>, colour: StyleColor, ground: Rgba, least: f64) -> f32 {
+    const STEPS: u8 = 6;
+    let solid = over(Rgba::from(colour.egui()), ground);
+    let filled = |share: f32| Rgba::from(cx.color(solid).mix(cx.color(ground), 1.0 - share).egui());
+    let stands_out = |share: f32| contrast_ratio(solid, filled(share)) >= least * FAINT_CONTRAST;
+    (1..=STEPS).rev().map(|step| FAINT_SHARE * f32::from(step) / f32::from(STEPS)).find(|&share| stands_out(share)).unwrap_or(0.0)
+}
+
+/// The fills of a dot besides its own colour.
+#[derive(Clone, Copy, Debug)]
+struct DotFills {
+    /// The dark tone of the dot whose fonts are all installed on the system.
+    installed: StyleColor,
+    /// The fill of the part that isn't on.
+    faint: Faint,
 }
 
 /// The colours the dots of the selected row, or of the other rows, are painted in, each as it reads on the row's fills.
@@ -911,6 +964,10 @@ struct RowInks {
     installed: Vec<StyleColor>,
     /// The installed dot's of a row without a colour.
     installed_plain: StyleColor,
+    /// The faint fill of a dot in each of the colours.
+    faint: Vec<Faint>,
+    /// The faint fill of a dot without a colour.
+    faint_plain: Faint,
 }
 
 impl RowInks {
@@ -924,7 +981,18 @@ impl RowInks {
                 cx.color(marks_ui::readable(Rgba::from(toned.egui()), &fills, least))
             };
             let tones = colours.iter().map(|&(_, on)| installed(on)).collect();
-            RowInks { installed: tones, installed_plain: installed(cx.tone(Tone::Good)), colours }
+            let faint = |on: StyleColor, off: StyleColor| Faint {
+                on: faint_share(cx, on, fills[0], least),
+                off: faint_share(cx, off, fills[0], least),
+                ground: cx.color(fills[0]),
+            };
+            RowInks {
+                installed: tones,
+                installed_plain: installed(cx.tone(Tone::Good)),
+                faint: colours.iter().map(|&(_, colour)| faint(colour, colour)).collect(),
+                faint_plain: faint(cx.tone(Tone::Good), cx.color(cx.tokens.color.text.muted)),
+                colours,
+            }
         })
     }
 }
@@ -948,10 +1016,10 @@ fn ring_radius(outer: f32, width: f32) -> f32 {
     (outer - width).max(0.0)
 }
 
-/// A group row's activation switch, drawn as a dot: an empty ring while off, a ring with its
-/// start half filled while mixed, a filled dot while on, and a filled dot in a dark tone while its
-/// fonts are all installed on the system, which activation can't change. A click turns it off
-/// while on, else on.
+/// A group row's activation switch, drawn as a dot: a ring filled faintly while off, the same with
+/// its start half filled in full while mixed, a filled dot while on, a filled dot in a dark tone
+/// while its fonts are all installed on the system, which activation can't change, and an empty
+/// ring while the row has no font at all. A click turns it off while on, else on.
 #[derive(craft::ui::contract::Component)]
 #[component(unregistered)]
 struct ActivationDot {
@@ -964,11 +1032,13 @@ struct ActivationDot {
     description: Option<String>,
     /// The dot's fill where every font of the row is installed on the system.
     installed: Option<StyleColor>,
+    /// The fill of the part that isn't on; none while the row has no font at all.
+    faint: Option<Faint>,
 }
 
 impl ActivationDot {
     fn new(value: Mixed<bool>) -> Self {
-        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: None }
+        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: None, faint: None }
     }
 
     /// The dot drawn in a collection's `colour`, read with `description`. The colour adds the
@@ -1047,16 +1117,28 @@ impl Component for ActivationDot {
         let outer = style.side * DOT_SHARE;
         let ring = PaintShape::Circle(centre, ring_radius(outer, style.ring));
         let draw = ui.draw();
+        // It ends under the middle of the ring, so no gap shows between them.
+        let within = PaintShape::Circle(centre, ring_radius(outer, style.ring / 2.0));
+        // A disabled dot's colour is already dimmed, so its faint fill is too.
+        let faint = |colour: StyleColor, share: fn(&Faint) -> f32| {
+            if let Some(faint) = &self.faint {
+                draw.fill(&within, colour.mix(faint.ground, 1.0 - share(faint)));
+            }
+        };
         match (self.installed, cx.mixed, cx.value().copied().unwrap_or(false)) {
             // Installed on the system: a filled dot in a dark tone of the on colour.
             (Some(ink), ..) => draw.fill(&PaintShape::Circle(centre, outer), ink),
-            // Some on: the ring with its start half filled.
+            // Some on: the ring with its start half filled, and the other half faintly.
             (None, true, _) => {
+                faint(on, |faint| faint.on);
                 draw.stroke(&ring, StrokeWidth::Medium, on);
                 draw.fill(&PaintShape::Polygon(half_disc(centre, outer, cx.flow.is_rtl())), on);
             }
             (None, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
-            (None, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
+            (None, false, false) => {
+                faint(off, |faint| faint.off);
+                draw.stroke(&ring, StrokeWidth::Medium, off);
+            }
         }
     }
 

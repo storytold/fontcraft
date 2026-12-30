@@ -665,11 +665,10 @@ impl Pages<'_> {
             vec![
                 RowSpec::new("font_list.collections", words.sidebar_show_collections.as_str(), RowKind::Bool(sidebar.show_collections))
                     .keywords("sidebar collections hide"),
+                RowSpec::new("font_list.tags", words.sidebar_show_tags.as_str(), RowKind::Bool(sidebar.show_tags)).keywords("sidebar tags hide"),
                 RowSpec::new("font_list.smart_filters", words.sidebar_show_smart_filters.as_str(), RowKind::Bool(sidebar.show_smart_filters))
-                    .keywords("sidebar smart filters hide"),
-                RowSpec::new("font_list.tags", words.sidebar_show_tags.as_str(), RowKind::Bool(sidebar.show_tags))
                     .help(words.sidebar_sections_help.as_str())
-                    .keywords("sidebar tags hide"),
+                    .keywords("sidebar smart filters hide"),
             ],
         ))
         .group(GroupSpec::new(
