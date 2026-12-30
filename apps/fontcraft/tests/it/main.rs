@@ -171,8 +171,8 @@ fn request(path: &Path) -> Vec<u8> {
     #[cfg(windows)]
     let path: Vec<u8> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).flat_map(u16::to_le_bytes).collect();
     #[cfg(unix)]
-    let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
-    [&[1], &(path.len() as u32).to_le_bytes()[..], &path[..]].concat()
+    let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    [&[1], &(path.len() as u32).to_le_bytes()[..], &path].concat()
 }
 
 #[test]
