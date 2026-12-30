@@ -25,7 +25,7 @@ use craft::ui::shell::{AppShell, Slot, SlotSize, WindowDialogs};
 use crate::fonts::FontsView;
 use crate::language::Language;
 use crate::library::commands::{Commands, LibraryCommand};
-use crate::library::{self, Library};
+use crate::library::{self, Action, Library};
 use crate::look::SuiteLook;
 use crate::menus::Menus;
 use crate::prefs::{self, DataPlace, Prefs};
@@ -266,9 +266,11 @@ impl ShellApp for FontCraft {
             match request {
                 // macOS asks for it from the Dock's menu, and as the user logs out or shuts down.
                 Intake::Quit => self.tray.quit(),
-                // Font files opened with the app while its window is hidden or about to be.
-                _ if !self.tray.shown() => self.tray.show(ctx),
-                _ => {}
+                Intake::Open(paths) => {
+                    self.views.library.ask(Action::OpenFonts(paths));
+                    self.tray.show(ctx);
+                }
+                Intake::Dropped { .. } | Intake::OpenFor { .. } | Intake::Bytes { .. } => {}
             }
         }
     }

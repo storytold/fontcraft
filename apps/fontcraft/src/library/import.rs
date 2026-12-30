@@ -5,7 +5,7 @@
 //! are, or their fonts copied into the import folder, as Settings › Import says. Fonts the
 //! library already has are handled as the settings say, or asked about once for the whole batch.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -29,7 +29,7 @@ use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, Stamp, View, 
 
 use super::marks_ui::{Edit, Mark, Request};
 use super::{Action, Library, Place, trash};
-use crate::prefs::{FolderImport, InLibrary, SamePlace};
+use crate::prefs::{Filters, FolderImport, InLibrary, SamePlace};
 use crate::scrolls;
 use crate::words::LibraryWords;
 
@@ -61,8 +61,24 @@ pub struct State {
     note: Option<Note>,
     /// Imported faces to activate once the library has read them.
     activate: Vec<FaceId>,
+    /// Opened faces to show once the library has read them.
+    show: Vec<FaceId>,
+    /// The library's files with the faces in `show` that were opened, copied or used for them.
+    show_from: Vec<PathBuf>,
+    /// The opened fonts shown last, while the list is as they were shown in.
+    shown: Option<Shown>,
+    /// A look at the folders was asked for, for the opened fonts waiting in `queued`.
+    looking: bool,
     /// When the last import that asked for an activation ended.
     ended: Option<Instant>,
+}
+
+/// Opened fonts the list was set to show, and how.
+struct Shown {
+    faces: Vec<FaceId>,
+    place: Place,
+    selection: Selection<FamilyKey>,
+    filters: Filters,
 }
 
 /// How long an import counts as under way for the fonts it is to activate while the library reads
@@ -96,6 +112,8 @@ struct Batch {
     ignored: usize,
     /// The folder on disk the fonts go into instead of the import folder.
     into: Option<PathBuf>,
+    /// The system asked the app to open them: they are shown once imported.
+    opened: bool,
 }
 
 /// A font file being imported, the subfolder of the target folder it goes in, and the ids of
@@ -132,6 +150,16 @@ impl Clash {
         !self.same_place && self.same_font && import_folder.is_some_and(|folder| self.existing.starts_with(folder))
     }
 
+    /// Whether `answer` puts a new file in the folder.
+    fn adds_file(&self, answer: Answer) -> bool {
+        match answer.other {
+            _ if self.same_place => answer.same == SamePlace::Copy,
+            InLibrary::Duplicate => true,
+            InLibrary::Replace => !self.same_font,
+            InLibrary::Skip | InLibrary::UseExisting => false,
+        }
+    }
+
     /// Whether `existing` is the file the import found there, and was answered about.
     fn unchanged(&self) -> bool {
         self.stamp.zip(Stamp::at(&self.existing)).is_some_and(|(found, now)| trash::unreplaced(found, now))
@@ -145,11 +173,11 @@ struct Plan {
     /// The import folder (the standard folder, else the app's own), the only place Replace may
     /// write in; it differs from `folder` for a drop onto a library folder.
     import_folder: Option<PathBuf>,
-    mark: Option<Mark>,
+    /// What was asked for, to start again with when a folder has to be chosen first.
+    batch: Batch,
     fresh: Vec<Incoming>,
     clashes: Vec<Clash>,
     unreadable: usize,
-    ignored: usize,
 }
 
 impl Plan {
@@ -158,6 +186,23 @@ impl Plan {
     /// whatever folder the fonts are dropped on, nor over a different font of the same name.
     fn can_replace(&self) -> bool {
         self.clashes.iter().any(|clash| clash.replaceable(self.import_folder.as_deref()))
+    }
+
+    /// Whether `answer` puts a new file in the folder.
+    fn adds_files(&self, answer: Answer) -> bool {
+        !self.fresh.is_empty() || self.clashes.iter().any(|clash| clash.adds_file(answer))
+    }
+
+    /// Takes out the files `answer` puts in the folder, as a batch of their own, and leaves the
+    /// fonts the library has. Without any, it is the whole batch, to start again.
+    fn take_new(&mut self, answer: Answer) -> Batch {
+        let (new, known): (Vec<Clash>, Vec<Clash>) = std::mem::take(&mut self.clashes).into_iter().partition(|clash| clash.adds_file(answer));
+        self.clashes = known;
+        if self.clashes.is_empty() {
+            return self.batch.clone();
+        }
+        let incoming = std::mem::take(&mut self.fresh).into_iter().chain(new.into_iter().map(|clash| clash.incoming));
+        Batch { files: incoming.map(|incoming| incoming.src).collect(), ignored: 0, ..self.batch.clone() }
     }
 }
 
@@ -197,6 +242,9 @@ struct Report {
     faces: Vec<FaceId>,
     /// The faces already in the library that the user chose to use, to select.
     select: Vec<FaceId>,
+    /// The library's files the fonts are in now: those opened, copied or used.
+    files: Vec<PathBuf>,
+    opened: bool,
 }
 
 /// The note of the last import.
@@ -228,7 +276,40 @@ pub(super) fn begin(library: &mut Library, words: &LibraryWords, format: &Format
     if let Some(mark) = mark {
         super::marks_ui::keep(library, mark);
     }
-    library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into });
+    library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into, opened: false });
+}
+
+/// Takes in the font files the system asked the app to open, as if dropped on the window, and
+/// shows them.
+pub(super) fn open(library: &mut Library, words: &LibraryWords, format: &Format, paths: Vec<PathBuf>) {
+    let waiting = library.import.queued.len();
+    let files = paths.into_iter().filter(|path| !path.is_dir()).collect();
+    begin(library, words, format, files, None, None);
+    for batch in library.import.queued.range_mut(waiting..) {
+        batch.opened = true;
+    }
+}
+
+/// The next batch to import; the others don't wait for opened fonts that can't go yet.
+fn next_batch(library: &mut Library) -> Option<Batch> {
+    let ready = looked_for_opened(library);
+    let at = library.import.queued.iter().position(|batch| ready || !batch.opened)?;
+    library.import.queued.remove(at)
+}
+
+/// Whether the folders and the installed fonts were read since the waiting fonts were opened, asking
+/// for it first. Without it a font the library has would be copied again as the app starts.
+fn looked_for_opened(library: &mut Library) -> bool {
+    if !library.import.queued.iter().any(|batch| batch.opened) || library.installed_files.is_none() {
+        return false;
+    }
+    if !library.import.looking {
+        let opened = library.import.queued.iter().filter(|batch| batch.opened).flat_map(|batch| batch.files.iter().cloned()).collect();
+        library.list_installed(opened);
+        library.rescan();
+    }
+    library.import.looking = library.service.rescanning();
+    !library.import.looking
 }
 
 /// Once a pass, before the window's other prompts are read: takes the answers to the import's
@@ -244,19 +325,22 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
             _ => library.import.waiting = None,
         }
     }
+    let mut answered = None;
     if let Some(running) = &library.import.running {
         match running.try_recv() {
             Ok(Done::Checked(plan)) => {
                 library.import.running = None;
                 let prefs = library.settings.lock().get().import.clone();
-                let answer = Answer { same: prefs.same_place, other: prefs.in_library };
-                let ask_same = !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
+                // Opening the very file the library reads copies nothing and asks nothing.
+                let same = if plan.batch.opened { SamePlace::UseExisting } else { prefs.same_place };
+                let answer = Answer { same, other: prefs.in_library };
+                let ask_same = !plan.batch.opened && !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
                 let ask_other = !prefs.in_library_silent && plan.clashes.iter().any(|clash| !clash.same_place);
                 if ask_same || ask_other {
                     dialogs.open(ClashDialog::new(&plan, words, format, answer, (ask_same, ask_other)));
                     library.import.asking = Some(plan);
                 } else {
-                    copy(library, host, plan, answer);
+                    answered = Some((plan, answer));
                 }
             }
             Ok(Done::Copied(report)) => {
@@ -272,14 +356,26 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
         && let Some(plan) = library.import.asking.take()
         && let DialogResult::Ok(answer) = result
     {
-        copy(library, host, plan, answer);
+        answered = Some((plan, answer));
+    }
+    if let Some((mut plan, answer)) = answered {
+        // Opened fonts were checked without the import folder: those the library has need none.
+        let no_folder = plan.batch.opened && plan.adds_files(answer) && library.ready_import_folder().is_none();
+        if no_folder {
+            ask_for_folder(library, dialogs, words, cancel, plan.take_new(answer));
+        }
+        if !no_folder || !plan.clashes.is_empty() {
+            copy(library, host, plan, answer);
+        }
     }
     activate_read(library);
+    show_read(library);
     if library.import.idle()
-        && let Some(batch) = library.import.queued.pop_front()
+        && let Some(batch) = next_batch(library)
     {
         let folder = match &batch.into {
             Some(folder) => Some(folder.clone()),
+            None if batch.opened => Some(library.import_folder().unwrap_or_default()),
             None => library.ready_import_folder(),
         };
         match folder {
@@ -287,19 +383,24 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
                 let import_folder = library.import_folder();
                 check(library, host, batch, folder, import_folder);
             }
-            // The app's own folder couldn't be made; the problem says why.
-            None if library.import.default_folder.is_some() => {}
-            None => {
-                let prompt = StandardPrompt::custom(words.import_folder_question.clone())
-                    .title(words.import_folder_title.clone())
-                    .paragraph(words.import_folder_note.clone())
-                    .button(PromptChoice::Proceed, words.import_choose_folder.clone())
-                    .button(PromptChoice::Cancel, cancel.clone());
-                library.import.prompt = Some(dialogs.open(prompt));
-                library.import.waiting = Some(batch);
-            }
+            None => ask_for_folder(library, dialogs, words, cancel, batch),
         }
     }
+}
+
+/// Asks for a standard folder for `batch`, which waits for it.
+fn ask_for_folder(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, batch: Batch) {
+    if library.import.default_folder.is_some() {
+        // The app's own folder couldn't be made; the problem says why.
+        return;
+    }
+    let prompt = StandardPrompt::custom(words.import_folder_question.clone())
+        .title(words.import_folder_title.clone())
+        .paragraph(words.import_folder_note.clone())
+        .button(PromptChoice::Proceed, words.import_choose_folder.clone())
+        .button(PromptChoice::Cancel, cancel.clone());
+    library.import.prompt = Some(dialogs.open(prompt));
+    library.import.waiting = Some(batch);
 }
 
 /// Activates the imported faces the library has read by now; the others wait.
@@ -315,6 +416,105 @@ fn activate_read(library: &mut Library) {
     }
 }
 
+/// Shows the opened faces once the library has looked for them all: selected and scrolled to, in
+/// the folder they are in. Those it leaves out, such as hidden or private fonts, are given up.
+fn show_read(library: &mut Library) {
+    let looking = library.service.rescanning();
+    let latest = library.service.snapshot();
+    let read = |id: &FaceId| library.snapshot.face(*id).is_some();
+    let awaited = |id: &FaceId| !read(id) && (looking || latest.face(*id).is_some());
+    let lists = |snapshot: &Snapshot, path: &PathBuf| snapshot.files.iter().any(|file| file.key.path == *path);
+    let awaited_file = |path: &PathBuf| !lists(&library.snapshot, path) && (looking || lists(&latest, path));
+    if library.import.show.iter().any(awaited) || library.import.show_from.iter().any(awaited_file) {
+        return;
+    }
+    let faces: Vec<FaceId> = std::mem::take(&mut library.import.show).into_iter().filter(read).collect();
+    let files = std::mem::take(&mut library.import.show_from);
+    if faces.is_empty() {
+        return;
+    }
+    library.search.clear();
+    library.clear_filters();
+    library.show_unfit = true;
+    let view = folder_of_all(library, &faces, &files).map_or(View::All, View::Folder);
+    if view.can_hide_non_text() && !library.view.show_non_text {
+        library.view.filters.categories = categories_with_hidden(library, &faces);
+    }
+    library.place = Place::Library(view);
+    select(library, &faces);
+    library.reveal = library.selection.lead.clone();
+    let (place, selection, filters) = (library.place.clone(), library.selection.clone(), library.view.filters.clone());
+    library.import.shown = Some(Shown { faces, place, selection, filters });
+}
+
+/// Keeps opened fonts listed when they turn out to be symbol, maths or emoji fonts, until the user
+/// changes the list. Runs before the list is read again: that deselects what it leaves out.
+pub(super) fn keep_listed(library: &mut Library) {
+    let Some(shown) = library.import.shown.take() else { return };
+    let as_shown = library.place == shown.place && library.selection == shown.selection && library.view.filters == shown.filters;
+    if !as_shown || !matches!(&shown.place, Place::Library(view) if view.can_hide_non_text()) || library.view.show_non_text {
+        return;
+    }
+    let categories = categories_with_hidden(library, &shown.faces);
+    if categories != shown.filters.categories {
+        library.view.filters.categories = categories;
+        library.reveal = library.selection.lead.clone();
+    }
+    library.import.shown = Some(Shown { filters: library.view.filters.clone(), ..shown });
+}
+
+/// Puts the list as it shows the opened fonts before their characters are read: all taken for text.
+#[cfg(test)]
+pub(super) fn show_as_text(library: &mut Library) {
+    library.view.filters.categories.clear();
+    let shown = library.import.shown.as_mut().expect("opened fonts show");
+    shown.filters = library.view.filters.clone();
+}
+
+/// The category filter that lists every family of `faces` where symbol, maths and emoji fonts are
+/// left out; none when all of them are text fonts.
+fn categories_with_hidden(library: &Library, faces: &[FaceId]) -> Vec<String> {
+    let snapshot = &library.snapshot;
+    let families = faces.iter().filter_map(|id| snapshot.face(*id)).filter_map(|face| snapshot.family_of(face));
+    let categories: BTreeSet<_> = families.map(|family| (family.category.is_text(), family.category.id())).collect();
+    if categories.iter().all(|(text, _)| *text) {
+        return Vec::new();
+    }
+    categories.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+/// The folder of the library that holds a file of each of `faces`; one with one of `first` before others.
+fn folder_of_all(library: &Library, faces: &[FaceId], first: &[PathBuf]) -> Option<PathBuf> {
+    let snapshot = &library.snapshot;
+    let folders = |id: &FaceId| -> Vec<PathBuf> {
+        let copies = snapshot.face(*id).map(|face| snapshot.copies(face)).unwrap_or_default();
+        let files = copies.iter().filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.as_path());
+        files.filter(|path| library.in_library(path)).filter_map(Path::parent).map(Path::to_path_buf).collect()
+    };
+    let mut found = folders(faces.first()?);
+    found.retain(|folder| faces.iter().all(|id| folders(id).contains(folder)));
+    let at = found.iter().position(|folder| first.iter().any(|file| file.parent() == Some(folder))).unwrap_or_default();
+    found.into_iter().nth(at)
+}
+
+/// Selects the families of `faces` that the library has.
+fn select(library: &mut Library, faces: &[FaceId]) {
+    let mut keys: Vec<FamilyKey> = Vec::new();
+    for id in faces {
+        if let Some(family) = library.snapshot.face(*id).and_then(|face| library.snapshot.family_of(face))
+            && !keys.contains(&family.key)
+        {
+            keys.push(family.key.clone());
+        }
+    }
+    if let Some(lead) = keys.first().cloned() {
+        if !matches!(library.place, Place::Library(_)) {
+            library.place = Place::Library(View::All);
+        }
+        library.selection = Selection::new(keys, Some(lead.clone()), Some(lead));
+    }
+}
+
 /// After the folder picker for the standard folder answered: the batch that waited for it goes
 /// first when a folder was chosen, and is dropped when none was.
 pub(super) fn folder_chosen(library: &mut Library) {
@@ -327,7 +527,8 @@ pub(super) fn folder_chosen(library: &mut Library) {
 
 /// Reads the batch's files off the UI thread and finds the fonts the library already has.
 fn check(library: &mut Library, host: &Host, batch: Batch, folder: PathBuf, import_folder: Option<PathBuf>) {
-    let snapshot = Arc::clone(&library.snapshot);
+    // The service's: a look that has just ended is not in the library's own yet.
+    let snapshot = library.service.snapshot();
     let (send, receive) = channel();
     let wake = library.repaint.clone();
     host.jobs().spawn(
@@ -392,8 +593,9 @@ fn fonts_in(folder: &Path, keep_structure: bool) -> Vec<(PathBuf, PathBuf)> {
 
 /// The batch's files read and sorted: new to the library, already in it, or unreadable.
 fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Option<PathBuf>) -> Plan {
-    let mut plan = Plan { folder, import_folder, mark: batch.mark, fresh: Vec::new(), clashes: Vec::new(), unreadable: 0, ignored: batch.ignored };
-    let mut files: Vec<(PathBuf, PathBuf)> = batch.files.into_iter().map(|file| (file, PathBuf::new())).collect();
+    let mut plan = Plan { folder, import_folder, fresh: Vec::new(), clashes: Vec::new(), unreadable: 0, batch };
+    let batch = &plan.batch;
+    let mut files: Vec<(PathBuf, PathBuf)> = batch.files.iter().cloned().map(|file| (file, PathBuf::new())).collect();
     for dropped in &batch.folders {
         files.extend(fonts_in(dropped, batch.keep_structure));
     }
@@ -403,11 +605,11 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
             continue;
         };
         let incoming = Incoming { faces: entry.faces.iter().map(|face| face.id).collect(), src, sub };
-        if let Some((existing, existing_faces)) = read_from(snapshot, &incoming.src) {
+        if let Some((existing, existing_faces)) = read_from(snapshot, &incoming.src, &incoming.faces) {
             plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: true, same_font: true });
             continue;
         }
-        let target = incoming.src.file_name().map(|name| plan.folder.join(&incoming.sub).join(name));
+        let target = incoming.src.file_name().map(|name| plan.folder.join(&incoming.sub).join(name)).filter(|target| target.is_absolute());
         match existing(snapshot, &entry.faces, &plan.folder, target.as_deref()) {
             Some((existing, existing_faces, same_font)) => {
                 plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: false, same_font })
@@ -418,10 +620,16 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
     plan
 }
 
-/// The library's file `src` and its faces, when the library reads that very file.
-fn read_from(snapshot: &Snapshot, src: &Path) -> Option<(PathBuf, Vec<FaceId>)> {
+/// The library's file `src` and its faces, when the library reads that very file. Looks among the
+/// files of that name and those with `faces`: resolving the links of every file would be slow.
+fn read_from(snapshot: &Snapshot, src: &Path, faces: &[FaceId]) -> Option<(PathBuf, Vec<FaceId>)> {
     let canonical = src.canonicalize().ok();
-    let file = snapshot.files.iter().find(|file| file.key.path == src || canonical.as_deref() == Some(file.key.path.as_path()))?;
+    let same_name = |path: &Path| path.file_name() == src.file_name() || path.file_name() == canonical.as_deref().and_then(Path::file_name);
+    let named = snapshot.files.iter().map(|file| &file.key.path).filter(|path| same_name(path));
+    let copies = faces.iter().filter_map(|id| snapshot.face(*id)).flat_map(|face| snapshot.copies(face));
+    let copies = copies.filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| &file.key.path);
+    let path = named.chain(copies).find(|path| *path == src || same_file(path, src))?;
+    let file = snapshot.files.iter().find(|file| file.key.path == *path)?;
     Some((file.key.path.clone(), file.faces.iter().map(|face| face.id).collect()))
 }
 
@@ -465,20 +673,29 @@ fn existing(snapshot: &Snapshot, faces: &[ScannedFace], folder: &Path, target: O
 
 /// Copies the new files into the plan's folder and does `answer` with the clashes.
 fn carry_out(plan: Plan, answer: Answer) -> Report {
-    let mut report = Report { folder: plan.folder.clone(), mark: plan.mark, unreadable: plan.unreadable, ignored: plan.ignored, ..Report::default() };
+    let mut report = Report {
+        folder: plan.folder.clone(),
+        mark: plan.batch.mark,
+        unreadable: plan.unreadable,
+        ignored: plan.batch.ignored,
+        opened: plan.batch.opened,
+        ..Report::default()
+    };
     let folder = &plan.folder;
-    if !folder.is_dir() {
-        report.missing = true;
-        return report;
-    }
+    let there = folder.is_dir();
     let import_folder = plan.import_folder.clone();
     let keep = |report: &mut Report, incoming: Incoming| {
+        if !there {
+            report.missing = true;
+            return;
+        }
         let into = folder.join(&incoming.sub);
         match std::fs::create_dir_all(&into)
             .and_then(|()| copy_file(&incoming.src, &into.join(incoming.src.file_name().unwrap_or_default()), || false))
         {
-            Ok(_) => {
+            Ok(copied) => {
                 report.copied += 1;
+                report.files.push(copied);
                 report.faces.extend(incoming.faces);
             }
             Err(e) => report.failed.push((incoming.src, e.to_string())),
@@ -490,7 +707,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
     for clash in plan.clashes {
         if clash.same_place {
             match answer.same {
-                SamePlace::Skip => report.skipped += 1,
+                SamePlace::Skip => skip(&mut report, clash),
                 SamePlace::Copy => keep(&mut report, clash.incoming),
                 SamePlace::UseExisting => use_existing(&mut report, clash),
                 SamePlace::ReadAgain => {
@@ -501,7 +718,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
             continue;
         }
         match answer.other {
-            InLibrary::Skip => report.skipped += 1,
+            InLibrary::Skip => skip(&mut report, clash),
             InLibrary::Duplicate => keep(&mut report, clash.incoming),
             InLibrary::UseExisting => use_existing(&mut report, clash),
             InLibrary::Replace if !clash.same_font => keep(&mut report, clash.incoming),
@@ -509,9 +726,10 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
                 use_existing(&mut report, clash);
             }
             InLibrary::Replace => match copy_file(&clash.incoming.src, &clash.existing, || clash.unchanged()) {
-                Ok(replaced) => {
+                Ok(copied) => {
                     report.copied += 1;
-                    report.replaced |= replaced;
+                    report.replaced |= copied == clash.existing;
+                    report.files.push(copied);
                     report.faces.extend(clash.incoming.faces);
                 }
                 Err(e) => report.failed.push((clash.incoming.src, e.to_string())),
@@ -523,8 +741,18 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
 
 fn use_existing(report: &mut Report, clash: Clash) {
     report.existing += 1;
+    report.files.push(clash.existing);
     report.faces.extend(&clash.existing_faces);
     report.select.extend(clash.existing_faces);
+}
+
+/// Leaves the incoming font out. An opened one is still shown, from the file the library has.
+fn skip(report: &mut Report, clash: Clash) {
+    report.skipped += 1;
+    if report.opened {
+        report.files.push(clash.existing);
+        report.select.extend(clash.existing_faces);
+    }
 }
 
 /// Whether `a` and `b` are the same file.
@@ -537,17 +765,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Copies `src` to `target` through a staging file beside it, so the library never reads half a
 /// font: in place of the file there if `replace` says so once the copy is whole, else beside it,
-/// under the first free of the names with " 2", " 3" and so on after the stem. Returns whether it
-/// replaced the file.
-fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<bool> {
+/// under the first free of the names with " 2", " 3" and so on after the stem. Returns where the
+/// copy is: at `target` only when it replaced the file or the name was free.
+fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<PathBuf> {
     let mut staging = target.as_os_str().to_owned();
-    staging.push(STAGING);
+    // Named for the process: opening a font can start a second FontCraft, copying the same name.
+    staging.push(format!(".{}{STAGING}", std::process::id()));
     let staging = PathBuf::from(staging);
     let result = std::fs::copy(src, &staging).and_then(|_| {
         if replace() {
-            return std::fs::rename(&staging, target).map(|()| true);
+            return std::fs::rename(&staging, target).map(|()| target.to_path_buf());
         }
-        trash::place_new(&staging, target).map(|_| false)
+        trash::place_new(&staging, target)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&staging);
@@ -562,10 +791,10 @@ fn day_stamp(at: DateTime) -> String {
 
 /// Takes in the result of a copy: the collection or tag gets the fonts, so does the day's import
 /// collection when the settings ask for one, the fonts are queued for activation when the
-/// settings say so, the fonts the user chose to use from the library are selected, and the note
-/// says what happened.
+/// settings say so, the fonts the user chose to use from the library are selected, opened fonts
+/// are queued to be shown, and the note says what happened.
 fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: Report) {
-    if report.replaced || report.reread {
+    if report.replaced || report.reread || (report.opened && report.copied > 0) {
         library.service.rescan();
     }
     let prefs = library.settings.lock().get().import.clone();
@@ -587,19 +816,12 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
         // An update that waits for this import asks again then, also when nothing else wakes the app.
         library.repaint.request_repaint_after(ACTIVATES_WITHIN);
     }
-    let mut keys: Vec<FamilyKey> = Vec::new();
-    for id in &report.select {
-        if let Some(family) = library.snapshot.face(*id).and_then(|face| library.snapshot.family_of(face))
-            && !keys.contains(&family.key)
-        {
-            keys.push(family.key.clone());
-        }
-    }
-    if let Some(lead) = keys.first().cloned() {
-        if !matches!(library.place, Place::Library(_)) {
-            library.place = Place::Library(View::All);
-        }
-        library.selection = Selection::new(keys, Some(lead.clone()), Some(lead));
+    if report.opened {
+        library.import.show.extend(report.faces.iter().chain(&report.select).copied());
+        library.import.show_from.extend(report.files.iter().cloned());
+        show_read(library);
+    } else {
+        select(library, &report.select);
     }
     let quiet = !prefs.report && !report.missing && report.failed.is_empty() && report.unreadable == 0;
     if quiet {
@@ -838,7 +1060,7 @@ mod copy_tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::copy_file;
+    use super::{STAGING, copy_file};
     use crate::library::flow_tests::temp_folder;
 
     /// The names of the files in `folder`, each with what it holds.
@@ -867,11 +1089,26 @@ mod copy_tests {
                 }
                 replace
             };
-            let replaced = copy_file(&src, &target, arrives).expect("the font is copied");
-            assert_eq!(replaced, replace, "{other:?}");
+            let copied = copy_file(&src, &target, arrives).expect("the font is copied");
+            assert_eq!(std::fs::read_to_string(&copied).expect("read"), "new", "{other:?}: the path returned is the copy");
             let holds: BTreeMap<String, String> = holds.into_iter().map(|(name, text)| (name.to_owned(), text.to_owned())).collect();
             assert_eq!(files(&to.0), holds, "{other:?}, replace {replace}");
         }
+    }
+
+    #[test]
+    fn a_copy_leaves_the_unfinished_copy_of_another_process_alone() {
+        let (from, to) = (temp_folder("import-two-from"), temp_folder("import-two-to"));
+        let (src, target) = (from.0.join("a.ttf"), to.0.join("a.ttf"));
+        std::fs::write(&src, "new").expect("the font is written");
+        // Process ids start at 1, so no import runs as 0.
+        for theirs in [format!("a.ttf{STAGING}"), format!("a.ttf.0{STAGING}")] {
+            std::fs::write(to.0.join(&theirs), "half").expect("the other copy is under way");
+        }
+        copy_file(&src, &target, || false).expect("the font is copied");
+        let holds = files(&to.0);
+        assert_eq!(holds.values().filter(|text| *text == "half").count(), 2, "{holds:?}");
+        assert_eq!(holds.get("a.ttf").map(String::as_str), Some("new"), "{holds:?}");
     }
 }
 

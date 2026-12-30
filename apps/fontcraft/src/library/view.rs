@@ -357,6 +357,12 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     // While comparing, Space adds the lead to the comparison or takes it out; otherwise it is the
     // Toggle Active key's.
     let grid = grid.space(if comparing { SpaceAction::Preview } else { SpaceAction::None });
+    // A run that only measures the families leaves the scroll for the run after it.
+    let reveal = if measure::active(ui.ctx()) { library.reveal.clone() } else { library.reveal.take() };
+    let grid = match reveal {
+        Some(key) => grid.reveal(key),
+        None => grid,
+    };
     let grid = match view.layout {
         Layout::Tiles => grid.card().card_text(CardText::Library).card_mark(CardMark::Card),
         Layout::List => grid.picture_edge(PictureEdge::Fill).row_rules(),

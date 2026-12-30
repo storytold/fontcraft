@@ -51,7 +51,9 @@ fn main() -> ExitCode {
         return deactivate_all();
     }
     let in_tray = std::env::args().nth(1).as_deref() == Some(tray::ARGUMENT);
-    if tray::hand_over(in_tray) {
+    // A running app only shows its window, so a start with fonts to open gets one of its own.
+    let opens_fonts = std::env::args().len() > 1 && !in_tray;
+    if !opens_fonts && tray::hand_over(in_tray) {
         return ExitCode::SUCCESS;
     }
     let placement = Arc::new(Mutex::new(Store::open(prefs::SETTINGS_ID)));

@@ -3,7 +3,7 @@
 //! through its context menu's command.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use craft::ui::testing::{Fixture, Room, pointer};
 use craft_font_activation::ledger::BACKUP;
 use craft_font_activation::{Fake, OsError};
 use craft_font_library::{FamilyKey, Grouping, MarksStore, Standing, View};
-use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
+use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, NOTO_EMOJI_REGULAR, UBUNTU_LIGHT};
 use skrifa::MetadataProvider as _;
 use skrifa::raw::TableProvider as _;
 
@@ -3433,6 +3433,258 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     assert_eq!(before(&fonts.0), was, "the standard folder is unchanged");
     assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
     assert!(!working(), "the import is over");
+}
+
+/// #27: a font opened from the file manager is copied in unless the library or the system has it, and shows selected
+/// whatever the list was narrowed to. Opening a file the library reads asks nothing.
+#[test]
+fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_when_it_is_new() {
+    #[derive(Clone, Copy, Debug)]
+    enum From {
+        Outside,
+        /// From outside, with "skip" for the fonts the library has.
+        Skipped,
+        Library,
+        System,
+        /// Installed, while the list leaves the system's fonts out.
+        HiddenSystem,
+    }
+    for (from, name, bytes, family, copies) in [
+        (From::Outside, "egui-icons.ttf", EGUI_ICONS, "emoji", 1),
+        (From::Outside, "Same Hack.ttf", HACK_REGULAR, "Hack", 0),
+        (From::Skipped, "Same Hack.ttf", HACK_REGULAR, "Hack", 0),
+        (From::Library, "Hack-Regular.ttf", HACK_REGULAR, "Hack", 0),
+        (From::System, "Emoji.ttf", NOTO_EMOJI_REGULAR, "Noto Emoji", 0),
+        (From::HiddenSystem, "Emoji.ttf", NOTO_EMOJI_REGULAR, "Noto Emoji", 0),
+    ] {
+        let (fonts, ledger, outside, system) =
+            (temp_folder("open"), temp_folder("open-ledger"), temp_folder("open-from"), temp_folder("open-system"));
+        let prefs = settings();
+        prefs.lock().update(|prefs| {
+            prefs.library.standard_folder = Some(fonts.0.clone());
+            prefs.import.in_library =
+                if matches!(from, From::Skipped) { crate::prefs::InLibrary::Skip } else { crate::prefs::InLibrary::UseExisting };
+            prefs.import.in_library_silent = !matches!(from, From::Library | From::System);
+            prefs.library.show_system = !matches!(from, From::HiddenSystem);
+        });
+        let opened = match from {
+            From::Outside | From::Skipped => &outside,
+            From::Library => &fonts,
+            From::System | From::HiddenSystem => &system,
+        };
+        let opened = opened.0.join(name);
+        std::fs::write(&opened, bytes).expect("a font is written");
+        let other = system.0.join("Other.ttf");
+        std::fs::write(&other, EGUI_ICONS).expect("a font is written");
+        let installed = if matches!(from, From::System | From::HiddenSystem) { vec![opened.clone(), other.clone()] } else { Vec::new() };
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), installed, prefs);
+        let files = || std::fs::read_dir(&fonts.0).expect("listed").count();
+        let before = files();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.search = "ubuntu".to_owned();
+            library.place = Place::Library(View::Favourites);
+            library.ask(Action::OpenFonts(vec![opened]));
+        }
+        settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+
+        assert!(!on_screen(&fx, "Fonts Already in the Library"), "{from:?} {name}: nothing is asked");
+        assert_eq!(files(), before + copies, "{from:?} {name}: files in the library's folder");
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let selected: Vec<FamilyKey> = library.selection.items.to_vec();
+        let [key] = selected.as_slice() else { panic!("{from:?} {name}: one family is selected, not {selected:?}") };
+        let shown = library.snapshot.family(key).map(|family| family.name.to_string()).expect("the family is in the library");
+        assert!(names(library).contains(&shown), "{from:?} {name}: the list shows {shown}");
+        assert_eq!(shown, family, "{from:?} {name}: the family opened is the one selected");
+        let lists_other = library.snapshot.files.iter().any(|file| file.key.path == other);
+        assert_eq!(lists_other, matches!(from, From::System), "{from:?} {name}: the system's other fonts stay as the settings have them");
+    }
+}
+
+/// The library learns that a font is an emoji font only once it has read its characters.
+#[test]
+fn an_opened_emoji_font_stays_listed_once_the_library_knows_what_it_is() {
+    let (fonts, ledger, system) = (temp_folder("open-late"), temp_folder("open-late-ledger"), temp_folder("open-late-system"));
+    let emoji = system.0.join("Emoji.ttf");
+    std::fs::write(&emoji, NOTO_EMOJI_REGULAR).expect("a font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![emoji.clone()]);
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![emoji]));
+    let known = |library: &Library| !library.view.filters.categories.is_empty();
+    settle_library_until(&mut fx, &shared, known);
+
+    for searched in [false, true] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            super::import::show_as_text(library);
+            if searched {
+                library.place = Place::Library(View::Favourites);
+            }
+        }
+        fx.settle();
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        assert_eq!(known(library), !searched, "the filter follows only while the list is as it was shown");
+        assert_eq!(names(library).contains(&"Noto Emoji".to_owned()), !searched);
+    }
+}
+
+/// A font with a file in two folders shows in the folder of the file that was opened, also when
+/// the library reads that folder through a link.
+#[test]
+fn an_opened_copy_shows_in_its_own_folder() {
+    for (linked, second) in [(false, false), (false, true), (cfg!(unix), true)] {
+        let (fonts, ledger, outside) = (temp_folder("open-copy"), temp_folder("open-copy-ledger"), temp_folder("open-copy-from"));
+        let (folder, link) = (outside.0.join("Second"), outside.0.join("Link"));
+        std::fs::create_dir(&folder).expect("a folder is made");
+        std::fs::write(folder.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link).expect("the link is made");
+        let added = if linked { link } else { folder.clone() };
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        shared.borrow_mut().as_mut().expect("open").add_folders(vec![added.clone()]);
+        settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path.starts_with(&added)));
+
+        let (opened, shown) = if second { (&folder, &added) } else { (&fonts.0, &fonts.0) };
+        shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![opened.join("Hack-Regular.ttf")]));
+        settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert_eq!(library.place, Place::Library(View::Folder(shown.clone())), "linked {linked}, second {second}");
+        assert!(!on_screen(&fx, "Fonts Already in the Library"), "linked {linked}: nothing is asked");
+    }
+}
+
+/// A second copy of an opened font shows in the folder it was copied to, once the library reads it.
+#[test]
+fn an_opened_font_copied_as_a_duplicate_shows_in_the_folder_of_the_copy() {
+    let (fonts, ledger, outside) = (temp_folder("open-twice"), temp_folder("open-twice-ledger"), temp_folder("open-twice-from"));
+    let first = outside.0.join("First");
+    std::fs::create_dir(&first).expect("a folder is made");
+    let opened = outside.0.join("Icons.ttf");
+    for path in [&first.join("Icons.ttf"), &opened] {
+        std::fs::write(path, EGUI_ICONS).expect("a font is written");
+    }
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.library.standard_folder = Some(fonts.0.clone());
+        prefs.import.in_library = crate::prefs::InLibrary::Duplicate;
+        prefs.import.in_library_silent = true;
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    shared.borrow_mut().as_mut().expect("open").add_folders(vec![first.clone()]);
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path.starts_with(&first)));
+
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![opened]));
+    settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+    assert!(fonts.0.join("Icons.ttf").exists(), "the font is copied");
+    assert_shown_in(&shared, "emoji", &fonts.0);
+}
+
+/// Asserts that only `family` is selected, in the list of `folder`.
+fn assert_shown_in(shared: &Shared, family: &str, folder: &Path) {
+    let library = shared.borrow();
+    let library = library.as_ref().expect("open");
+    let selected: Vec<_> =
+        library.selection.items.iter().filter_map(|key| library.snapshot.family(key)).map(|family| family.name.to_string()).collect();
+    assert_eq!(selected, [family]);
+    assert_eq!(library.place, Place::Library(View::Folder(folder.to_path_buf())));
+}
+
+/// The library reads a hidden file through a link of another name: opening the file shows that font.
+#[cfg(unix)]
+#[test]
+fn an_opened_file_the_library_reads_under_another_name_is_only_shown() {
+    let (fonts, ledger) = (temp_folder("open-alias"), temp_folder("open-alias-ledger"));
+    let (hidden, alias) = (fonts.0.join(".Actual.ttf"), fonts.0.join("Alias.ttf"));
+    std::fs::write(&hidden, EGUI_ICONS).expect("a font is written");
+    std::os::unix::fs::symlink(&hidden, &alias).expect("the link is made");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path == alias));
+    let files = || std::fs::read_dir(&fonts.0).expect("listed").count();
+    let before = files();
+
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![hidden]));
+    settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+    assert!(!on_screen(&fx, "Fonts Already in the Library"), "nothing is asked");
+    assert_eq!(files(), before, "nothing is copied");
+    assert_shown_in(&shared, "emoji", &fonts.0);
+}
+
+#[test]
+fn an_opened_font_the_library_has_is_shown_without_an_import_folder_and_a_new_one_asks_for_it() {
+    #[derive(Clone, Copy, Debug)]
+    enum ImportFolder {
+        /// None is chosen, and the app has none of its own.
+        None,
+        /// The standard folder is gone, as on a drive that is not connected.
+        Gone,
+        /// A file is in the place of the app's own folder, so it can't be made.
+        Blocked,
+    }
+    for (state, together) in
+        [ImportFolder::None, ImportFolder::Gone, ImportFolder::Blocked].into_iter().flat_map(|state| [(state, false), (state, true)])
+    {
+        let (fonts, ledger, outside) = (temp_folder("open-no"), temp_folder("open-no-ledger"), temp_folder("open-no-from"));
+        let (gone, blocked) = (outside.0.join("Gone"), outside.0.join("Blocked"));
+        std::fs::write(&blocked, "a file").expect("a file is written");
+        let said = match state {
+            ImportFolder::None => "Choose a Standard Font Folder".to_owned(),
+            ImportFolder::Gone => "is missing, so nothing was imported.".to_owned(),
+            ImportFolder::Blocked => std::fs::create_dir_all(&blocked).expect_err("a file is there").to_string(),
+        };
+        let prefs = settings();
+        if matches!(state, ImportFolder::Gone) {
+            prefs.lock().update(|prefs| prefs.library.standard_folder = Some(gone.clone()));
+        }
+        let (known, new) = (fonts.0.join("Hack-Regular.ttf"), outside.0.join("egui-icons.ttf"));
+        std::fs::write(&known, HACK_REGULAR).expect("a font is written");
+        std::fs::write(&new, EGUI_ICONS).expect("a font is written");
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+        if matches!(state, ImportFolder::Blocked) {
+            shared.borrow_mut().as_mut().expect("open").import.default_folder = Some(blocked);
+        }
+        let open = |paths: Vec<PathBuf>| shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(paths));
+        let on_page = |fx: &Fixture| seen(fx).iter().any(|text| text.contains(&said));
+
+        open(if together { vec![new.clone(), known] } else { vec![known] });
+        settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+        assert_eq!(shared.borrow().as_ref().expect("open").selection.items.len(), 1, "{state:?}, together {together}: the known font is selected");
+        if !together {
+            assert!(!on_page(&fx), "{state:?}: it needs no folder: {:?}", seen(&fx));
+            open(vec![new]);
+        }
+        let started = Instant::now();
+        while !on_page(&fx) && started.elapsed() < READ_WAIT {
+            std::thread::sleep(Duration::from_millis(50));
+            fx.settle();
+        }
+        assert!(on_page(&fx), "{state:?}, together {together}: a new font needs the folder: {:?}", seen(&fx));
+        assert!(!gone.exists(), "{state:?}: the folder that is gone is not made again");
+    }
+}
+
+#[test]
+fn an_opened_font_the_library_leaves_out_does_not_keep_the_next_one_from_being_shown() {
+    let (fonts, ledger, outside) = (temp_folder("open-dot"), temp_folder("open-dot-ledger"), temp_folder("open-dot-from"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.library.standard_folder = Some(fonts.0.clone()));
+    let (hidden, known) = (outside.0.join(".Icons.ttf"), fonts.0.join("Hack-Regular.ttf"));
+    std::fs::write(&hidden, EGUI_ICONS).expect("a font is written");
+    std::fs::write(&known, HACK_REGULAR).expect("a font is written");
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    let open = |path: PathBuf| shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![path]));
+    open(hidden);
+    settle_library_until(&mut fx, &shared, |_| fonts.0.join(".Icons.ttf").exists());
+    open(known);
+    settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+
+    let held = shared.borrow();
+    let library = held.as_ref().expect("open");
+    let shown: Vec<_> = library.selection.items.iter().filter_map(|key| library.snapshot.family(key)).map(|family| family.name.to_string()).collect();
+    assert_eq!(shown, ["Hack"], "the font opened next is selected");
 }
 
 #[test]

@@ -34,6 +34,8 @@ craft = { workspace = true, features = [
     "font-subset",
     # A saved PDF takes the place of the file it is saved over once it is whole.
     "atomic",
+    # The font files the system asks the app to open.
+    "platform",
     # Command labels from the catalogs for the Host.
     "keymap",
     # The menu bar: the system's on macOS, drawn in the window elsewhere.
