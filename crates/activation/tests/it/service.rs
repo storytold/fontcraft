@@ -2141,6 +2141,29 @@ fn web_fonts_without_names_are_activated_under_their_file_name() {
     assert!(copies() == first, "the same plain fonts again");
 }
 
+/// A plain font to be made again that the system doesn't let go of stays registered as it is, and
+/// each later look at the library tries again.
+#[test]
+fn a_plain_font_the_system_does_not_let_go_of_is_to_be_made_again_until_it_does() {
+    let setup = Setup::new("svc-woff-later-face-held");
+    let before = sound(setup.font("Pair.woff", &woff(&without(HACK_REGULAR, b"name"))));
+    let (a, b) = (before.faces[0].id, FaceId(u128::MAX - 1));
+    let after = with_first(&before, b);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![before], &os);
+    run(&service, Request::Activate(vec![a]));
+    let plain = os.registered().iter().next().expect("the plain font is registered").file().to_path_buf();
+    os.fail(&plain, OsError::Failed("in use".into()));
+
+    let tried = || os.calls().iter().filter(|call| matches!(call, Call::Unregister(_))).count();
+    for times in 1..=3 {
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![after.clone()]), setup.status(false)));
+        assert_eq!(tried(), times, "it is tried at each look");
+        assert_ne!(service.state().face(b), &FaceState::Implied, "the registered font has no name for the new face");
+    }
+    assert_eq!((os.registered().len(), registrations(&os)), (1, 1), "the font registered first stays");
+}
+
 /// A web font collection activated before the library listed its face without a name: the plain font
 /// registered then lacks the name that face gets, so it is made again, once, and the active face stays on.
 #[test]

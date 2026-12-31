@@ -1625,6 +1625,8 @@ impl Worker {
         let mut relist: Vec<NewFile> = Vec::new();
         let mut withdrawn = Vec::new();
         let mut changed = Vec::new();
+        // The files to make and check again whose own content stayed the same.
+        let mut unnamed: HashSet<PathBuf> = HashSet::new();
         let records = active.iter().map(|f| (*f, true)).chain(self.withdrawn.iter().map(|f| (f, false)));
         for (f, registered) in records {
             let needed = |x: &FaceId| wanted.contains(x) && (registered || !provided.contains(x));
@@ -1653,6 +1655,7 @@ impl Worker {
                     // gets now, so it is made and checked again.
                     if registered && entry.faces.iter().any(made_name) {
                         fate = Fate::Changed(Arc::clone(entry));
+                        unnamed.insert(path.clone());
                     } else {
                         relist.push(now);
                     }
@@ -1706,6 +1709,12 @@ impl Worker {
         self.write(batch, &wanted_by, &[]);
 
         let ledger = self.journal.ledger();
+        // One the system didn't let go of stays as it is, with its record, which a later sync finds
+        // to lack the new faces again.
+        changed.retain(|c: &Candidate| {
+            let path = &c.entry.key.path;
+            !(unnamed.contains(path) && ledger.file(path).is_some_and(|f| f.state == FileState::Active))
+        });
         let registered = registered_faces(ledger);
         self.notes.retain(|face, state| !matches!(state, FaceState::Waiting(_)) || (ledger.wants(*face) && !registered.contains(face)));
         let snapshot = &self.snapshot;

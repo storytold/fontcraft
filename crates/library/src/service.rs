@@ -1005,7 +1005,12 @@ enum FileRead {
 }
 
 /// Whether the file at `path` can be opened now and its first byte read, or is empty or gone.
+/// What took its place and is no regular file isn't opened, as that could wait for ever (a pipe):
+/// it counts as readable, and the look at it that follows drops it.
 fn readable(path: &Path) -> bool {
+    if std::fs::metadata(path).is_ok_and(|now| !now.is_file()) {
+        return true;
+    }
     match File::open(path).and_then(|mut file| file.read(&mut [0])) {
         Ok(_) => true,
         Err(e) => e.kind() == ErrorKind::NotFound,
@@ -1021,4 +1026,15 @@ fn first_root<'a>(path: &Path, which: &'a [PathBuf]) -> Option<&'a PathBuf> {
 pub(crate) fn day_of(time: SystemTime) -> Option<u32> {
     let date = DateTime::<Utc>::from(time).date_naive();
     u32::try_from(date.signed_duration_since(DateTime::UNIX_EPOCH.date_naive()).num_days()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, readable};
+
+    /// Opening a pipe would wait for a writer, and a folder can't be opened as a file everywhere.
+    #[test]
+    fn what_is_no_regular_file_is_not_kept_as_a_file_that_cannot_be_read() {
+        assert!(readable(Path::new(env!("CARGO_MANIFEST_DIR"))), "a folder is dropped by the look that follows");
+    }
 }
