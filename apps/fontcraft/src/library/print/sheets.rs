@@ -237,6 +237,9 @@ const WATERFALL: [f32; 12] = [8.0, 9.0, 10.0, 12.0, 14.0, 18.0, 24.0, 30.0, 36.0
 /// Room for the size beside each waterfall line, and the size's own size.
 const SIZE_COLUMN: f32 = 34.0;
 const SIZE_LABEL: f32 = 7.0;
+/// The most of its size a digit of a label is tall: a line lower than that at [`SIZE_LABEL`] has a
+/// smaller label, which keeps clear of the next line's.
+const DIGIT_HEIGHT: f32 = 0.8;
 /// The glyph grid's cells: the narrowest a cell may be, as a multiple of the glyphs' size and in
 /// points; the height of a glyph's box, as a multiple of the glyphs' size; and the room between a
 /// glyph's box and its cell's edges and code point.
@@ -835,7 +838,7 @@ impl Layout {
         let (own, room) = (passage.faces.first().map_or(0, |(_, face)| *face), room - SIZE_COLUMN);
         let cut = if words { self.cut_words(passage, room) } else { self.cut(passage, room) };
         let line = self.line(passage, cut);
-        let label = self.label_passage(SIZE_LABEL, points, own);
+        let label = self.label_passage(SIZE_LABEL.min(self.faces[own].line(passage.size) / DIGIT_HEIGHT), points, own);
         let label = self.elided(&label, SIZE_COLUMN - 2.0);
         let end = x + SIZE_COLUMN + room;
         let (label_x, line_x) = if from_right { (end - label.width, end - SIZE_COLUMN - line.width) } else { (x, x + SIZE_COLUMN) };
@@ -2263,6 +2266,30 @@ mod tests {
                 assert!(lines.iter().all(|line| near(edge(line), edge(&lines[0]))), "the lines share an edge: {lines:?}");
             }
         }
+    }
+
+    /// The digits of the size labels are at most as tall as the step to the next line, also at the
+    /// smallest sizes, whose lines are closer together than a label at its own size is tall.
+    #[test]
+    fn the_size_labels_of_the_closest_lines_stand_clear_of_each_other() {
+        let sizes = vec![4.0, 4.1, 4.2, 12.0];
+        let layout = page(SheetPrefs { sizes: sizes.clone(), sample: false, characters: false, running: false, ..SheetPrefs::default() });
+        let labels: Vec<(f32, f32)> = sizes
+            .iter()
+            .map(|wanted| {
+                let label = layout.pages.iter().flatten().find_map(|item| match item {
+                    Item::Text { face, size, y, text, .. } if *face == layout.label && *text == wanted.to_string() => Some((*size, *y)),
+                    _ => None,
+                });
+                label.unwrap_or_else(|| panic!("{wanted} has its label"))
+            })
+            .collect();
+        for pair in labels.windows(2) {
+            let ((_, above), (size, below)) = (pair[0], pair[1]);
+            // The step from a slightly smaller line is a little less than the line's own height.
+            assert!(size * DIGIT_HEIGHT <= (below - above) * 1.01, "a label of {size} pt fits in {} pt", below - above);
+        }
+        assert_eq!(labels[3].0, SIZE_LABEL, "a line with room has the label at its own size");
     }
 
     /// Running text too large for a line beside the small sizes takes the page's width under them.
