@@ -305,6 +305,12 @@ craft::ui::words! {
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
         /// `{folder}` the folder of the record this copy left alone.
         act_old_record: template "fontLibrary.actOldRecord" = "Fonts activated before are on the record in {folder}, which this copy leaves to an installed FontCraft. This copy can't turn them off.";
+        act_portable_title: "fontLibrary.actPortableTitle" = "Fonts From the Portable Version";
+        act_portable_question: count "fontLibrary.actPortableQuestion" = "{n} font you activated in the portable version is still active." | "{n} fonts you activated in the portable version are still active.";
+        act_portable_note: "fontLibrary.actPortableNote" = "FontCraft now uses your normal user folders. Keep the fonts to manage them here, which adds their folders to your library, or turn them off.";
+        act_portable_keep: "fontLibrary.actPortableKeep" = "Keep Active";
+        act_portable_off: "fontLibrary.actPortableOff" = "Turn Off";
+        act_portable_later: "fontLibrary.actPortableLater" = "Ask Next Time";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
         activating: "fontLibrary.activating" = "Activating fonts…";

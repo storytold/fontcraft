@@ -24,6 +24,7 @@ use craft_font_activation::conflicts::{Answer, Clash, Conflict, InstalledFace, O
 use craft_font_activation::{ActivationState, Answers, DamagedFile, Decision, FaceState, OsError, Refused, Resolution, Waiting};
 use craft_font_library::{FaceId, FamilyKey};
 
+use super::activation::LeftPortable;
 use super::commands::{LibraryCommand, Reach};
 use super::sources::Sources;
 use super::{Library, Place};
@@ -226,6 +227,44 @@ pub(super) fn take_many_answer(library: &mut Library, answer: &mut PromptAnswer)
     {
         library.activate_confirmed(faces, folder.as_deref());
     }
+}
+
+/// The tag of the prompt about the fonts left active when this copy stopped being portable.
+struct KeepPortable(LeftPortable);
+
+/// Asks once after the start whether the fonts activated while this copy was portable stay active.
+/// It waits while activation can't be changed or another prompt is open.
+pub(super) fn ask_portable(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
+    if library.activation.left_portable.is_none() || library.activation.refused(words).is_some() || dialogs.is_open::<StandardPrompt>() {
+        return;
+    }
+    let Some(left) = library.activation.left_portable.take() else { return };
+    let n = left.fonts as u64;
+    dialogs.open(
+        StandardPrompt::custom(words.act_portable_question.text(n, &format.integer(n)))
+            .title(words.act_portable_title.clone())
+            .paragraph(words.act_portable_note.clone())
+            .button(PromptChoice::Proceed, words.act_portable_keep.clone())
+            .button(PromptChoice::Alternate, words.act_portable_off.clone())
+            .button(PromptChoice::Cancel, words.act_portable_later.clone())
+            .tag(KeepPortable(left)),
+    );
+}
+
+/// Keeps or turns off the fonts [`ask_portable`] asked about. Kept ones need their folders in the
+/// library, which has none of the portable copy's. Without an answer the next start asks again.
+pub(super) fn take_portable_answer(library: &mut Library, answer: &mut PromptAnswer) {
+    let keep = match answer.choice {
+        PromptChoice::Proceed => true,
+        PromptChoice::Alternate => false,
+        _ => return,
+    };
+    let Some(KeepPortable(left)) = answer.take_tag::<KeepPortable>() else { return };
+    if keep {
+        let folders = left.folders(&super::roots_of(&library.marks));
+        library.add_folders(folders);
+    }
+    library.activation.request(craft_font_activation::Request::TakeRecord { record: left.record, keep });
 }
 
 /// The answers of a cancelled decision: skip every question, and activate no face of a clash.

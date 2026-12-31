@@ -730,6 +730,7 @@ impl Library {
             smart_ui::take_delete_answer(self, &mut answer);
             trash::take_answer(self, &mut answer);
             activation_ui::take_many_answer(self, &mut answer);
+            activation_ui::take_portable_answer(self, &mut answer);
         }
         trash::pump(self, dialogs, words, format);
         duplicates::pump(self, words, format);
@@ -737,6 +738,7 @@ impl Library {
         smart_ui::pump(self, dialogs);
         marks_ui::pump(self, dialogs, words);
         activation_ui::pump(self, dialogs, words);
+        activation_ui::ask_portable(self, dialogs, words, format);
         compare::say(self, words, format);
         export::pump(self, host, words, format);
         print::pump(self, host, dialogs, words);

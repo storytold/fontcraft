@@ -76,8 +76,13 @@ impl Setup {
 
     /// [`Setup::start`] with the installed fonts `catalog` lists.
     fn start_over(&self, files: Vec<FileEntry>, os: &Arc<Fake>, catalog: Catalog) -> ActivationService {
+        self.start_in(self.dir(), files, os, catalog)
+    }
+
+    /// [`Setup::start_over`] with its record in `dir`.
+    fn start_in(&self, dir: PathBuf, files: Vec<FileEntry>, os: &Arc<Fake>, catalog: Catalog) -> ActivationService {
         let config = Config {
-            dir: self.dir(),
+            dir,
             os: Box::new(Arc::clone(os)),
             catalog,
             places: Places { os: Os::Unix, shipped: Vec::new(), store: None },
@@ -2158,4 +2163,47 @@ fn web_fonts_whose_names_differ_only_in_case_have_their_plain_fonts_in_different
     };
     assert_ne!(folder("hack.woff"), folder("Hack.woff"));
     assert_eq!(folder("Hack.woff"), folder("Hack.woff"), "the same font has the same folder each time");
+}
+
+/// A portable copy's record, left when the copy went back to the user's folders. The web font's
+/// plain copy is in that record's folder, which the user may delete.
+#[test]
+fn another_record_s_fonts_are_kept_on_this_one_or_turned_off_and_leave_the_other() {
+    for keep in [true, false] {
+        let setup = Setup::new(if keep { "svc-record-kept" } else { "svc-record-off" });
+        let files = vec![sound(setup.font("Hack.ttf", HACK_REGULAR)), sound(setup.font("Ubuntu.woff", &woff(UBUNTU_LIGHT)))];
+        let faces: Vec<FaceId> = files.iter().map(|file| file.faces[0].id).collect();
+        let other = temp_dir(if keep { "svc-record-kept-other" } else { "svc-record-off-other" });
+        let os = Arc::new(Fake::default());
+        run(&setup.start_in(other.clone(), files.clone(), &os, Catalog::of_files(Vec::new())), Request::Activate(faces.clone()));
+        assert_eq!(os.registered().len(), 2, "the other copy activated them");
+
+        let service = setup.start(files, &os);
+        run(&service, Request::TakeRecord { record: other.clone(), keep });
+        let state = service.state();
+        let wanted = if keep { FaceState::Active } else { FaceState::Inactive };
+        assert!(faces.iter().all(|face| *state.face(*face) == wanted), "keep: {keep}, {:?}", faces.iter().map(|face| state.face(*face)));
+        assert_eq!((os.registered().len(), state.error.clone()), (if keep { 2 } else { 0 }, None));
+        assert!(os.registered().iter().all(|artifact| !artifact.file().starts_with(&other)), "no font needs the other folder");
+        let left = LedgerStore::new(&other).load().unwrap();
+        assert!(left.files.is_empty() && left.intents.is_empty(), "the other record lists none");
+    }
+}
+
+/// A record another process manages is left alone, and so are its fonts.
+#[test]
+fn a_record_in_use_is_not_taken_over() {
+    let setup = Setup::new("svc-record-in-use");
+    let file = sound(setup.font("Hack.ttf", HACK_REGULAR));
+    let face = file.faces[0].id;
+    let other = temp_dir("svc-record-in-use-other");
+    let os = Arc::new(Fake::default());
+    let holder = setup.start_in(other.clone(), vec![file.clone()], &os, Catalog::of_files(Vec::new()));
+    run(&holder, Request::Activate(vec![face]));
+
+    let service = setup.start(vec![file], &os);
+    run(&service, Request::TakeRecord { record: other.clone(), keep: false });
+    assert!(service.state().error.is_some(), "the user hears that it did not work");
+    assert_eq!(os.registered().len(), 1);
+    assert!(LedgerStore::new(&other).load().unwrap().wants(face));
 }

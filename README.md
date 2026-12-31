@@ -180,6 +180,10 @@ to move FontCraft or to update it by hand.
 - Fonts you activate are registered with Windows for your user, as other programs could not see
   them otherwise. Deactivate them before you delete the folder. On another computer FontCraft
   starts with no active fonts, and copies no font there by itself.
+- To use the normal per-user folders instead, delete the files `portable` and `portable.txt`. If fonts
+  you activated are still active, FontCraft asks at its next start whether to keep them active, which
+  adds their folders to your library, or to turn them off. Keep the folder `config` until then.
+  `fontcraft --deactivate-all` turns them off without asking.
 - Fonts you install from the catalogue for other programs (the default, and "Make available to all
   apps") are also copied to the Windows user font folder in `AppData`,
   `%LOCALAPPDATA%\Microsoft\Windows\Fonts\Craft`. Deactivating doesn't remove those copies: remove

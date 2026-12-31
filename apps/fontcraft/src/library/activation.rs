@@ -75,6 +75,60 @@ fn left_from(place: &DataPlace, old: Option<&Path>, installed: Option<&Path>) ->
     left.then(|| old.to_path_buf())
 }
 
+/// The fonts this copy activated while it was portable, which it left on that record as it went back
+/// to the user's folders: they are still active, and the user's record doesn't have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftPortable {
+    /// The folder of the record.
+    pub record: PathBuf,
+    /// The folder of the library's data the copy had then.
+    library: PathBuf,
+    /// How many fonts are on the record.
+    pub fonts: usize,
+    /// The files they are in.
+    files: Vec<PathBuf>,
+}
+
+impl LeftPortable {
+    /// What this copy left behind, if anything.
+    pub fn find() -> Option<LeftPortable> {
+        LeftPortable::at(&prefs::left_portable_place()?)
+    }
+
+    /// What is on the record of `place`. A record a copy still manages is not left behind: it runs
+    /// on after its markers were deleted.
+    pub(super) fn at(place: &DataPlace) -> Option<LeftPortable> {
+        let DataPlace::At { activation: Some(record), library, .. } = place else { return None };
+        let ledger = match LedgerStore::new(record).load() {
+            Ok(ledger) => ledger,
+            Err(e) => {
+                log::warn!("the record of the fonts activated in the portable version can't be read: {e:?}");
+                return None;
+            }
+        };
+        if ledger.files.is_empty() || !ActivationLock::acquire(record).held() {
+            return None;
+        }
+        let files: Vec<PathBuf> = ledger.files.into_iter().map(|file| file.path).collect();
+        Some(LeftPortable { record: record.clone(), library: library.clone(), fonts: ledger.intents.len().max(files.len()), files })
+    }
+
+    /// The folders a library of `roots` needs to have the fonts: the ones the portable copy's library
+    /// had them from, or else the folders the files are in.
+    pub fn folders(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        let theirs = super::roots_of(&craft_font_library::MarksStore::open(&self.library));
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for file in self.files.iter().filter(|file| file.exists()) {
+            if roots.iter().chain(&folders).any(|root| file.starts_with(root)) {
+                continue;
+            }
+            let from = theirs.iter().find(|root| file.starts_with(root)).map(PathBuf::as_path);
+            folders.extend(from.or_else(|| file.parent()).map(Path::to_path_buf));
+        }
+        folders
+    }
+}
+
 /// Deactivates every font on the record in the folder `record`, as [`record_dir`] found it, and
 /// returns how many files that were; `None` without a record. A folder that can't be looked at,
 /// or a file where it should be, is an error: the fonts on it may still be active.
@@ -164,6 +218,8 @@ pub struct Setup {
     store_dir: Option<PathBuf>,
     /// The old record that lists fonts this copy can't turn off ([`left_on_old_record`]).
     elsewhere: Option<PathBuf>,
+    /// The fonts left active when this copy stopped being portable.
+    left_portable: Option<LeftPortable>,
 }
 
 impl Setup {
@@ -187,7 +243,8 @@ impl Setup {
         let Some(dir) = dir else { return Setup::disabled(places, installed, store_dir, why) };
         let (os, link_dir) = system_backend();
         let elsewhere = left_on_old_record(place);
-        Setup { os, dir, catalog: system_catalog(), places, link_dir, scratch: None, installed, store_dir, elsewhere }
+        let left_portable = LeftPortable::find();
+        Setup { os, dir, catalog: system_catalog(), places, link_dir, scratch: None, installed, store_dir, elsewhere, left_portable }
     }
 
     /// Activation that changes nothing, with its ledger in a scratch folder that goes when the
@@ -207,6 +264,7 @@ impl Setup {
             installed,
             store_dir,
             elsewhere: None,
+            left_portable: None,
         }
     }
 
@@ -224,6 +282,7 @@ impl Setup {
             installed: Arc::new(Catalog::of_files(installed)),
             store_dir: None,
             elsewhere: None,
+            left_portable: None,
         }
     }
 
@@ -443,6 +502,8 @@ pub struct Activation {
     outcome: Option<Outcome>,
     /// The old record whose fonts this copy can't turn off ([`left_on_old_record`]).
     elsewhere: Option<PathBuf>,
+    /// The fonts left active when this copy stopped being portable, until the user is asked.
+    pub(super) left_portable: Option<LeftPortable>,
     // Dropped after the service, whose worker holds the folder.
     _scratch: Option<Scratch>,
 }
@@ -450,7 +511,7 @@ pub struct Activation {
 impl Activation {
     /// Starts the worker of `setup` over `snapshot`; it calls `wake` when it publishes a state.
     pub fn start(setup: Setup, snapshot: Arc<Snapshot>, wake: craft_font_library::Wake) -> Activation {
-        let Setup { os, dir, catalog, places, link_dir, scratch, elsewhere, .. } = setup;
+        let Setup { os, dir, catalog, places, link_dir, scratch, elsewhere, left_portable, .. } = setup;
         let generation = snapshot.generation;
         let service = ActivationService::start(Config { dir, os, catalog, places, link_dir, snapshot }, wake);
         Activation {
@@ -462,6 +523,7 @@ impl Activation {
             batch: None,
             outcome: None,
             elsewhere,
+            left_portable,
             _scratch: scratch,
         }
     }
