@@ -6131,6 +6131,35 @@ fn a_dot_that_is_off_half_on_on_empty_or_of_installed_fonts_is_drawn_unlike_the_
     assert_eq!(kinds("Empty"), [DotPart::Ring], "the dot of a collection without fonts is a bare ring");
 }
 
+/// A collection of a font that activation can't handle is not an empty one, though its dot does nothing.
+#[test]
+fn a_collection_of_a_font_that_cannot_be_activated_is_not_drawn_as_an_empty_one() {
+    let (fonts, ledger) = (temp_folder("odd-dot"), temp_folder("odd-dot-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    fake.fail(fonts.0.join("Hack-Regular.ttf"), OsError::Unsupported("not here".to_owned()));
+    let odd = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        let faces = view::faces_of(&library.snapshot, std::slice::from_ref(&hack));
+        for (name, faces) in [("Odd", faces.clone()), ("Empty", Vec::new())] {
+            let id = library.marks.create_collection(name, 0).expect("the collection is made");
+            library.marks.add_to_collection(id, &faces).expect("it takes the fonts");
+        }
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+        faces[0]
+    };
+    let refused = |library: &Library| matches!(library.activation.state().face(odd), craft_font_activation::FaceState::Unsupported(_));
+    settle_library_until(&mut fx, &shared, refused);
+    assert!(refused(shared.borrow().as_ref().expect("open")), "the system can't activate the font");
+    fx.room(vec2(1120.0, 1000.0)).settle();
+    fx.settle();
+    let mut faint = |name: &str| dot_parts(&mut fx, &format!("Activate {name}")).iter().any(|(part, _)| *part == DotPart::Faint);
+    assert!(faint("Odd"), "the collection has a font");
+    assert!(!faint("Empty"), "the other has none");
+}
+
 #[test]
 fn a_dot_s_faint_fill_takes_on_the_fill_its_row_has_under_the_pointer() {
     use craft::theme::over;

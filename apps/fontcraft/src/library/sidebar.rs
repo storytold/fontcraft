@@ -661,14 +661,17 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                     let swatch = colour.and_then(|colour| marks_ui::swatch(&inks.colours, colour));
                     let installed = swatch.and_then(|(at, _)| inks.installed.get(at)).copied().unwrap_or(inks.installed_plain);
                     let faint = swatch.and_then(|(at, _)| inks.faint.get(at)).copied().unwrap_or(inks.faint_plain);
+                    // A font activation can't handle is in no count of the dot, but it is a font.
+                    let empty = is_empty(dot) && entry.count.unwrap_or(0) == 0;
                     if let Some((_, colour)) = swatch {
                         row = row.stripe(DataColor::new(colour.egui()), StrokeWidth::Heavy);
-                        if is_empty(dot) {
+                        if empty {
                             row = row.ink(RowInk::Muted);
                         }
                     }
                     let colour = swatch.map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])));
-                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, DotFills { installed, faint });
+                    let fills = DotFills { installed, faint: (!empty).then_some(faint) };
+                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, fills);
                     let (view, pressed) = (view.clone(), &pressed);
                     row = row.lead_column(LeadColumn::new(Label::Empty).field(dot, move |out| {
                         if let Some(&on) = out.value() {
@@ -862,7 +865,7 @@ fn activation_dot(
     let value = dot_value((on, total, installed));
     let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
     dot.installed = only_installed.then_some(fills.installed);
-    dot.faint = (!is_empty((on, total, installed))).then_some(fills.faint);
+    dot.faint = fills.faint;
     let tip = match refused {
         _ if only_installed => Some(words.installed_always.clone()),
         Some(why) => Some(why.clone()),
@@ -956,8 +959,8 @@ fn faint_share(cx: &StyleCx<'_>, colour: StyleColor, fills: &[Rgba], least: f64)
 struct DotFills {
     /// The dark tone of the dot whose fonts are all installed on the system.
     installed: StyleColor,
-    /// The fill of the part that isn't on.
-    faint: Faint,
+    /// The fill of the part that isn't on; none in a row without a font.
+    faint: Option<Faint>,
 }
 
 /// The colours the dots of the selected row, or of the other rows, are painted in, each as it reads on the row's fills.
