@@ -12327,7 +12327,8 @@ fn the_styles_tab_says_to_deactivate_a_font_first_only_while_it_is_active() {
     // The library's Ubuntu is installed too.
     let installed = system.0.join(UBUNTU_FILE);
     std::fs::write(&installed, UBUNTU_LIGHT).expect("an installed font is written");
-    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![installed]);
+    let os = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &os, vec![installed]);
     let note = LibraryWords::default().styles_windows_note.as_str().to_owned();
     let is = |library: &Library, name: &str, state: &craft_font_activation::FaceState| {
         let face = library.snapshot.family(&family(library, name)).and_then(|family| library.snapshot.faces_of(family).first());
@@ -12355,4 +12356,22 @@ fn the_styles_tab_says_to_deactivate_a_font_first_only_while_it_is_active() {
     show(&mut fx, "Hack");
     assert!(is(shared.borrow().as_ref().expect("open"), "Hack", &craft_font_activation::FaceState::Active));
     assert_eq!(on_screen(&fx, &note), cfg!(windows), "only Windows keeps an active font's file in place: {:?}", seen(&fx));
+
+    // A font the system won't let go of is still held.
+    for artifact in os.registered() {
+        os.fail(artifact.file(), OsError::Failed("in use".into()));
+    }
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.change_activation(&Target::Families(vec![family(library, "Hack")]), super::activation::Change::Deactivate);
+    }
+    let failed = |library: &Library| {
+        let face = library.snapshot.family(&family(library, "Hack")).and_then(|family| library.snapshot.faces_of(family).first());
+        face.is_some_and(|face| matches!(library.activation.state().face(face.id), craft_font_activation::FaceState::Failed(_)))
+    };
+    settle_library_until(&mut fx, &shared, failed);
+    assert!(failed(shared.borrow().as_ref().expect("open")), "the system refuses to let go of the font");
+    show(&mut fx, "Hack");
+    assert_eq!(on_screen(&fx, &note), cfg!(windows), "its file still can't be moved: {:?}", seen(&fx));
 }

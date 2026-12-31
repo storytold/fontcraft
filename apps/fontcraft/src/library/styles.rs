@@ -34,11 +34,10 @@ const GROWTH_CAP: f32 = 2.0;
 /// The height of a sample's band over its size in points.
 const BAND: f32 = 1.6;
 
-/// Whether FontCraft has a face in `state` registered, which keeps its file from being moved on
-/// Windows until it is deactivated. A face that isn't wanted counts while another face of its file
-/// is active.
-fn holds_file(state: &FaceState) -> bool {
-    matches!(state, FaceState::Active | FaceState::Implied)
+/// Whether FontCraft has a file of one of `faces` registered, which keeps it from being moved on
+/// Windows until it is deactivated: also while that waits its turn, or after the system refused it.
+fn holds_file(state: &ActivationState, faces: &[&FaceRecord]) -> bool {
+    state.registered().values().flatten().any(|held| faces.iter().any(|face| face.id == *held))
 }
 
 /// Shows the faces of the family `key`, one block each: the style's name, then its sample across
@@ -50,7 +49,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key
     let faces: Vec<&FaceRecord> = snapshot.faces_of(family).iter().collect();
     let name = family.name.to_string();
 
-    if cfg!(windows) && faces.iter().any(|face| holds_file(library.activation.state().face(face.id))) {
+    if holds_file(library.activation.state(), &faces) && cfg!(windows) {
         Notice::new(Tone::Info, words.styles_windows_note.clone()).layout(NoticeLayout::Bar).show(ui);
     }
     if faces.is_empty() {
