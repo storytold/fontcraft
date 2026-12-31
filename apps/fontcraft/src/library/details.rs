@@ -342,7 +342,8 @@ fn fill(ui: &mut Ui, library: &mut Library) {
     let mut preview = std::mem::take(&mut library.details.preview);
     preview.of(&key);
     library.refresh_sources(&words);
-    scrolls::panel(ui, words.details.clone(), |ui, visible| {
+    // The header and the tabs stay in view while the tab's content scrolls.
+    let top = |ui: &mut Ui, library: &mut Library| {
         header(ui, library, &snapshot, family, &words);
         activation_line(ui, library, &snapshot, family, &words, focus);
         marks(ui, library, &snapshot, family, &words);
@@ -364,18 +365,17 @@ fn fill(ui: &mut Ui, library: &mut Library) {
         if let Some(picked) = picked_tab {
             tab = picked;
         }
-        match tab {
-            DetailsTab::Styles => styles::show(ui, library, &words, &key),
-            DetailsTab::Info => info(ui, library, &snapshot, family, &words),
-            DetailsTab::Glyphs => bounded(ui, visible, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Test if tabs::test::fills_pane(library) => {
-                bounded(ui, visible, |ui| tabs::test::show(ui, library, &words, &key, &mut preview))
-            }
-            DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
-            DetailsTab::Features => bounded(ui, visible, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Variable => bounded(ui, visible, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
-        }
+        tab
+    };
+    scrolls::panel_under(ui, words.details.clone(), library, top, |ui, library, tab, visible| match tab {
+        DetailsTab::Styles => styles::show(ui, library, &words, &key),
+        DetailsTab::Info => info(ui, library, &snapshot, family, &words),
+        DetailsTab::Glyphs => bounded(ui, visible, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
+        DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, visible, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
+        DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
+        DetailsTab::Features => bounded(ui, visible, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
+        DetailsTab::Variable => bounded(ui, visible, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+        DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
     });
     library.details.preview = preview;
     if let Some(picked) = picked_tab {
