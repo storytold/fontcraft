@@ -12318,3 +12318,60 @@ fn the_features_tab_is_no_taller_than_the_pane_s_view_when_the_header_does_not_f
     assert!(moved > 0.0, "the tab body takes a view of its own, so the pane scrolls: {moved}");
     assert!(moved <= strip.bottom() - pane.top(), "the pane scrolls no further than the header ({moved}) in {pane:?}, strip {strip:?}");
 }
+
+/// The Styles tab's note about moving a file is only for a font that FontCraft holds: an installed
+/// one can't be deactivated here.
+#[test]
+fn the_styles_tab_says_to_deactivate_a_font_first_only_while_it_is_active() {
+    let (fonts, ledger, system) = (temp_folder("held-note"), temp_folder("held-note-ledger"), temp_folder("held-note-system"));
+    // The library's Ubuntu is installed too.
+    let installed = system.0.join(UBUNTU_FILE);
+    std::fs::write(&installed, UBUNTU_LIGHT).expect("an installed font is written");
+    let os = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &os, vec![installed]);
+    let note = LibraryWords::default().styles_windows_note.as_str().to_owned();
+    let is = |library: &Library, name: &str, state: &craft_font_activation::FaceState| {
+        let face = library.snapshot.family(&family(library, name)).and_then(|family| library.snapshot.faces_of(family).first());
+        face.is_some_and(|face| library.activation.state().face(face.id) == state)
+    };
+    let show = |fx: &mut Fixture, name: &str| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, name));
+            library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Styles);
+        }
+        fx.settle();
+        fx.settle();
+    };
+
+    settle_library_until(&mut fx, &shared, |library| is(library, "Ubuntu", &craft_font_activation::FaceState::Installed));
+    assert!(is(shared.borrow().as_ref().expect("open"), "Ubuntu", &craft_font_activation::FaceState::Installed), "the font is found installed");
+    show(&mut fx, "Ubuntu");
+    assert!(!on_screen(&fx, &note), "an installed font can't be deactivated here: {:?}", seen(&fx));
+
+    show(&mut fx, "Hack");
+    assert!(!on_screen(&fx, &note), "an inactive font's file can be moved: {:?}", seen(&fx));
+    activate_hack(&mut fx, &shared);
+    show(&mut fx, "Hack");
+    assert!(is(shared.borrow().as_ref().expect("open"), "Hack", &craft_font_activation::FaceState::Active));
+    assert_eq!(on_screen(&fx, &note), cfg!(windows), "only Windows keeps an active font's file in place: {:?}", seen(&fx));
+
+    // A font the system won't let go of is still held.
+    for artifact in os.registered() {
+        os.fail(artifact.file(), OsError::Failed("in use".into()));
+    }
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.change_activation(&Target::Families(vec![family(library, "Hack")]), super::activation::Change::Deactivate);
+    }
+    let failed = |library: &Library| {
+        let face = library.snapshot.family(&family(library, "Hack")).and_then(|family| library.snapshot.faces_of(family).first());
+        face.is_some_and(|face| matches!(library.activation.state().face(face.id), craft_font_activation::FaceState::Failed(_)))
+    };
+    settle_library_until(&mut fx, &shared, failed);
+    assert!(failed(shared.borrow().as_ref().expect("open")), "the system refuses to let go of the font");
+    show(&mut fx, "Hack");
+    assert_eq!(on_screen(&fx, &note), cfg!(windows), "its file still can't be moved: {:?}", seen(&fx));
+}
