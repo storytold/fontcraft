@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft::egui::epaint::text::PlacedRow;
@@ -23,7 +23,7 @@ use craft::ui::fonts::{FaceBytes, FaceState, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, PaintShape, StrokeWidth};
 use craft::ui::style::DataColor;
 use craft_font_library::webfont::MAX_UNPACKED;
-use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, font_bytes};
+use craft_font_library::{Coverage, FaceId, FaceRecord, Family, FileKey, Snapshot, WebFont, font_bytes};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::samples::reads_rtl;
@@ -63,8 +63,9 @@ type LastCut = (String, Arc<CutChars>);
 
 #[derive(Clone, Default)]
 pub struct FaceLoader {
-    /// The bytes of the files read, while any face the registry keeps holds them.
-    files: Arc<Mutex<HashMap<PathBuf, Weak<[u8]>>>>,
+    /// The bytes of the files read, while any face the registry keeps holds them. A file put in
+    /// another's place has a key of its own, so its faces never get the bytes of the one before it.
+    files: Arc<Mutex<HashMap<FileKey, Weak<[u8]>>>>,
     /// The cut characters of each sample text a large file's face was drawn with, so a text drawn
     /// every frame is not worked out again.
     cut_chars: Arc<Mutex<HashMap<String, Arc<CutChars>>>>,
@@ -76,9 +77,9 @@ pub struct FaceLoader {
 }
 
 impl FaceLoader {
-    /// The bytes of the file at `path` (a web font's plain font), shared with the faces that hold them.
-    pub fn bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
-        read_shared(&self.files, path)
+    /// The bytes of the file `key` (a web font's plain font), shared with the faces that hold them.
+    pub fn bytes(&self, key: &FileKey) -> Option<Arc<[u8]>> {
+        read_shared(&self.files, key)
     }
 
     /// The face of `face` in `snapshot` that draws `text`, from its preferred copy; `at` is the
@@ -97,9 +98,9 @@ impl FaceLoader {
         let state = if len <= whole_file_max {
             at.document_face(&whole, || {
                 let files = Arc::clone(&self.files);
-                let path = file.key.path.clone();
+                let key = file.key.clone();
                 let (index, coords) = (scanned.index, scanned.variations.clone());
-                move || Some(FaceBytes::new(read_shared(&files, &path)?, index).coords(coords))
+                move || Some(FaceBytes::new(read_shared(&files, &key)?, index).coords(coords))
             })
         } else if self.too_large.lock().unwrap_or_else(PoisonError::into_inner).contains(&face.id) {
             return Shown::TooLarge;
@@ -206,25 +207,25 @@ fn cut_load(source: CutSource, coords: Vec<([u8; 4], f32)>, chars: Arc<CutChars>
     }
 }
 
-/// The bytes of the file at `path`: the ones a face still holds, or read now, a web font unpacked.
-fn read_shared(files: &Mutex<HashMap<PathBuf, Weak<[u8]>>>, path: &Path) -> Option<Arc<[u8]>> {
-    if let Some(bytes) = files.lock().unwrap_or_else(PoisonError::into_inner).get(path).and_then(Weak::upgrade) {
+/// The bytes of the file `key`: the ones a face still holds, or read now, a web font unpacked.
+fn read_shared(files: &Mutex<HashMap<FileKey, Weak<[u8]>>>, key: &FileKey) -> Option<Arc<[u8]>> {
+    if let Some(bytes) = files.lock().unwrap_or_else(PoisonError::into_inner).get(key).and_then(Weak::upgrade) {
         return Some(bytes);
     }
-    let bytes: Arc<[u8]> = match craft_font_library::font_bytes(path) {
+    let bytes: Arc<[u8]> = match craft_font_library::font_bytes(&key.path) {
         Ok(bytes) => bytes.into(),
         Err(e) => {
-            log::debug!("library face {}: {e}", path.display());
+            log::debug!("library face {}: {e}", key.path.display());
             return None;
         }
     };
     let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
     // Two loads of one file may race; the second keeps the first one's bytes.
-    if let Some(held) = files.get(path).and_then(Weak::upgrade) {
+    if let Some(held) = files.get(key).and_then(Weak::upgrade) {
         return Some(held);
     }
     files.retain(|_, held| held.strong_count() > 0);
-    files.insert(path.to_path_buf(), Arc::downgrade(&bytes));
+    files.insert(key.clone(), Arc::downgrade(&bytes));
     Some(bytes)
 }
 
@@ -916,6 +917,31 @@ mod tests {
         assert!(cut.bytes.len() as u64 * 4 < file, "the registry holds far less than the file");
         let (key, whole) = drawn(file);
         assert!(!key.contains(" cut:") && whole.bytes.len() as u64 == file, "a file at the limit is drawn whole");
+    }
+
+    #[test]
+    fn a_font_put_in_the_place_of_another_is_drawn_and_read_from_its_own_file() {
+        let fonts = temp_folder("faces-replaced");
+        let path = fonts.0.join("Font.ttf");
+        let roots = [fonts.0.clone()];
+        let (loader, registry) = (FaceLoader::default(), Loads::default());
+        // What the sample is drawn from, and what the Glyphs and Info tabs read. The registry keeps
+        // the face before, as it does while its budget lasts.
+        let read = |font: &[u8]| {
+            std::fs::write(&path, font).expect("a font is written");
+            let snapshot = Snapshot::build(0, &roots, Arc::new(Installed::default()), scan(&roots).into_iter().map(Arc::new));
+            let face = snapshot.families.first().and_then(|family| snapshot.faces_of(family).first()).expect("the face is listed");
+            assert!(matches!(loader.shown(&registry, &snapshot, face, "Hamburg"), Shown::Ready(_)), "the sample is drawn");
+            let drawn = registry.document_face_bytes(&format!("lib:{}", face.id)).expect("the face is loaded").bytes;
+            let (file, _) = snapshot.preferred(face).expect("the face has a file");
+            (drawn, loader.bytes(&file.key).expect("the file is read"))
+        };
+        for font in [HACK_REGULAR, epaint_default_fonts::UBUNTU_LIGHT] {
+            let (drawn, bytes) = read(font);
+            assert!(*drawn == *font, "the sample is drawn from the file that is there now");
+            assert!(*bytes == *font, "the glyphs and facts are those of the file that is there now");
+            assert!(Arc::ptr_eq(&drawn, &bytes), "one file's bytes are shared");
+        }
     }
 
     /// Right to left on, a sample at the start keeps to the right whatever it reads; off, to the side

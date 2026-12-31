@@ -524,10 +524,10 @@ impl Glyphs {
             return Load::Unavailable;
         };
         shown.face = Some((face.id, Load::Loading));
-        let (id, path, index, scripts) = (face.id, file.key.path.clone(), scanned.index, face.scripts);
+        let (id, key, index, scripts) = (face.id, file.key.clone(), scanned.index, face.scripts);
         let (held, loader, wake) = (Arc::clone(&self.shown), self.loader.clone(), Arc::clone(&self.wake));
         let job = move || {
-            let read = loader.bytes(&path).and_then(|bytes| GlyphFace::read(bytes, index, scripts));
+            let read = loader.bytes(&key).and_then(|bytes| GlyphFace::read(bytes, index, scripts));
             let load = read.map_or(Load::Unavailable, |face| Load::Ready(Arc::new(face)));
             let mut shown = held.lock().unwrap_or_else(PoisonError::into_inner);
             // A face asked for since then keeps its place.
