@@ -5963,12 +5963,18 @@ fn dot_marks(fx: &mut Fixture, name: &str) -> Vec<craft::egui::Color32> {
     dot_parts(fx, name).into_iter().filter(|(part, _)| *part != DotPart::Faint).map(|(_, ink)| ink).collect()
 }
 
-/// The least contrast between the faint fill of the dot named `name` and the rest of it; `None` for a dot without one.
-fn faint_contrast(fx: &mut Fixture, name: &str) -> Option<f64> {
+/// The faint fill of the dot named `name` as it shows on a row filled with `ground`; `None` for a dot without one.
+fn faint_shown(fx: &mut Fixture, name: &str, ground: craft::theme::Rgba) -> Option<craft::theme::Rgba> {
+    let (_, faint) = dot_parts(fx, name).into_iter().find(|(part, _)| *part == DotPart::Faint)?;
+    Some(craft::theme::over(craft::theme::Rgba::from(faint), ground))
+}
+
+/// The least contrast between the faint fill of the dot named `name` on a row filled with `ground` and the rest of the
+/// dot; `None` for a dot without one.
+fn faint_contrast(fx: &mut Fixture, name: &str, ground: craft::theme::Rgba) -> Option<f64> {
+    let faint = faint_shown(fx, name, ground)?;
     let solid = |ink: craft::egui::Color32| craft::theme::Rgba([ink.r(), ink.g(), ink.b(), 255]);
-    let (faint, marks): (Vec<_>, Vec<_>) = dot_parts(fx, name).into_iter().partition(|(part, _)| *part == DotPart::Faint);
-    let faint = solid(faint.first()?.1);
-    Some(marks.iter().map(|(_, ink)| craft::theme::contrast_ratio(solid(*ink), faint)).fold(f64::INFINITY, f64::min))
+    Some(dot_marks(fx, name).into_iter().map(|ink| craft::theme::contrast_ratio(solid(ink), faint)).fold(f64::INFINITY, f64::min))
 }
 
 #[test]
@@ -6123,6 +6129,27 @@ fn a_dot_that_is_off_half_on_on_empty_or_of_installed_fonts_is_drawn_unlike_the_
     let kinds = |name: &str| drawn.iter().find(|(of, _)| *of == name).expect("listed").1.iter().map(|(part, _)| *part).collect::<Vec<_>>();
     assert!(kinds("None").contains(&DotPart::Faint), "a dot that is off is filled faintly");
     assert_eq!(kinds("Empty"), [DotPart::Ring], "the dot of a collection without fonts is a bare ring");
+}
+
+#[test]
+fn a_dot_s_faint_fill_takes_on_the_fill_its_row_has_under_the_pointer() {
+    use craft::theme::over;
+    let (fonts, ledger, system) = (temp_folder("faint-hover"), temp_folder("faint-hover-ledger"), temp_folder("faint-hover-system"));
+    let (mut fx, _shared) = library_with_every_dot(&fonts, &ledger, &system);
+    for name in ["Some", "None"] {
+        let row = sidebar_row(&fx, name).unwrap_or_else(|| panic!("{name} has its row: {:?}", seen(&fx))).0.rect;
+        let mut shown = |to: craft::egui::Pos2, hovered: bool| {
+            fx.frame(vec![pointer::moved(to)]);
+            fx.settle();
+            let ground = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| {
+                let colors = &cx.tokens.color;
+                if hovered { over(colors.state.hover, colors.surface.chrome) } else { colors.surface.chrome }
+            });
+            faint_shown(&mut fx, &format!("Activate {name}"), ground).expect("the part that is off is filled faintly")
+        };
+        let (rest, hovered) = (shown(craft::egui::pos2(-10.0, -10.0), false), shown(row.center(), true));
+        assert_ne!(rest, hovered, "{name}: the fill is lit with its row");
+    }
 }
 
 #[test]
@@ -9896,7 +9923,7 @@ fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_
                     let inks = dot_marks(&mut fx, "Activate Posters");
                     assert!(!inks.is_empty(), "the dot is painted");
                     // A half-filled dot tells its state by its two halves, so they are clearly unlike.
-                    let halves = faint_contrast(&mut fx, "Activate Posters").expect("a dot that is off is filled faintly");
+                    let halves = faint_contrast(&mut fx, "Activate Posters", ground).expect("a dot that is off is filled faintly");
                     if halves < non_text_contrast_min(contrast) / 2.0 {
                         low.push(format!("{theme} {mode:?} {contrast:?} {hex} selected {selected} hovered {hovered}: faint fill {halves:.2}"));
                     }

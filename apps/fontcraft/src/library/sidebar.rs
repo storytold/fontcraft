@@ -904,6 +904,8 @@ pub struct ActivationDotStyle {
     disabled: StyleColor,
     /// The sidebar's surface, which a collection's colour fades into while disabled.
     surface: StyleColor,
+    /// No colour: what the faint fill fades into, so the row's own fill shows through it.
+    clear: StyleColor,
 }
 
 /// The dot's radius as a share of its side: it fills its field.
@@ -926,24 +928,26 @@ fn row_fills(colors: &ColorTokens, selected: bool) -> [Rgba; 3] {
     fills.map(|fill| over(fill, colors.surface.chrome))
 }
 
-/// The faint fill of a dot: a share of the dot's own colour over the row's fill.
+/// The faint fill of a dot: a share of the dot's own colour, painted over whatever fill the row has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Faint {
     /// The share of the colour while some fonts are on.
     on: f32,
     /// The share of it while none is.
     off: f32,
-    /// The row's fill at rest.
-    ground: StyleColor,
 }
 
-/// The share of `colour` in the faint fill on the row's fill `ground`: [`FAINT_SHARE`], or less where `colour` is so
-/// close to the row's fill that it wouldn't stand out from more.
-fn faint_share(cx: &StyleCx<'_>, colour: StyleColor, ground: Rgba, least: f64) -> f32 {
+/// The share of `colour` in the faint fill on each of the row's `fills`: [`FAINT_SHARE`], or less where `colour` is so
+/// close to one of them that it wouldn't stand out from more.
+fn faint_share(cx: &StyleCx<'_>, colour: StyleColor, fills: &[Rgba], least: f64) -> f32 {
     const STEPS: u8 = 6;
-    let solid = over(Rgba::from(colour.egui()), ground);
-    let filled = |share: f32| Rgba::from(cx.color(solid).mix(cx.color(ground), 1.0 - share).egui());
-    let stands_out = |share: f32| contrast_ratio(solid, filled(share)) >= least * FAINT_CONTRAST;
+    let stands_out = |share: f32| {
+        fills.iter().all(|&ground| {
+            let solid = over(Rgba::from(colour.egui()), ground);
+            let filled = Rgba::from(cx.color(solid).mix(cx.color(ground), 1.0 - share).egui());
+            contrast_ratio(solid, filled) >= least * FAINT_CONTRAST
+        })
+    };
     (1..=STEPS).rev().map(|step| FAINT_SHARE * f32::from(step) / f32::from(STEPS)).find(|&share| stands_out(share)).unwrap_or(0.0)
 }
 
@@ -981,11 +985,7 @@ impl RowInks {
                 cx.color(marks_ui::readable(Rgba::from(toned.egui()), &fills, least))
             };
             let tones = colours.iter().map(|&(_, on)| installed(on)).collect();
-            let faint = |on: StyleColor, off: StyleColor| Faint {
-                on: faint_share(cx, on, fills[0], least),
-                off: faint_share(cx, off, fills[0], least),
-                ground: cx.color(fills[0]),
-            };
+            let faint = |on: StyleColor, off: StyleColor| Faint { on: faint_share(cx, on, &fills, least), off: faint_share(cx, off, &fills, least) };
             RowInks {
                 installed: tones,
                 installed_plain: installed(cx.tone(Tone::Good)),
@@ -1070,6 +1070,7 @@ impl Component for ActivationDot {
             on: cx.tone(Tone::Good),
             disabled: cx.color(colors.text.disabled),
             surface: cx.color(colors.surface.chrome),
+            clear: cx.color(Rgba::TRANSPARENT),
         }
     }
 
@@ -1122,7 +1123,7 @@ impl Component for ActivationDot {
         // A disabled dot's colour is already dimmed, so its faint fill is too.
         let faint = |colour: StyleColor, share: fn(&Faint) -> f32| {
             if let Some(faint) = &self.faint {
-                draw.fill(&within, colour.mix(faint.ground, 1.0 - share(faint)));
+                draw.fill(&within, colour.mix(style.clear, 1.0 - share(faint)));
             }
         };
         match (self.installed, cx.mixed, cx.value().copied().unwrap_or(false)) {
