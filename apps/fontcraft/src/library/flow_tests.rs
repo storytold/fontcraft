@@ -2419,6 +2419,72 @@ fn a_damaged_style_says_so_in_one_line_instead_of_a_sample_and_cannot_be_activat
     assert!(on_screen(&fx, "Integrity"), "the damaged style is open: {:?}", seen(&fx));
 }
 
+#[test]
+fn a_damaged_style_s_details_button_opens_it_in_info_also_where_info_shows_an_undamaged_copy() {
+    let (fonts, ledger) = (temp_folder("details-opens"), temp_folder("details-opens-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // Hack in a collection file with a damaged font, listed first, and alone in the folder shown,
+    // beside a second style.
+    let (both, folder) = (fonts.0.join("Both.ttc"), fonts.0.join("Good"));
+    let damaged = with_table(&hack_named("Heck"), b"maxp", |table| table[4] = table[4].wrapping_add(1));
+    std::fs::write(&both, collection_file(&[HACK_REGULAR, &damaged])).expect("the collection file is written");
+    std::fs::create_dir_all(&folder).expect("the folder is made");
+    std::fs::rename(fonts.0.join("Hack-Regular.ttf"), folder.join("Hack-Regular.ttf")).expect("the font is moved");
+    std::fs::write(folder.join("Hack-Edited.ttf"), edited(HACK_REGULAR)).expect("a second style is written");
+    wait_for_files(&mut fx, &shared, &[both.clone(), folder.join("Hack-Regular.ttf"), folder.join("Hack-Edited.ttf")]);
+    let style = {
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        let file = |path: &std::path::Path| library.snapshot.files.iter().find(|file| file.key.path == path).expect("the file is listed").clone();
+        assert!(matches!(file(&both).check, Some(craft_font_library::Check::Damaged(_))), "the collection file is damaged");
+        let family = library.snapshot.family(&family(library, "Hack")).expect("the family");
+        let in_both = |face: &&craft_font_library::FaceRecord| {
+            library.snapshot.copies(face).iter().any(|&copy| library.snapshot.scanned(copy).is_some_and(|(file, _)| file.key.path == both))
+        };
+        library.snapshot.faces_of(family).iter().find(in_both).expect("the style in both files").id
+    };
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.settings.lock().update(|prefs| prefs.copies.chosen = vec![both.clone()]);
+        library.send_copy_choices();
+    }
+    settle_library_until(&mut fx, &shared, |library| {
+        let face = library.snapshot.face(style).expect("the style");
+        library.snapshot.preferred(face).is_some_and(|(file, _)| file.key.path == both)
+    });
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.place = Place::Library(View::Folder(folder.clone()));
+        library.selection = Selection::single(family(library, "Hack"));
+        let shown = library.file_shown(&library.snapshot, library.snapshot.face(style).expect("the style")).expect("its file").0;
+        assert_eq!(shown.key.path, folder.join("Hack-Regular.ttf"), "Info shows the folder's copy");
+        assert!(!matches!(shown.check, Some(craft_font_library::Check::Damaged(_))), "which isn't damaged");
+    }
+    fx.room(vec2(1120.0, 2400.0)).settle();
+    fx.settle();
+    let details = {
+        let tree = fx.tree();
+        let key = tree.keys().into_iter().find(|&key| tree.name_of(key) == Some("Details") && tree.role_of(key) == Some(Role::BUTTON));
+        key.and_then(|key| fx.target(key)).unwrap_or_else(|| panic!("the damaged style's button: {:?}", seen(&fx)))
+    };
+    fx.click(&details).settle();
+    let files = |fx: &Fixture, name: &str| {
+        let path = folder.join(name).display().to_string();
+        fx.texts().iter().filter(|painted| painted.text == path).count()
+    };
+    let open = sections(&fx).iter().skip(1).filter(|(_, open, _)| *open).count();
+    assert_eq!(open, 1, "the style clicked is open and the other folded: {:?}", seen(&fx));
+    assert_eq!((files(&fx, "Hack-Regular.ttf"), files(&fx, "Hack-Edited.ttf")), (1, 0), "{:?}", seen(&fx));
+
+    // It can be folded again, and stays so.
+    let heading = sections(&fx).into_iter().skip(1).find(|(_, open, _)| *open).expect("the open style").2;
+    fx.advance(MULTI_CLICK_TIME);
+    fx.click(&heading).settle();
+    assert!(sections(&fx).iter().skip(1).all(|(_, open, _)| !open), "a click folds it: {:?}", seen(&fx));
+}
+
 // Task tabs (E4): the Features list's room at both widths, and the Variable tab's one style choice.
 
 /// The feature rows' checkboxes, top to bottom.

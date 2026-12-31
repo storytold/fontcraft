@@ -42,7 +42,7 @@ mod tray_menu;
 pub mod view;
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -291,6 +291,9 @@ pub struct Library {
     show_system: bool,
     /// Where each family comes from, by name, and the collections web downloads came from.
     pub(crate) sources: sources::Sources,
+    /// Whether each style of the Info tab that was opened or folded is open. The others start folded,
+    /// except one whose file is damaged.
+    pub(crate) info_open: HashMap<FaceId, bool>,
     /// What the activation command a context menu ran acts on.
     pub(crate) menu_target: Option<activation::Target>,
     /// What the tray's menu shows of the fonts, and its picks under way.
@@ -432,6 +435,7 @@ impl Library {
             installed_real: OnceCell::new(),
             show_system: read.show_system,
             sources,
+            info_open: HashMap::new(),
             menu_target: None,
             activation_ui: activation_ui::State::default(),
             tray_menu: tray_menu::State::default(),
