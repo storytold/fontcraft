@@ -59,10 +59,10 @@ impl FactsCache {
             return Facts::Unavailable;
         }
         entries.insert(face.id, Facts::Loading);
-        let (id, path, index) = (face.id, file.key.path.clone(), scanned.index);
+        let (id, key, index) = (face.id, file.key.clone(), scanned.index);
         let (entries, loader, wake) = (Arc::clone(&self.entries), self.loader.clone(), Arc::clone(&self.wake));
         let job = move || {
-            let facts = loader.bytes(&path).and_then(|bytes| FaceFacts::read(&bytes, index));
+            let facts = loader.bytes(&key).and_then(|bytes| FaceFacts::read(&bytes, index));
             let facts = facts.map_or(Facts::Unavailable, |facts| Facts::Ready(Arc::new(facts)));
             entries.lock().unwrap_or_else(PoisonError::into_inner).insert(id, facts);
             wake();
