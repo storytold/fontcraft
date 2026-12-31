@@ -56,7 +56,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key
     let loader = library.faces.clone();
     let view = library.view.clone();
     let mut toggled: Vec<(FaceId, bool)> = Vec::new();
-    let mut show_info = false;
+    let mut show_info = None;
     let scripts = faces.iter().fold(0, |all, face| all | face.scripts);
     let text = samples::for_family(&view.sample, scripts, &family.own_sample, samples::Pick::of(&view));
     let points = view.size * (ui.available_width() / PANE_WIDTH).clamp(1.0, GROWTH_CAP);
@@ -102,7 +102,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key
                             .show(ui)
                             .clicked()
                         {
-                            show_info = true;
+                            show_info = Some(face.id);
                         }
                     });
                 } else {
@@ -111,7 +111,9 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key
             });
         }
     });
-    if show_info {
+    if let Some(face) = show_info {
+        // Info may show another copy of the style, one that isn't damaged, and would leave it folded.
+        library.info_open.insert(face, true);
         library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
     }
     for (id, activate) in toggled {
