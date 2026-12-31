@@ -1,12 +1,16 @@
 //! Scrolling areas whose content keeps clear of the scroll bar. The app's bars always show at their whole width
 //! ([`crate::look`]), and a plain scrolling area takes only that width from its content, which then touches the bar.
 
+use std::fmt::Debug;
+use std::hash::Hash;
+
 use craft::behavior::Axis;
 use craft::egui::{Sense, Ui, Vec2};
-use craft::ui::contract::{Gap, Pad, PadEdges, Scroll, ShowContainer as _};
+use craft::ui::contract::{Gap, Pad, PadEdges, Props as _, Scroll, ShowContainer as _};
 use craft::ui::layout::view_room;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::{frame, measure};
 use craft::ui::sections::Panel;
 
 /// Shows `body` in `column`, padded and scrolling. The padding at the sides scrolls with the content, so the bar stands
@@ -17,15 +21,67 @@ pub fn padded(ui: &mut Ui, column: Stack<'_>, gap: Gap, mut body: impl FnMut(&mu
     });
 }
 
-/// Shows `body` in a panel named `name`, padded with its content in a column inside the panel's own scrolling body, so
-/// the padding at the sides scrolls with the content. `body` gets the height the panel shows for the column's content,
-/// the panel's view less the column's padding above and below. The window fixes that height, where the column's own
-/// view grows with its content.
-pub fn panel(ui: &mut Ui, name: Label, mut body: impl FnMut(&mut Ui, f32)) {
+/// The least share of a panel's visible height that what [`panel_under`] keeps in view leaves for the content under it.
+const UNDER_SHARE: f32 = 0.5;
+
+/// Shows `top` and `body` in a panel named `name`, padded, with `top` staying in view while `body` scrolls under it.
+/// Where `body` would have less than [`UNDER_SHARE`] of the panel's height, as in a low window, both scroll together.
+/// `top` returns the key of the content it shows, which has a scroll position of its own. `body` gets that key and the
+/// height the panel shows for the content of the column that scrolls: its view less the padding above and below. The
+/// window fixes that height, where the column's own view grows with its content. Both get `state`.
+pub fn panel_under<S, K: Hash + Copy + Debug>(
+    ui: &mut Ui,
+    name: Label,
+    state: &mut S,
+    mut top: impl FnMut(&mut Ui, &mut S) -> K,
+    mut body: impl FnMut(&mut Ui, &mut S, K, f32),
+) {
     Panel::new(name).pad(Pad::None).show(ui, |ui, _| {
+        let ctx = ui.ctx().clone();
         let pad = Env::of(ui).tokens.space.pad.regular;
-        let shown = (room_in_view(ui) - 2.0 * pad).max(0.0);
-        padded(ui, Stack::new().fill(), Gap::Row, |ui| body(ui, shown));
+        let view = room_in_view(ui);
+        let ids = ui.scope_id();
+        let height = ids.with("top height");
+        // The height `top` had last, wherever it was shown; before the first time it is taken to fit.
+        let fits = |top: Option<f32>| top.is_none_or(|top| view - top >= view * UNDER_SHARE);
+        let stays = fits(ctx.data(|data| data.get_temp(height)));
+        let taken = if stays {
+            Stack::new()
+                .fill()
+                .gap(Gap::None)
+                .show(ui, |ui, _| {
+                    let from = ui.cursor().top();
+                    // The padding under it is the one above the column.
+                    ui.add_space(pad);
+                    let column = Stack::new().fill_width().pad(Pad::Regular).pad_edges(PadEdges::Inline).gap(Gap::Row);
+                    let key = column.show(ui, |ui, _| top(ui, state)).inner?;
+                    let taken = ui.cursor().top() - from;
+                    let shown = (view - taken - 2.0 * pad).max(0.0);
+                    padded(ui, Stack::new().fill().id(ids.with(("under", key))), Gap::Row, |ui| body(ui, state, key, shown));
+                    Some(taken)
+                })
+                .inner
+                .flatten()
+        } else {
+            let mut taken = None;
+            padded(ui, Stack::new().fill(), Gap::Row, |ui| {
+                let from = ui.cursor().top();
+                let key = top(ui, state);
+                taken = Some(ui.cursor().top() - from + pad);
+                body(ui, state, key, (view - 2.0 * pad).max(0.0));
+            });
+            taken
+        };
+        if let Some(taken) = taken.filter(|_| !measure::active(&ctx)) {
+            ctx.data_mut(|data| data.insert_temp(height, taken));
+            if fits(Some(taken)) != stays {
+                if frame::discardable(&ctx) {
+                    frame::discard_pass(&ctx, "the top of the panel fits it otherwise than it was laid out for");
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        }
     });
 }
 

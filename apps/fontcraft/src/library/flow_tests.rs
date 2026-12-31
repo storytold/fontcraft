@@ -1545,6 +1545,8 @@ fn picking_an_instance_in_the_variable_tab_sets_every_axis_and_moving_a_slider_s
     fx.click(&option).settle();
     assert_eq!(coords().get(b"wght"), Some(&900.0), "the instance sets the weight");
     assert_eq!(coords().get(b"wdth"), Some(&75.0), "the instance sets the width");
+    // The tab reads the picked style's axes in the background.
+    settle_until(&mut fx, |fx| fx.by_label("Weight").is_some());
     let field = fx.by_label("Weight").expect("the weight field");
     fx.click(&field).settle();
     fx.key(Key::A, Modifiers::COMMAND).type_text("650").key(Key::Enter, Modifiers::NONE).settle();
@@ -2448,6 +2450,8 @@ fn the_variable_tab_has_one_style_choice_and_reset_to_defaults_brings_back_the_p
     let option = fx.by_label("Condensed Black").unwrap_or_else(|| panic!("the styles are listed: {:?}", seen(&fx)));
     fx.click(&option).settle();
     assert_ne!(face(), plain, "the picked style is the one every tab shows");
+    // The tab reads the picked style's axes in the background.
+    settle_until(&mut fx, |fx| fx.by_label("Reset to defaults").is_some());
     let reset = fx.by_label("Reset to defaults").expect("the CSS bar's reset");
     fx.click(&reset).settle();
     assert_eq!(face(), plain, "the style drawn at the defaults is shown again");
@@ -12317,4 +12321,39 @@ fn the_features_tab_is_no_taller_than_the_pane_s_view_when_the_header_does_not_f
     let moved = strip.top() - fx.by_label("Features").expect("the tab is still shown").rect.top();
     assert!(moved > 0.0, "the tab body takes a view of its own, so the pane scrolls: {moved}");
     assert!(moved <= strip.bottom() - pane.top(), "the pane scrolls no further than the header ({moved}) in {pane:?}, strip {strip:?}");
+}
+
+/// The Info tab of a family is longer than the pane.
+#[test]
+fn the_details_pane_s_tabs_stay_in_view_while_a_tab_scrolls_and_each_tab_keeps_its_place() {
+    let (fonts, ledger) = (temp_folder("tabs-in-view"), temp_folder("tabs-in-view-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.room(vec2(1300.0, 420.0));
+    let show = |fx: &mut Fixture, tab: DetailsTab| {
+        shared.borrow().as_ref().expect("open").settings.lock().update(|prefs| prefs.details.tab = tab);
+        fx.settle();
+        fx.settle();
+    };
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    show(&mut fx, DetailsTab::Info);
+    let tab = |fx: &Fixture| fx.by_label("Info").expect("the tab is shown").rect;
+    let fact = |fx: &Fixture| fx.texts().iter().find(|painted| painted.text == "Format").map(|painted| painted.rect.top());
+    settle_until(&mut fx, |fx| fact(fx).is_some());
+    let (tabs, top) = (tab(&fx), fact(&fx).expect("the facts show"));
+    let pane = fx.by_label("Details").expect("the pane shows").rect;
+    let content = craft::egui::pos2(tabs.center().x, f32::midpoint(tabs.bottom(), pane.bottom()));
+    fx.frame(vec![pointer::moved(content), pointer::wheel(-60.0)]).settle();
+    fx.settle();
+    let scrolled = fact(&fx);
+    assert!(scrolled.is_none_or(|now| now < top), "the tab's content scrolled: {top} to {scrolled:?}");
+    assert_eq!(tab(&fx), tabs, "the tabs stay in place");
+
+    show(&mut fx, DetailsTab::Styles);
+    assert_eq!(tab(&fx), tabs, "the tabs are where they were in another tab");
+    show(&mut fx, DetailsTab::Info);
+    assert_eq!(fact(&fx), scrolled, "the tab is where it was left");
 }
