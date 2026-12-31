@@ -21,10 +21,11 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft_font_activation::conflicts::{Answer, Clash, Conflict, InstalledFace, Origin};
-use craft_font_activation::{ActivationState, Answers, DamagedFile, Decision, FaceState, OsError, Refused, Resolution, Waiting};
-use craft_font_library::{FaceId, FamilyKey};
+use craft_font_activation::{ActivationState, Answers, Blocked, DamagedFile, Decision, FaceState, OsError, Refused, Resolution, Waiting};
+use craft_font_library::{FaceId, FamilyKey, Snapshot};
 
 use super::commands::{LibraryCommand, Reach};
+use super::duplicates::face_name;
 use super::sources::Sources;
 use super::{Library, Place};
 use crate::scrolls;
@@ -32,6 +33,9 @@ use crate::words::LibraryWords;
 
 /// The key of the decision dialog in the window's dialog stack.
 const DIALOG_KEY: &str = "activation-decision";
+
+/// The most blocked fonts the notice names; the Needs Attention view lists them all.
+const BLOCKED_NAMED: usize = 3;
 
 /// What the activation dialogs, notices and settings keep between frames.
 #[derive(Default)]
@@ -119,22 +123,68 @@ impl Said {
 /// What the notices say, read from the activation state when it changes.
 #[derive(Default)]
 struct Summary {
-    /// The state's generation and the unavailable folders it was read for.
-    key: Option<(u64, Vec<PathBuf>)>,
+    /// The state's and the library's generation and the unavailable folders it was read for.
+    key: Option<(u64, u64, Vec<PathBuf>)>,
     /// Each unavailable folder with the active fonts waiting for it.
     waiting: Vec<(PathBuf, usize)>,
     /// Active fonts whose file is gone from the library.
     missing: usize,
     /// Fonts a check refused.
     blocked: usize,
+    /// The first of them by name, up to [`BLOCKED_NAMED`].
+    blocked_fonts: Vec<BlockedFont>,
     /// Fonts the system refused, and the reasons it gave.
     failed: usize,
     reasons: Vec<OsError>,
 }
 
+/// A font a check refused.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockedFont {
+    name: String,
+    file: PathBuf,
+    /// The system's font it would replace; `None` when its file is damaged.
+    system: Option<PathBuf>,
+}
+
+impl BlockedFont {
+    /// `face`, refused by `why`; `None` when the library no longer has it.
+    fn of(state: &ActivationState, snapshot: &Snapshot, face: FaceId, why: &Blocked) -> Option<BlockedFont> {
+        let record = snapshot.face(face)?;
+        let file = state.file(face).or_else(|| snapshot.preferred(record).map(|(file, _)| file.key.path.as_path()))?.to_path_buf();
+        let system = match why {
+            Blocked::Conflict(system) => Some(system.clone()),
+            Blocked::Damaged(_) => None,
+        };
+        Some(BlockedFont { name: face_name(snapshot, record), file, system })
+    }
+
+    /// Which font it is, why it is blocked and where its file is.
+    fn line(&self, words: &LibraryWords) -> String {
+        let file = self.file.display().to_string();
+        match &self.system {
+            Some(system) => {
+                words.act_blocked_system.fill(&[("font", &self.name), ("system", &system.display().to_string()), ("file", &file)]).to_string()
+            }
+            None => words.act_blocked_damaged.fill(&[("font", &self.name), ("file", &file)]).to_string(),
+        }
+    }
+}
+
+/// The lines under the notice of `blocked` fonts: one for each of the `named`, then how many more
+/// there are.
+fn blocked_lines(blocked: usize, named: &[BlockedFont], words: &LibraryWords, format: &Format) -> Vec<String> {
+    let mut lines: Vec<String> = named.iter().map(|font| font.line(words)).collect();
+    let more = blocked.saturating_sub(named.len()) as u64;
+    if more > 0 && !named.is_empty() {
+        lines.push(words.act_blocked_more.text(more, &format.integer(more)).to_string());
+    }
+    lines
+}
+
 impl Summary {
-    fn read(state: &ActivationState, unavailable: &[PathBuf]) -> Summary {
-        let mut summary = Summary { key: Some((state.generation, unavailable.to_vec())), ..Summary::default() };
+    fn read(state: &ActivationState, snapshot: &Snapshot, unavailable: &[PathBuf]) -> Summary {
+        let mut summary = Summary { key: Some((state.generation, snapshot.generation, unavailable.to_vec())), ..Summary::default() };
         for folder in unavailable {
             let waiting =
                 state.wanted_in(folder).into_iter().filter(|&face| matches!(state.face(face), FaceState::Waiting(Waiting::Offline))).count();
@@ -142,10 +192,13 @@ impl Summary {
                 summary.waiting.push((folder.clone(), waiting));
             }
         }
-        for (_, face) in state.faces() {
+        for (id, face) in state.faces() {
             match face {
                 FaceState::Waiting(Waiting::Missing) => summary.missing += 1,
-                FaceState::Blocked(_) => summary.blocked += 1,
+                FaceState::Blocked(why) => {
+                    summary.blocked += 1;
+                    summary.blocked_fonts.extend(BlockedFont::of(state, snapshot, id, why));
+                }
                 FaceState::Failed(why) => {
                     summary.failed += 1;
                     if !summary.reasons.contains(why) {
@@ -155,6 +208,8 @@ impl Summary {
                 _ => {}
             }
         }
+        summary.blocked_fonts.sort();
+        summary.blocked_fonts.truncate(BLOCKED_NAMED);
         summary
     }
 }
@@ -252,9 +307,9 @@ pub(super) fn announce_changes(library: &mut Library, ctx: &Context, words: &Lib
         ctx.request_repaint();
     }
     let state = library.activation.state_arc();
-    let key = (state.generation, library.status().unavailable.clone());
+    let key = (state.generation, library.snapshot.generation, library.status().unavailable.clone());
     if library.activation_ui.summary.key.as_ref() != Some(&key) {
-        let summary = Summary::read(&state, &key.1);
+        let summary = Summary::read(&state, &library.snapshot, &key.2);
         let before = std::mem::replace(&mut library.activation_ui.summary, summary);
         for (folder, _) in &before.waiting {
             if !library.activation_ui.summary.waiting.iter().any(|(now, _)| now == folder) {
@@ -324,7 +379,10 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     }
     if summary.blocked > 0 {
         let n = summary.blocked as u64;
-        Notice::new(Tone::Warn, words.act_blocked.text(n, &env.format().integer(n))).layout(NoticeLayout::Bar).show(ui);
+        Notice::new(Tone::Warn, words.act_blocked.text(n, &env.format().integer(n)))
+            .layout(NoticeLayout::Bar)
+            .lines(blocked_lines(summary.blocked, &summary.blocked_fonts, words, env.format()))
+            .show(ui);
     }
     if !state.not_found.is_empty() {
         let n = state.not_found.len() as u64;
@@ -620,6 +678,27 @@ mod tests {
             name: name.to_owned(),
             conflict,
         }
+    }
+
+    /// The notice names each blocked font with its file and the reason, and says how many it left out.
+    #[test]
+    fn the_blocked_notice_names_fonts_files_and_reasons_and_counts_the_rest() {
+        let (words, format) = (LibraryWords::default(), Format::from_tag("en"));
+        let damaged = BlockedFont { name: "Alpha Regular".to_owned(), file: PathBuf::from("/fonts/Alpha.ttf"), system: None };
+        let conflict =
+            BlockedFont { name: "Beta Bold".to_owned(), file: PathBuf::from("/fonts/Beta.ttf"), system: Some(PathBuf::from("/system/B.ttf")) };
+        let named = [damaged, conflict];
+        let lines = blocked_lines(named.len(), &named, &words, &format);
+        assert_eq!(lines.len(), named.len(), "nothing is left out: {lines:?}");
+        for (font, line) in named.iter().zip(&lines) {
+            assert!(line.contains(&font.name) && line.contains(&font.file.display().to_string()), "{line}");
+        }
+        assert!(lines[1].contains("/system/B.ttf") && !lines[0].contains("/system/"), "only the second would replace a system font: {lines:?}");
+        assert!(lines[0].contains("damaged") && !lines[1].contains("damaged"), "only the first is damaged: {lines:?}");
+        let more = blocked_lines(named.len() + 4, &named, &words, &format);
+        assert_eq!(more.len(), named.len() + 1);
+        assert!(more.last().is_some_and(|line| line.contains('4') && line.contains(words.attention_view.as_str())), "{more:?}");
+        assert!(blocked_lines(1, &[], &words, &format).is_empty(), "a font the library lost has no line");
     }
 
     /// Answers chosen in the rows go to the worker as written, and a cancelled decision skips
