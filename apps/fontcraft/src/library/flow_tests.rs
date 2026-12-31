@@ -982,6 +982,35 @@ fn steady_glyph_cell(fx: &mut Fixture) -> craft::egui::Pos2 {
     last
 }
 
+/// What takes the pointer at `at`, a glyph cell's centre, for the message of a test whose pointer doesn't reach the
+/// cell: the layer there, the widgets egui finds under the pointer, where each shape painted there is cut, the block
+/// headings, which take the pointer from the cells under them, and the texts on screen. Moves the pointer there.
+fn pointer_at(fx: &mut Fixture, shared: &Shared, at: craft::egui::Pos2) -> String {
+    fx.frame(vec![pointer::moved(at)]);
+    let shapes = fx.frame_clipped_shapes().into_iter().map(|(clip, shape)| (shape.visual_bounding_rect(), clip));
+    let painted: Vec<String> = shapes.filter(|(bounds, _)| bounds.contains(at)).map(|(bounds, clip)| format!("{bounds:?} cut to {clip:?}")).collect();
+    let ctx = fx.ctx();
+    // Their ids are long and say little: what each senses and where tells them apart.
+    let mut hits: Vec<String> = ctx.viewport(|viewport| {
+        let widgets = viewport.hits.contains_pointer.iter();
+        widgets.map(|widget| format!("{:?} in {:?}, senses {:?}", widget.interact_rect, widget.layer_id.order, widget.sense)).collect()
+    });
+    hits.dedup();
+    let (headings, measured) = {
+        let held = shared.borrow();
+        let glyphs = &held.as_ref().expect("open").glyphs;
+        (glyphs.headings.clone(), glyphs.measured)
+    };
+    format!(
+        "\npointer: {:?}, asked for {at:?}\nlayer there: {:?}\ndragged: {:?}\nwidgets under it: {hits:#?}\npainted there: {painted:#?}\n\
+         block headings: {headings:?}\nthe tab was measured: {measured:?}\ntexts: {:?}",
+        ctx.pointer_latest_pos(),
+        ctx.layer_id_at(at),
+        ctx.dragged_id(),
+        seen(fx)
+    )
+}
+
 /// Settles `fx` until `done` or the read wait runs out.
 fn settle_until(fx: &mut Fixture, done: impl Fn(&Fixture) -> bool) {
     let started = Instant::now();
@@ -1013,7 +1042,7 @@ fn double_clicking_a_glyph_copies_its_character_and_unencoded_glyphs_are_listed(
         fx.frame(events);
         copied.extend(fx.copied().iter().cloned());
     }
-    assert_eq!(copied, ["!"], "the double click copies the cell's character");
+    assert_eq!(copied, ["!"], "the double click copies the cell's character: {}", pointer_at(&mut fx, &shared, cell));
 
     // Hack has glyphs no character maps: they get a block of their own.
     let font = skrifa::FontRef::new(HACK_REGULAR).expect("a font");
@@ -8320,7 +8349,7 @@ fn the_selected_glyph_has_a_thick_border_on_its_own_box_and_none_outside_it() {
         fx.settle();
         let widest = |strokes: Vec<(f32, Rect)>| strokes.into_iter().map(|(width, _)| width).fold(0.0, f32::max);
         let (now, before) = (widest(glyph_cell_shapes(&mut fx, "#, U+0023").1), widest(glyph_cell_shapes(&mut fx, "!, U+0021").1));
-        assert!(now > before, "at scale {scale} the border moves to the glyph clicked: {now} vs {before}");
+        assert!(now > before, "at scale {scale} the border moves to the glyph clicked: {now} vs {before}: {}", pointer_at(&mut fx, &shared, at));
     }
 }
 
@@ -8373,7 +8402,7 @@ fn a_glyph_cell_shows_its_hover_edge_only_where_the_pointer_can_reach_it() {
     let rest = edge(&mut fx, cell, away);
     assert!(!rest.is_empty(), "a cell has its edge");
     let hovered = edge(&mut fx, cell, first);
-    assert_ne!(hovered, rest, "the cell under the pointer shows its hover edge");
+    assert_ne!(hovered, rest, "the cell under the pointer shows its hover edge: {}", pointer_at(&mut fx, &shared, first));
 
     // A cell under the open menu.
     fx.frame(vec![pointer::moved(first), pointer::secondary(first, true)]);
