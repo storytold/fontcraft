@@ -295,7 +295,13 @@ craft::ui::words! {
         act_waiting: count "fontLibrary.actWaiting" = "{n} active font is waiting for a folder that isn't connected." | "{n} active fonts are waiting for a folder that isn't connected.";
         act_back: template "fontLibrary.actBack" = "{folder} is connected again. Its active fonts are on.";
         act_missing: count "fontLibrary.actMissing" = "{n} active font's file is gone from the library." | "{n} active fonts' files are gone from the library.";
-        act_blocked: count "fontLibrary.actBlocked" = "{n} font is blocked: its file is damaged, or it would replace a font the system ships." | "{n} fonts are blocked: their files are damaged, or they would replace fonts the system ships.";
+        act_blocked: count "fontLibrary.actBlocked" = "{n} font is blocked and can't be activated." | "{n} fonts are blocked and can't be activated.";
+        /// `{font}` the font's name, `{file}` the path of its file.
+        act_blocked_damaged: template "fontLibrary.actBlockedDamaged" = "{font}: its file is damaged ({file})";
+        /// `{font}` the font's name, `{file}` the path of its file, `{system}` that of the font it would replace.
+        act_blocked_system: template "fontLibrary.actBlockedSystem" = "{font}: it would replace {system}, which the system ships ({file})";
+        /// Under the fonts named, when more are blocked.
+        act_blocked_more: count "fontLibrary.actBlockedMore" = "{n} more is listed under Needs Attention." | "{n} more are listed under Needs Attention.";
         act_not_found: count "fontLibrary.actNotFound" = "{n} font wasn't found in the library." | "{n} fonts weren't found in the library.";
         activate_many_title: "fontLibrary.activateManyTitle" = "Activate Many Fonts";
         activate_many_question: count "fontLibrary.activateManyQuestion" = "Activate {n} font at once?" | "Activate {n} fonts at once?";

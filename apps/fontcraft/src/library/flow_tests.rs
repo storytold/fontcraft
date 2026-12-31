@@ -12318,3 +12318,27 @@ fn the_features_tab_is_no_taller_than_the_pane_s_view_when_the_header_does_not_f
     assert!(moved > 0.0, "the tab body takes a view of its own, so the pane scrolls: {moved}");
     assert!(moved <= strip.bottom() - pane.top(), "the pane scrolls no further than the header ({moved}) in {pane:?}, strip {strip:?}");
 }
+
+#[test]
+fn the_notice_of_a_blocked_font_says_which_font_it_is_and_where_its_file_is() {
+    let (fonts, ledger) = (temp_folder("blocked-named"), temp_folder("blocked-named-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let path = fonts.0.join(HACK_FILE);
+    // Hack's glyph count disagrees with its tables.
+    let mut broken = HACK_REGULAR.to_vec();
+    let count = usize::from(u16::from_be_bytes([broken[4], broken[5]]));
+    let record = (0..count).map(|i| 12 + 16 * i).find(|&r| &broken[r..r + 4] == b"maxp").expect("a maxp table");
+    let at = u32::from_be_bytes(broken[record + 8..record + 12].try_into().expect("four bytes")) as usize + 4;
+    let glyphs = u16::from_be_bytes([broken[at], broken[at + 1]]);
+    broken[at..at + 2].copy_from_slice(&(glyphs + 100).to_be_bytes());
+    std::fs::write(&path, broken).expect("the font is damaged");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &path));
+    let named = |fx: &Fixture| seen(fx).iter().any(|text| text.contains("Hack Regular") && text.contains(&path.display().to_string()));
+    assert!(!named(&fx), "nothing is blocked yet");
+
+    activate_hack(&mut fx, &shared);
+    fx.settle();
+    assert!(on_screen(&fx, "1 font is blocked and can't be activated."), "{:?}", seen(&fx));
+    assert!(named(&fx), "the notice names the font and its file: {:?}", seen(&fx));
+}
