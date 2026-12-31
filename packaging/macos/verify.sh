@@ -15,6 +15,8 @@
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+# shellcheck source=hdiutil.sh
+. "$ROOT/packaging/macos/hdiutil.sh"
 
 ARCH=universal
 while [[ $# -gt 0 ]]; do
@@ -99,7 +101,7 @@ fi
 
 # ---- FontCraft.app inside the DMG --------------------------------------------------------------
 mkdir -p "$MOUNT"
-hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
+hdiutil_retry attach attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
 APP="$MOUNT/FontCraft.app"
 BIN="$APP/Contents/MacOS/FontCraft"
 if [[ ! -x "$BIN" ]]; then
