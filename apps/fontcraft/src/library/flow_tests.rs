@@ -12357,3 +12357,32 @@ fn the_details_pane_s_tabs_stay_in_view_while_a_tab_scrolls_and_each_tab_keeps_i
     show(&mut fx, DetailsTab::Info);
     assert_eq!(fact(&fx), scrolled, "the tab is where it was left");
 }
+
+/// In a low window the pane is laid out once with its tabs kept in view and again without, and it
+/// changes from one to the other as the window's height does.
+#[test]
+fn the_pane_opened_by_key_gives_the_keys_to_its_switch_in_a_low_window_too_and_keeps_them_as_the_height_changes() {
+    let (fonts, ledger) = (temp_folder("low-keys"), temp_folder("low-keys-ledger"));
+    let opened = |height: f32| {
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        fx.room(vec2(1300.0, height));
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, "Hack"));
+            library.open_details();
+        }
+        fx.settle();
+        assert!(keys_in_pane(&fx), "the pane has the keys at a height of {height}: {:?}", focused_name(&fx));
+        (focused_name(&fx), fx, shared)
+    };
+    let (switch, ..) = opened(900.0);
+    assert!(switch.is_some(), "a control has the keys");
+    let (low, mut fx, _shared) = opened(260.0);
+    assert_eq!(low, switch, "the same control gets them in a low window");
+    for height in [900.0, 260.0] {
+        fx.room(vec2(1300.0, height)).settle();
+        fx.settle();
+        assert_eq!(focused_name(&fx), switch, "the same control has them at a height of {height}");
+    }
+}

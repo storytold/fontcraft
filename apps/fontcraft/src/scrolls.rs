@@ -28,7 +28,8 @@ const UNDER_SHARE: f32 = 0.5;
 /// Where `body` would have less than [`UNDER_SHARE`] of the panel's height, as in a low window, both scroll together.
 /// `top` returns the key of the content it shows, which has a scroll position of its own. `body` gets that key and the
 /// height the panel shows for the content of the column that scrolls: its view less the padding above and below. The
-/// window fixes that height, where the column's own view grows with its content. Both get `state`.
+/// window fixes that height, where the column's own view grows with its content. Both get `state`. The controls of `top`
+/// have the same ids either way, so one keeps the keys when the way changes.
 pub fn panel_under<S, K: Hash + Copy + Debug>(
     ui: &mut Ui,
     name: Label,
@@ -42,6 +43,7 @@ pub fn panel_under<S, K: Hash + Copy + Debug>(
         let view = room_in_view(ui);
         let ids = ui.scope_id();
         let height = ids.with("top height");
+        let in_view = || Stack::new().fill_width().gap(Gap::Row).id(ids.with("top"));
         // The height `top` had last, wherever it was shown; before the first time it is taken to fit.
         let fits = |top: Option<f32>| top.is_none_or(|top| view - top >= view * UNDER_SHARE);
         let stays = fits(ctx.data(|data| data.get_temp(height)));
@@ -53,7 +55,7 @@ pub fn panel_under<S, K: Hash + Copy + Debug>(
                     let from = ui.cursor().top();
                     // The padding under it is the one above the column.
                     ui.add_space(pad);
-                    let column = Stack::new().fill_width().pad(Pad::Regular).pad_edges(PadEdges::Inline).gap(Gap::Row);
+                    let column = in_view().pad(Pad::Regular).pad_edges(PadEdges::Inline);
                     let key = column.show(ui, |ui, _| top(ui, state)).inner?;
                     let taken = ui.cursor().top() - from;
                     let shown = (view - taken - 2.0 * pad).max(0.0);
@@ -66,7 +68,7 @@ pub fn panel_under<S, K: Hash + Copy + Debug>(
             let mut taken = None;
             padded(ui, Stack::new().fill(), Gap::Row, |ui| {
                 let from = ui.cursor().top();
-                let key = top(ui, state);
+                let Some(key) = in_view().show(ui, |ui, _| top(ui, state)).inner else { return };
                 taken = Some(ui.cursor().top() - from + pad);
                 body(ui, state, key, (view - 2.0 * pad).max(0.0));
             });
