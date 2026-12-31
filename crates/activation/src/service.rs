@@ -89,6 +89,15 @@ pub enum Request {
     /// of these requests, which names every file still leaving, none of them is registered.
     /// [`ActivationState::leaving`] tells when this holds.
     Leaving(Vec<PathBuf>),
+    /// Take over the fonts on another record, one no process manages any more: with `keep` they
+    /// become wanted here and are activated from the library, else they are turned off. Either way
+    /// the other record lists none of them afterwards.
+    TakeRecord {
+        /// The folder of the other record.
+        record: PathBuf,
+        /// Whether its fonts stay active.
+        keep: bool,
+    },
 }
 
 impl Request {
@@ -104,7 +113,8 @@ impl Request {
             | Request::DeactivateFolder(_)
             | Request::ForgetMissing
             | Request::RetryActivation
-            | Request::RestoreBackup => true,
+            | Request::RestoreBackup
+            | Request::TakeRecord { .. } => true,
             Request::Reconcile | Request::LibraryChanged(..) | Request::CheckInstalled | Request::Leaving(_) => false,
         }
     }
@@ -504,6 +514,7 @@ impl ActivationService {
             | Request::RetryActivation
             | Request::CheckInstalled
             | Request::RestoreBackup
+            | Request::TakeRecord { .. }
             | Request::Leaving(_) => Vec::new(),
         };
         push(&mut queue.requests, request);
@@ -1083,6 +1094,7 @@ impl Worker {
                 self.prune();
             }
             Request::ForgetMissing => self.forget_missing(),
+            Request::TakeRecord { record, keep } => self.take_record(&record, keep),
             Request::RetryActivation => {
                 self.notes.retain(|_, state| !matches!(state, FaceState::Failed(_)));
                 self.sync(false);
@@ -1098,6 +1110,36 @@ impl Worker {
             self.error = Some(why);
         } else {
             self.upkeep_error = Some(why);
+        }
+    }
+
+    /// Takes over the fonts on the record in the folder `record` ([`Request::TakeRecord`]). What is
+    /// kept is on our own ledger before the other one lets go of it, so stopping between the two
+    /// loses no font: the next start activates it.
+    fn take_record(&mut self, record: &Path, keep: bool) {
+        let mut other = Journal::open(record);
+        if let Some(why) = other.read_only() {
+            return self.fail(why.to_string());
+        }
+        if keep {
+            let theirs = other.ledger().clone();
+            let noted = self.journal.update(|own| {
+                let new: Vec<_> = theirs.intents.into_iter().filter(|intent| !own.wants(intent.face)).collect();
+                own.intents.extend(new);
+                let new: Vec<_> = theirs.choices.into_iter().filter(|choice| !own.choices.contains(choice)).collect();
+                own.choices.extend(new);
+            });
+            if let Err(e) = noted {
+                return self.fail(e.to_string());
+            }
+        }
+        if let Err(e) = deactivate_journal(&mut other, &*self.os) {
+            self.fail(e);
+        }
+        // The last scan lists the files the other record registered as installed fonts.
+        lock(&self.shared.queue).scanned = u64::MAX;
+        if self.check_installed_now() {
+            self.sync(true);
         }
     }
 

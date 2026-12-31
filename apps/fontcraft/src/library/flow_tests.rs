@@ -12318,3 +12318,57 @@ fn the_features_tab_is_no_taller_than_the_pane_s_view_when_the_header_does_not_f
     assert!(moved > 0.0, "the tab body takes a view of its own, so the pane scrolls: {moved}");
     assert!(moved <= strip.bottom() - pane.top(), "the pane scrolls no further than the header ({moved}) in {pane:?}, strip {strip:?}");
 }
+
+/// A portable copy went back to the user's folders with a font active. The library of the user's
+/// folders knows neither the font's folder nor its record.
+#[test]
+fn a_copy_that_is_no_longer_portable_asks_whether_its_active_fonts_stay_on_and_does_as_told() {
+    let words = LibraryWords::default();
+    let question = words.act_portable_question.text(1, "1").as_str().to_owned();
+    for (answer, keeps) in [(&words.act_portable_keep, true), (&words.act_portable_off, false)] {
+        let (before, fonts) = (temp_folder("was-portable"), temp_folder("now-user"));
+        let (record, ledger) = (temp_folder("was-portable-ledger"), temp_folder("now-user-ledger"));
+        let fake = Arc::new(Fake::default());
+        {
+            let (mut fx, shared) = open_library(&before, &record, &fake);
+            activate_hack(&mut fx, &shared);
+        }
+        let place = |record: &TempFolder| crate::prefs::DataPlace::At {
+            library: record.0.join("library"),
+            cache: None,
+            activation: Some(record.0.clone()),
+            portable: Some(record.0.clone()),
+        };
+        let find = || super::activation::LeftPortable::at(&place(&record));
+        assert_eq!(fake.registered().len(), 1, "the font is active");
+
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        std::fs::remove_file(fonts.0.join("Hack-Regular.ttf")).expect("this library doesn't have the font");
+        settle_library_until(&mut fx, &shared, |library| library.snapshot.families.iter().all(|family| &*family.name != "Hack"));
+        let left = find();
+        assert!(left.is_some(), "the record is found");
+        shared.borrow_mut().as_mut().expect("open").activation.left_portable = left;
+        settle_until(&mut fx, |fx| on_screen(fx, &question));
+        assert!(on_screen(&fx, &question), "it asks: {:?}", seen(&fx));
+        // Without an answer the record stays, and the next start asks again.
+        let later = fx.by_label(words.act_portable_later.as_str()).expect("it can be put off");
+        fx.click(&later).settle();
+        assert_eq!(fake.registered().len(), 1, "nothing changed");
+
+        shared.borrow_mut().as_mut().expect("open").activation.left_portable = find();
+        settle_until(&mut fx, |fx| fx.by_label(answer.as_str()).is_some());
+        let button = fx.by_label(answer.as_str()).unwrap_or_else(|| panic!("the answer's button: {:?}", seen(&fx)));
+        fx.click(&button).settle();
+        let done = |library: &Library| {
+            let hack = library.snapshot.families.iter().find(|shown| &*shown.name == "Hack");
+            let faces = hack.map_or(&[][..], |family| library.snapshot.faces_of(family));
+            let active = faces.iter().any(|face| library.activation.state().face(face.id) == &craft_font_activation::FaceState::Active);
+            find().is_none() && active == keeps && library.activation.wait_idle(READ_WAIT)
+        };
+        settle_library_until(&mut fx, &shared, done);
+        assert!(done(shared.borrow().as_ref().expect("open")), "keeps: {keeps}");
+        assert_eq!(fake.registered().len(), usize::from(keeps), "keeps: {keeps}");
+        let roots = super::roots_of(&shared.borrow().as_ref().expect("open").marks);
+        assert_eq!(roots.contains(&before.0), keeps, "the kept font's folder is in the library: {roots:?}");
+    }
+}

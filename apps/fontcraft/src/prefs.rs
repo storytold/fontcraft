@@ -841,6 +841,25 @@ pub fn data_place() -> DataPlace {
     place_of(resolved, paths::data_dir(SETTINGS_ID), paths::cache_dir(SETTINGS_ID))
 }
 
+/// A file in a portable copy's settings folder: the settings themselves, or the library's data.
+const PORTABLE_DATA: Portable = Portable { markers: &["config/config.toml", "config/library/config.toml"], dir: Portable::DEFAULT.dir };
+
+/// Where this copy kept its data while it was portable, when it uses the user's folders now and that
+/// folder is still beside it. A copy that is portable but can't write there is not such a one.
+pub fn left_portable_place() -> Option<DataPlace> {
+    left_place_of(&Probe::default(), paths::data_dir(SETTINGS_ID), paths::cache_dir(SETTINGS_ID))
+}
+
+/// [`left_portable_place`] for what `probe` finds and the platform's `data` and `cache` folders.
+fn left_place_of(probe: &Probe, data: Option<PathBuf>, cache: Option<PathBuf>) -> Option<DataPlace> {
+    let now = paths::resolve(SETTINGS_ID, &Portable::DEFAULT, &Location::Auto, probe);
+    if now.rule != Rule::Platform || now.warning.is_some() {
+        return None;
+    }
+    let left = paths::resolve(SETTINGS_ID, &PORTABLE_DATA, &Location::Auto, probe);
+    (left.rule == Rule::Portable).then(|| place_of(left, data, cache))
+}
+
 /// [`data_place`] for the settings folder `resolved` and the platform's `data` and `cache` folders.
 fn place_of(resolved: Resolved, data: Option<PathBuf>, cache: Option<PathBuf>) -> DataPlace {
     const CACHE: &str = "library-index.v1.bin";
@@ -1060,6 +1079,33 @@ mod tests {
         for path in kept(&installed) {
             assert!(path.starts_with(&data) || path.starts_with(&cache), "{} is in the user's folders", path.display());
         }
+    }
+
+    #[test]
+    fn the_folder_of_a_copy_that_was_portable_is_found_once_its_markers_are_gone() {
+        let beside = std::env::temp_dir().join(format!("fontcraft-left-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&beside);
+        let (own, user) = (beside.join(Portable::DEFAULT.dir), beside.join("user"));
+        let found = |set: Option<&'static str>| {
+            let probe = Probe { env: Box::new(move |_| set.map(Into::into)), exe_dir: Some(beside.clone()), platform_config_dir: Some(user.clone()) };
+            left_place_of(&probe, Some(user.clone()), Some(user.clone()))
+        };
+        std::fs::create_dir_all(&own).expect("the folder is made");
+        assert_eq!(found(None), None, "a folder of that name with none of our data");
+        for data in ["config.toml", "library/config.toml"] {
+            std::fs::create_dir_all(own.join("library")).expect("the folder is made");
+            std::fs::write(own.join(data), "").expect("the data is written");
+            let place = found(None).unwrap_or_else(|| panic!("{data} tells"));
+            assert_eq!(place.portable(), Some(own.as_path()));
+            assert_eq!(found(Some("elsewhere")), None, "a test profile");
+            for marker in Portable::DEFAULT.markers {
+                std::fs::write(beside.join(marker), "").expect("the marker is written");
+                assert_eq!(found(None), None, "the copy is portable");
+                std::fs::remove_file(beside.join(marker)).expect("the marker is deleted");
+            }
+            std::fs::remove_file(own.join(data)).expect("the data is deleted");
+        }
+        std::fs::remove_dir_all(&beside).expect("the folder is deleted");
     }
 
     #[test]

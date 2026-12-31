@@ -88,6 +88,16 @@ fn deactivate_all() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // Nobody is there to ask about the fonts this copy activated while it was portable.
+    if let Some(portable) = library::activation::LeftPortable::find() {
+        match library::activation::deactivate_recorded(Ok(Some(portable.record)), &*craft_font_activation::for_this_system()) {
+            Ok(files) => println!("fontcraft: deactivated the fonts of the portable version ({} files)", files.unwrap_or(0)),
+            Err(e) => {
+                eprintln!("fontcraft: the fonts of the portable version could not be deactivated: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(old) = left {
         eprintln!(
             "fontcraft: the record in {} lists fonts this portable copy can't turn off: it leaves that record to an installed FontCraft",

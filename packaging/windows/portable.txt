@@ -7,7 +7,7 @@ writes nothing to %APPDATA% or %LOCALAPPDATA%. Copy the whole folder to move Fon
 settings.
 
 The fonts of your library stay where they are. Fonts you activate are registered for your Windows
-user account: deactivate them before you delete this folder or switch to the per-user folders.
+user account: deactivate them before you delete this folder.
 
 Fonts you install from the catalogue for other programs (the default, and "Make available to all
 apps") are also copied to your Windows user font folder, %LOCALAPPDATA%\Microsoft\Windows\Fonts\Craft.
@@ -16,5 +16,7 @@ only, before you delete this folder.
 
 The setting that starts FontCraft as you sign in is kept by Windows too; turn it off as well.
 
-Delete both files to use the normal per-user folders instead. If the config folder can't be
+Delete both files to use the normal per-user folders instead. While the config folder stays here and
+fonts you activated are still active, FontCraft asks at its next start whether to keep them active or
+turn them off. If the config folder can't be
 written (for example on a read-only drive), FontCraft says so and uses the per-user folders instead.
