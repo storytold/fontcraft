@@ -15,6 +15,8 @@ set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/macos"
+# shellcheck source=hdiutil.sh
+. "$HERE/hdiutil.sh"
 
 ARCH=universal
 SKIP_BUILD=0
@@ -136,23 +138,8 @@ rm -f "$DMG"
 # `hdiutil create -srcfolder` writes the files as they are. `makehybrid -hfs` gave every file a
 # com.apple.FinderInfo (a Finder location of -1,-1), which `codesign --verify --strict` rejects as
 # "Finder information, or similar detritus" on the app in the image and on a copy installed from it,
-# so MDM and compliance checks reported a correctly notarized app as damaged (#390). `create`
-# attaches a device while it copies, which fails now and then on CI runners ("Resource busy"), so
-# it gets a few tries. The volume name has no version: .DS_Store finds the background through an
-# alias that includes it.
-# Usage: hdiutil_retry <what> <hdiutil args…>; tries five times with growing pauses.
-hdiutil_retry() {
-  local what="$1" attempt
-  shift
-  for attempt in 1 2 3 4 5; do
-    if hdiutil "$@"; then
-      return 0
-    fi
-    [[ "$attempt" = 5 ]] && { echo "hdiutil $what failed 5 times" >&2; return 1; }
-    warn "hdiutil $what failed (attempt $attempt of 5); retrying in $((attempt * 10))s"
-    sleep $((attempt * 10))
-  done
-}
+# so MDM and compliance checks reported a correctly notarized app as damaged (#390). The volume
+# name has no version: .DS_Store finds the background through an alias that includes it.
 hdiutil_retry create create -srcfolder "$STAGE" -volname "FontCraft" -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$DMG"
 sign "$DMG"
 codesign --verify --strict --verbose=2 "$DMG"
