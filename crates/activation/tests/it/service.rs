@@ -2141,6 +2141,32 @@ fn web_fonts_without_names_are_activated_under_their_file_name() {
     assert!(copies() == first, "the same plain fonts again");
 }
 
+/// A web font collection activated before the library listed its face without a name: the plain font
+/// registered then lacks the name that face gets, so it is made again, once, and the active face stays on.
+#[test]
+fn a_face_without_a_name_listed_later_in_an_active_web_font_has_its_plain_font_made_again() {
+    let setup = Setup::new("svc-woff-later-face");
+    let before = sound(setup.font("Pair.woff", &woff(&without(HACK_REGULAR, b"name"))));
+    let (a, b) = (before.faces[0].id, FaceId(u128::MAX - 1));
+    let after = with_first(&before, b);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![before], &os);
+    run(&service, Request::Activate(vec![a]));
+    let plain = os.registered().iter().next().expect("the plain font is registered").file().to_path_buf();
+    let named = std::fs::read(&plain).unwrap();
+    // As an earlier version made it.
+    std::fs::write(&plain, without(HACK_REGULAR, b"name")).unwrap();
+
+    for _ in 0..2 {
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![after.clone()]), setup.status(false)));
+        let state = service.state();
+        assert_eq!((state.face(a), state.face(b)), (&FaceState::Active, &FaceState::Implied));
+        assert!(std::fs::read(&plain).unwrap() == named, "the registered font has the names");
+        assert_eq!(registrations(&os), 2, "it is registered again once");
+    }
+    assert_eq!(os.registered().len(), 1);
+}
+
 /// On a disk that ignores case, a web font renamed only in case would otherwise have its new
 /// plain font in the old one's place, and lose it when the old one is discarded.
 #[test]

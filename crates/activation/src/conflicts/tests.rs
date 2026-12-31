@@ -216,6 +216,41 @@ fn accented(font: &[u8]) -> Vec<u8> {
     })
 }
 
+/// Hack with the style Light, and without its full name unless `full`.
+fn light(font: &[u8], full: bool) -> Vec<u8> {
+    edit(font, b"name", |name| {
+        let short = |name: &[u8], at: usize| usize::from(u16::from_be_bytes([name[at], name[at + 1]]));
+        let light: Vec<u8> = "Light".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let (records, strings) = (short(name, 2), short(name, 4));
+        for at in (0..records).map(|i| 6 + 12 * i) {
+            let (mac, id) = (short(name, at) == 1, short(name, at + 6));
+            if (id == 4 && !full) || (id == 2 && mac) {
+                name[at + 6] = 1;
+            } else if id == 2 {
+                name[at + 9] = u8::try_from(light.len()).unwrap();
+                let text = strings + short(name, at + 10);
+                name[text..text + light.len()].copy_from_slice(&light);
+            }
+        }
+    })
+}
+
+/// The web font's own full name stays in its plain copy, so the one made from the file's name, which
+/// an installed font has, blocks nothing.
+#[test]
+fn a_full_name_the_plain_copy_doesn_t_get_is_not_asked_about() {
+    let tmp = TempDir::new();
+    let installed = tmp.write("system/Ubuntu-Legacy.ttf", &legacy_only(UBUNTU_LIGHT));
+    let mut index = index(Places { os: Os::MacOs, shipped: vec![tmp.0.join("system")], store: None }, vec![installed]);
+    for full in [true, false] {
+        let web = entry(&tmp.write("library/web.ttf", &light(&edited(HACK_REGULAR), full)));
+        assert_eq!(web.faces[0].style, "Light");
+        let mine = file_named(&web, "Ubuntu", "Light");
+        let found = classify([&mine], &mut index, &Ledger::default(), None);
+        assert_eq!(found.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), if full { vec![] } else { vec!["Ubuntu Light"] });
+    }
+}
+
 /// The system ships one font. Ubuntu Light has the family Ubuntu, and Ubuntu Light for older
 /// programs; Hack has the full name Hack Regular; the variable font has an instance called Bold.
 #[test]

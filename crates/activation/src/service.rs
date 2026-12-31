@@ -1605,7 +1605,8 @@ impl Worker {
     /// faces' intents move to the faces it holds now, which are checked and registered again.
     /// A remembered file whose folder is back is registered again when its content is unchanged.
     /// The record of an unchanged file takes the faces the library lists in it that it lacks: the
-    /// system has the whole file. Then every wanted face that isn't registered is activated, except
+    /// system has the whole file. A web font with such a face without a name of its own is registered
+    /// again instead, since the system has it without the name it gets. Then every wanted face that isn't registered is activated, except
     /// those that wait for the user or that a check or the system refused.
     ///
     /// `thorough` (at start, and on [`Request::Reconcile`]): every file's stamp is read, and
@@ -1627,7 +1628,7 @@ impl Worker {
         let records = active.iter().map(|f| (*f, true)).chain(self.withdrawn.iter().map(|f| (f, false)));
         for (f, registered) in records {
             let needed = |x: &FaceId| wanted.contains(x) && (registered || !provided.contains(x));
-            let fate = if !f.faces.iter().any(needed) {
+            let mut fate = if !f.faces.iter().any(needed) {
                 Fate::Unwanted
             } else if self.offline(&f.path) {
                 Fate::Offline
@@ -1646,8 +1647,15 @@ impl Worker {
                 && entry.faces.len() > f.faces.len()
             {
                 let now = new_file(entry, f.sha256.clone());
+                let made_name = |face: &ScannedFace| face.flags.contains(FaceFlags::FILE_NAMED) && !f.faces.contains(&face.id);
                 if f.lacks(&now.faces) {
-                    relist.push(now);
+                    // The plain font registered for a web font was made without the names such a face
+                    // gets now, so it is made and checked again.
+                    if registered && entry.faces.iter().any(made_name) {
+                        fate = Fate::Changed(Arc::clone(entry));
+                    } else {
+                        relist.push(now);
+                    }
                 }
             }
             if registered && !matches!(fate, Fate::Keep | Fate::Restamp(_)) {

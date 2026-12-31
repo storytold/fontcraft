@@ -12,12 +12,16 @@ use crate::{TempDir, edited, hack_id};
 
 /// A library over `roots` that polls its folders often, with its wakes on the returned channel.
 pub(crate) fn start(roots: Vec<PathBuf>, cache: Option<&Path>) -> (LibraryService, Receiver<()>) {
+    start_watching(roots, cache, WatchMode::Poll)
+}
+
+/// [`start`], told of changes by `watch`.
+fn start_watching(roots: Vec<PathBuf>, cache: Option<&Path>, watch: WatchMode) -> (LibraryService, Receiver<()>) {
     let (send, wakes) = mpsc::channel();
     let wake: Wake = Arc::new(move || {
         let _ = send.send(());
     });
-    let options =
-        Options { cache: cache.map(Path::to_path_buf), watch: WatchMode::Poll, poll_every: Duration::from_millis(50), ..Options::default() };
+    let options = Options { cache: cache.map(Path::to_path_buf), watch, poll_every: Duration::from_millis(50), ..Options::default() };
     (LibraryService::start(roots, options, wake), wakes)
 }
 
@@ -70,6 +74,52 @@ fn make_version_10(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
     bytes[8..12].copy_from_slice(&10u32.to_le_bytes());
     std::fs::write(path, bytes).unwrap();
+}
+
+/// Keeps the file at `path` from being read until what this returns runs; `None` for the system's
+/// administrator, who reads it all the same.
+#[cfg(unix)]
+fn unreadable(path: &Path) -> Option<impl FnOnce()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let allow = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(path, 0o000);
+    let path = path.to_path_buf();
+    std::fs::File::open(&path).is_err().then_some(move || allow(&path, 0o644))
+}
+
+/// Keeps the file at `path` from being read until what this returns runs.
+#[cfg(windows)]
+fn unreadable(path: &Path) -> Option<impl FnOnce()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+    Some(move || drop(held))
+}
+
+/// On Unix the file's permissions change after the index was saved, and with them its stamp.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_file_to_read_again_is_read_once_it_can_be_without_a_rescan_and_shows_its_fonts_until_then() {
+    let tmp = TempDir::new();
+    let font = tmp.write("fonts/Hack-Regular.otc", HACK_REGULAR);
+    let roots = vec![tmp.0.join("fonts")];
+    let path = tmp.0.join("cache").join(cache::FILE_NAME);
+    {
+        let (library, wakes) = start(roots.clone(), Some(&path));
+        wait_for(&library, &wakes, has_hack);
+    }
+    make_version_10(&path);
+    let Some(allow) = unreadable(&font) else { return };
+
+    // With the system's reports, polls don't look at every file.
+    let (library, wakes) = start_watching(roots, Some(&path), WatchMode::Events);
+    let is_read = |s: &Snapshot| s.files.iter().any(|f| Stamp::at(&font) == Some(f.key.stamp));
+    library.rescan();
+    let unread = wait_for(&library, &wakes, |_| !library.rescanning());
+    assert!(has_hack(&unread) && !is_read(&unread));
+    allow();
+    assert!(has_hack(&wait_for(&library, &wakes, is_read)));
 }
 
 #[cfg(unix)]

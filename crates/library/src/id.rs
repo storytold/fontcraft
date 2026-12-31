@@ -218,6 +218,12 @@ impl Stamp {
         Stamp { platform: [a, b, c, u64::MAX], ..self }
     }
 
+    /// Whether this is an [`Stamp::outdated`] one of a file whose length and modification time are
+    /// still those of `now`: the contents are those last read, whatever its permissions are.
+    pub(crate) fn is_outdated_for(&self, now: &Stamp) -> bool {
+        self.platform[3] == u64::MAX && (self.len, self.modified) == (now.len, now.modified)
+    }
+
     /// The regular file at `path` now, following links; `None` when it is missing, not a file or
     /// can't be read.
     pub fn at(path: &Path) -> Option<Stamp> {

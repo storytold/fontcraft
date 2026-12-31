@@ -54,15 +54,16 @@ pub(crate) fn with_unnamed(font: &mut impl ReadAt, mut infos: Vec<FaceInfo>) -> 
 }
 
 /// Names the [`UNNAMED`] faces of the file at `path` after it: its name without the extension. A
-/// font of a collection with a style that name already has there gets its number in the file too.
+/// font of a collection with a style that name already has there gets a number too: its own in the
+/// file, or the next with which no other font there has its names.
 pub(crate) fn name_by_file(faces: &mut [ScannedFace], path: &Path) {
     if faces.iter().all(|face| face.family != UNNAMED) {
         return;
     }
     let file = file_name(path);
-    let folded = fold(&file);
-    let here = |face: &&ScannedFace| face.family != UNNAMED && fold(&face.family) == folded;
-    let mut taken: HashSet<String> = faces.iter().filter(here).map(|face| fold(&face.style)).collect();
+    // The families and styles the file's fonts have.
+    let named = faces.iter().filter(|face| face.family != UNNAMED);
+    let mut taken: HashSet<(String, String)> = named.map(|face| (fold(&face.family), fold(&face.style))).collect();
     for font in faces.chunk_by_mut(|a, b| a.index == b.index) {
         if font.iter().any(|face| face.family != UNNAMED) {
             continue;
@@ -71,12 +72,14 @@ pub(crate) fn name_by_file(faces: &mut [ScannedFace], path: &Path) {
             face.style = "Regular".to_owned();
         }
         let styles: Vec<String> = font.iter().map(|face| fold(&face.style)).collect();
-        let family = if styles.iter().any(|style| taken.contains(style)) {
-            format!("{file} {}", font.first().map_or(0, |face| face.index) + 1)
-        } else {
-            file.clone()
+        let free = |family: &String| {
+            let family = fold(family);
+            !styles.iter().any(|style| taken.contains(&(family.clone(), style.clone())))
         };
-        taken.extend(styles);
+        let number = font.first().map_or(0, |face| face.index) + 1;
+        let mut names = std::iter::once(file.clone()).chain((number..).map(|number| format!("{file} {number}")));
+        let family = names.find(free).unwrap_or_else(|| file.clone());
+        taken.extend(styles.into_iter().map(|style| (fold(&family), style)));
         for face in font {
             // An instance without a PostScript name of its own is called by its family and style.
             if let Some(style) = face.postscript_name.as_deref().and_then(|name| name.strip_prefix(UNNAMED)) {
@@ -128,16 +131,18 @@ fn unnamed_faces(font: &mut impl ReadAt, index: u32) -> Vec<FaceInfo> {
 
 /// A single font with the tables the catalog reads of face `index` of `font`, and [`UNNAMED`] as
 /// the last of its family names. `None` when the face is not a readable font: a table every font
-/// needs is missing, or its outlines or its `name` table can't be read.
+/// needs is missing or empty, or its outlines or its `name` table can't be read.
 fn stand_in(font: &mut impl ReadAt, index: u32) -> Option<Vec<u8>> {
     let (version, tables) = directory(font, index)?;
     if ![[0, 1, 0, 0], *b"OTTO", *b"true"].contains(&version) {
         return None;
     }
     let find = |tag: &[u8; 4]| tables.iter().find(|table| table.tag == *tag);
-    find(b"head")?;
-    find(b"maxp")?;
-    let outlines = OUTLINES.into_iter().find_map(find)?;
+    let filled = |table: &&Table| table.len > 0;
+    find(b"head").filter(filled)?;
+    find(b"maxp").filter(filled)?;
+    // Only a `glyf` table can be empty: that of a font whose glyphs are all blank.
+    let outlines = OUTLINES.into_iter().find_map(find).filter(|table| table.tag == *b"glyf" || filled(table))?;
     // The end of the outlines is in the file, so the file was not cut short before it.
     if let Some(last) = outlines.len.checked_sub(1) {
         font.read_at(u64::from(outlines.offset) + u64::from(last), 1)?;
@@ -317,6 +322,14 @@ pub(crate) mod tests {
             table.truncate(table.len() - 2);
             hack(None, &[(*b"name", table)])
         };
+        // The font with its table `tag` empty.
+        let without = |tag: &[u8; 4]| {
+            let mut font = unnamed.clone();
+            let records = 12..12 + 16 * usize::from(u16::from_be_bytes([font[4], font[5]]));
+            let record = records.step_by(16).find(|&at| font[at..].starts_with(tag)).unwrap();
+            font[record + 12..record + 16].fill(0);
+            font
+        };
         for (file, font, expected) in [
             ("No table.ttf", unnamed.clone(), &[("No table", "Regular")][..]),
             ("Größe 字.woff", woff(&unnamed), &[("Größe 字", "Regular")]),
@@ -330,6 +343,22 @@ pub(crate) mod tests {
             ("Cut family.ttf", cut_name(&[(1, "Fam")]), &[("Cut family", "Regular")]),
             ("Cut style.ttf", cut_name(&[(2, "Bold")]), &[("Cut style", "Regular")]),
             ("Cut.ttf", cut, &[]),
+            // A number is only for a style that is taken, and is one no other font there has.
+            (
+                "Set.ttc",
+                collection(&[
+                    hack(None, &[]),
+                    hack(Some(&[(1, "Set 3")]), &[]),
+                    hack(None, &[]),
+                    hack(Some(&[(1, "Set"), (2, "Bold")]), &[]),
+                    hack(Some(&[(2, "Bold")]), &[]),
+                    hack(Some(&[(2, "Italic")]), &[]),
+                ]),
+                &[("Set", "Regular"), ("Set 3", "Regular"), ("Set 4", "Regular"), ("Set", "Bold"), ("Set 5", "Bold"), ("Set", "Italic")],
+            ),
+            ("No head.ttf", without(b"head"), &[]),
+            ("No maxp.ttf", without(b"maxp"), &[]),
+            ("Blank glyphs.ttf", without(b"glyf"), &[("Blank glyphs", "Regular")]),
             ("Junk.ttf", b"not a font at all".repeat(50), &[]),
         ] {
             let entry = read_as(file, &font);

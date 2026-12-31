@@ -119,11 +119,12 @@ pub fn read(path: &Path) -> Result<Index, CacheError> {
 
 /// Whether the file of `entry` has to be read again after [`WITHOUT_UNNAMED`]. It can hold a face
 /// without a family name that the entry doesn't show: it lists no face, a face with a blank family,
-/// or it can be a collection, by its extension or by a face past the first. Or it is called damaged
-/// for its names only, which a web font isn't. A collection named as a single font that lists only
-/// its first face isn't told from one.
+/// or it can be a collection, by its extension or by a face past the first: a web font can be a WOFF2
+/// collection whichever of the two web font extensions it has. Or it is called damaged for its names
+/// only, which a web font isn't. A collection named as a plain single font that lists only its first
+/// face isn't told from one.
 fn reads_differently(entry: &FileEntry) -> bool {
-    let collection = |extension: &str| ["ttc", "otc", "woff2"].iter().any(|c| extension.eq_ignore_ascii_case(c));
+    let collection = |extension: &str| ["ttc", "otc", "woff", "woff2"].iter().any(|c| extension.eq_ignore_ascii_case(c));
     entry.faces.is_empty()
         || entry.faces.iter().any(|face| face.index > 0 || blank(&face.family))
         || entry.key.path.extension().and_then(|e| e.to_str()).is_some_and(collection)
@@ -218,14 +219,15 @@ mod tests {
         let checked = |name: &str, issue: Issue| FileEntry { check: Some(Check::Damaged(vec![issue])), ..entry(name, &[(0, "Named")]) };
         let cases = [
             (entry("Named.ttf", &[(0, "Named")]), false),
-            (entry("Named.woff", &[(0, "Named")]), false),
+            // A web font that can be a collection.
+            (entry("Named.woff", &[(0, "Named")]), true),
             (entry("Left out.woff", &[]), true),
             (entry("Spaces.ttf", &[(0, " ")]), true),
             (entry("Collection.TTC", &[(0, "Named")]), true),
             (entry("Collection.woff2", &[(0, "Named")]), true),
             (entry("Named as one font.ttf", &[(0, "Named"), (1, "Named")]), true),
             (checked("Short of names.woff", Issue::NoPostScriptName), true),
-            (checked("Damaged.woff", Issue::BadMagic), false),
+            (checked("Damaged.ttf", Issue::BadMagic), false),
         ];
         let path = std::env::temp_dir().join(format!("craft-library-cache-{}.bin", std::process::id()));
         let index = Index {

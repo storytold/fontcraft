@@ -683,12 +683,14 @@ impl Worker {
         let (unavailable, installed) = (&self.unavailable, &self.installed);
         let look = |p: &&PathBuf| !stale.iter().chain(unavailable).any(|r| p.starts_with(r));
         // Installed files are looked at again when the app lists them again.
-        let again: Vec<PathBuf> = if restamp {
+        let mut again: HashSet<PathBuf> = if restamp {
             self.files.keys().filter(|p| !installed.contains_key(*p)).filter(look).cloned().collect()
         } else {
             self.settling.keys().filter(look).cloned().collect()
         };
-        self.recheck(again);
+        // A file that couldn't be read is read once it can be: no folder's time tells of that.
+        again.extend(self.unread.iter().filter(|p| self.files.contains_key(*p)).filter(look).filter(|p| readable(p)).cloned());
+        self.recheck(again.into_iter().collect());
     }
 
     /// Walks `which` of the roots and reads every file there that is new or changed; drops the
@@ -766,20 +768,26 @@ impl Worker {
         let (mut reported, mut published) = (Instant::now(), Instant::now());
         let (mut done, stop) = (0, self.stop_check());
         for some in paths.chunks(parallel::threads() * READ_EACH) {
-            // An entry marked outdated whose file didn't change: while that can't be opened, or its
-            // first byte can't be read, the entry stays, and the next look at the file tries again.
+            // An entry marked outdated whose file has the contents last read: while that can't be
+            // opened, or its first byte can't be read, the entry stays, and a later look at the file
+            // tries again. A file that stopped being readable as it was read gave no fonts.
             let files = &self.files;
-            let keeps = |path: &Path| {
-                let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| now.outdated() == entry.key.stamp);
-                files.get(path).is_some_and(marked) && !readable(path)
+            let marked = |path: &Path| {
+                let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| entry.key.stamp.is_outdated_for(&now));
+                files.get(path).is_some_and(marked)
             };
-            let read =
-                parallel::map(
-                    some,
-                    &stop,
-                    |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) },
-                );
+            let read = parallel::map(some, &stop, |path| {
+                let marked = marked(path);
+                if marked && !readable(path) {
+                    return FileRead::Kept;
+                }
+                match scan::read_file(path) {
+                    Some(entry) if marked && entry.faces.is_empty() && !readable(path) => FileRead::Kept,
+                    entry => entry.map_or(FileRead::Gone, FileRead::Fonts),
+                }
+            });
             let Some(read) = read else { return };
+
             for (path, read) in some.iter().zip(read) {
                 match read {
                     FileRead::Kept => {
@@ -789,6 +797,7 @@ impl Worker {
                         continue;
                     }
                     FileRead::Fonts(entry) => {
+                        self.unread.remove(path);
                         if !entry.analyzed {
                             self.queue_analysis(path.clone());
                         }
