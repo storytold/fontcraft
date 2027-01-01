@@ -168,7 +168,7 @@ pub const SHEET_PARAGRAPHS: std::ops::RangeInclusive<u8> = 1..=5;
 pub struct SheetPrefs {
     /// The waterfall: a line at each of `sizes`.
     pub waterfall: bool,
-    /// The waterfall's lines read the sample text; else the font's name and the line's size.
+    /// The waterfall's lines read the sample text; else the font's name.
     pub waterfall_sample: bool,
     pub sizes: Vec<f32>,
     /// The sample text at `sample_size`.
