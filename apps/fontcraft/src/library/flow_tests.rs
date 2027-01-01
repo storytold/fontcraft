@@ -1552,6 +1552,20 @@ fn picking_an_instance_in_the_variable_tab_sets_every_axis_and_moving_a_slider_s
     assert!(on_screen(&fx, "Custom"), "a slider value that matches no instance shows Custom: {:?}", seen(&fx));
 }
 
+/// What the open Print dialog prints. Closes the dialog with Cancel, once it has all it waits for: the
+/// buttons move as the printers arrive, and a click on its way to one would miss it.
+fn close_print(fx: &mut Fixture, shared: &Shared) -> super::print::Request {
+    fx.settle();
+    let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the Print dialog opens");
+    settle_until(fx, |_| !shared.borrow().as_ref().expect("open").printing.loading());
+    assert!(!shared.borrow().as_ref().expect("open").printing.loading(), "the dialog has its printers and pages: {:?}", seen(fx));
+    fx.settle();
+    let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
+    fx.click(&cancel).settle();
+    assert!(shared.borrow().as_ref().expect("open").printing.open_request().is_none(), "Cancel closes the dialog: {:?}", seen(fx));
+    request
+}
+
 /// Each sheet, the comparison's too, prints a named instance at its own values with the axes the
 /// user moved over them, and every sample on one line.
 #[test]
@@ -1578,10 +1592,7 @@ fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
     // The coordinates and the sample `command`'s sheet prints the shown style at.
     let mut printed = |command: LibraryCommand| {
         shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
-        fx.settle();
-        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the Print dialog opens");
-        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
-        fx.click(&cancel).settle();
+        let request = close_print(&mut fx, &shared);
         let text = request.compared.first().map_or(request.sample.clone(), |(_, text)| text.clone());
         assert_eq!(text, "One Two", "{command:?} sets the sample on one line");
         request.styles[request.shown].coords.at.clone()
@@ -1635,11 +1646,8 @@ fn a_style_picked_in_a_tab_shows_and_prints_at_its_own_values() {
         let option = fx.by_label("Condensed Black").unwrap_or_else(|| panic!("{tab:?}: the styles are listed: {:?}", seen(&fx)));
         fx.click(&option).settle();
         shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSheet, FireSource::Menu);
-        fx.settle();
-        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+        let request = close_print(&mut fx, &shared);
         assert_eq!(request.styles[request.shown].coords.at, [(*b"wdth", 75.0), (*b"wght", 900.0)], "picked in the {tab:?} tab");
-        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
-        fx.click(&cancel).settle();
     }
 }
 
@@ -1678,12 +1686,9 @@ fn a_weight_set_in_the_variable_tab_prints_whatever_style_was_held() {
         let set = set.expect("the slider sets a weight");
         assert!(set > 400.0, "heavier than the font's own: {set}");
         shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSheet, FireSource::Menu);
-        fx.settle();
-        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+        let request = close_print(&mut fx, &shared);
         let at = &request.styles[request.shown].coords.at;
         assert!(at.contains(&(*b"wght", set)), "held {held_face:?}: {at:?}, not {set}");
-        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
-        fx.click(&cancel).settle();
     }
 }
 
@@ -11590,10 +11595,7 @@ fn printed_file(fx: &mut Fixture, shared: &Shared, name: &str, command: LibraryC
     }
     fx.settle();
     shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
-    fx.settle();
-    let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the Print dialog opens");
-    let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
-    fx.click(&cancel).settle();
+    let request = close_print(fx, shared);
     request.styles[request.shown].path.clone()
 }
 

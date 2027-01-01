@@ -205,6 +205,13 @@ impl Printing {
         self.open.clone()
     }
 
+    /// Whether the open dialog still waits for the printers or for its first pages. Either can change
+    /// its height, which moves its buttons.
+    #[cfg(test)]
+    pub(crate) fn loading(&self) -> bool {
+        self.open.is_some() && (self.discovering || !matches!(&self.preview, Some((_, Some(_)))))
+    }
+
     /// Whether a print or a save runs.
     pub(crate) fn busy(&self) -> bool {
         self.running.is_some() || self.pick.is_some()
