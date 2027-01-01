@@ -2,8 +2,9 @@
 //! face maps and the glyphs no character maps, their names, the face's categories, and each glyph
 //! drawn as a white image with its coverage in the alpha channel.
 //!
-//! The face's file is read and its character map parsed on a background thread, which wakes the
-//! window when it lands. Only the face shown is kept.
+//! The face's file, the one the tab names, is read and its character map parsed on a background
+//! thread, which wakes the window when it lands. Only the face shown is kept, and it is read again
+//! when that file changes.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +15,7 @@ use craft::font_catalog::{FontOutline, GlyphPen};
 use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphSource, GlyphsPanelSettings};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
-use craft_font_library::{FaceId, FaceRecord, Snapshot};
+use craft_font_library::{FaceId, FaceRecord, FileEntry, FileKey, ScannedFace};
 use skrifa::raw::TableProvider as _;
 use skrifa::{FontRef, GlyphId, GlyphNames, MetadataProvider as _};
 
@@ -346,7 +347,8 @@ enum Load {
 /// The face shown and how far its reading is.
 #[derive(Default)]
 struct Shown {
-    face: Option<(FaceId, Load)>,
+    /// The face with the file it is read from, as the library read that.
+    face: Option<((FaceId, Option<FileKey>), Load)>,
     /// The axis values its glyphs are drawn at.
     at: Vec<(Tag, f32)>,
     /// Counts the faces that landed, whose cells are listed anew.
@@ -480,13 +482,19 @@ impl Glyphs {
         self.cells.as_ref().map(|(_, cells)| Arc::clone(cells)).unwrap_or_default()
     }
 
-    /// The source over `face` of `snapshot`, drawn at its own axis values with `moved`, the axes the
-    /// user moved, over them; the category names are in `names`. The first ask for a face starts
-    /// reading it and forgets the face read before.
-    pub fn source(&self, snapshot: &Snapshot, face: &FaceRecord, moved: &BTreeMap<Tag, f32>, names: CategoryNames) -> (Source, Status) {
-        let own = snapshot.preferred(face).map_or(&[][..], |(_, scanned)| scanned.variations.as_slice());
+    /// The source over `face` as `file` holds it, drawn at its own axis values with `moved`, the
+    /// axes the user moved, over them; the category names are in `names`. The first ask for a face,
+    /// or for another file of it, starts reading it and forgets what was read before.
+    pub fn source(
+        &self,
+        face: &FaceRecord,
+        file: Option<(&FileEntry, &ScannedFace)>,
+        moved: &BTreeMap<Tag, f32>,
+        names: CategoryNames,
+    ) -> (Source, Status) {
+        let own = file.map_or(&[][..], |(_, scanned)| scanned.variations.as_slice());
         let at = super::print::coords_of(own, moved).at;
-        let load = self.load(snapshot, face);
+        let load = self.load(face, file);
         let (landed, revision) = {
             let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
             if shown.at != at {
@@ -508,27 +516,29 @@ impl Glyphs {
         (Source { face, at, ready, landed, revision, query: self.query.clone(), names }, status)
     }
 
-    fn load(&self, snapshot: &Snapshot, face: &FaceRecord) -> Load {
+    fn load(&self, face: &FaceRecord, file: Option<(&FileEntry, &ScannedFace)>) -> Load {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((id, load)) = &shown.face
+        if let Some(((id, from), load)) = &shown.face
             && *id == face.id
+            && from.as_ref() == file.map(|(file, _)| &file.key)
         {
             return load.clone();
         }
-        let Some((file, scanned)) = snapshot.preferred(face).filter(|(file, _)| file.key.stamp.len <= MAX_FILE_BYTES) else {
-            shown.face = Some((face.id, Load::Unavailable));
+        let asked = (face.id, file.map(|(file, _)| file.key.clone()));
+        let Some((file, scanned)) = file.filter(|(file, _)| file.key.stamp.len <= MAX_FILE_BYTES) else {
+            shown.face = Some((asked, Load::Unavailable));
             return Load::Unavailable;
         };
-        shown.face = Some((face.id, Load::Loading));
-        let (id, path, index, scripts) = (face.id, file.key.path.clone(), scanned.index, face.scripts);
+        shown.face = Some((asked.clone(), Load::Loading));
+        let (path, index, scripts) = (file.key.path.clone(), scanned.index, face.scripts);
         let (held, loader, wake) = (Arc::clone(&self.shown), self.loader.clone(), Arc::clone(&self.wake));
         let job = move || {
             let read = loader.bytes(&path).and_then(|bytes| GlyphFace::read(bytes, index, scripts));
             let load = read.map_or(Load::Unavailable, |face| Load::Ready(Arc::new(face)));
             let mut shown = held.lock().unwrap_or_else(PoisonError::into_inner);
-            // A face asked for since then keeps its place.
-            if shown.face.as_ref().is_some_and(|(have, _)| *have == id) {
-                shown.face = Some((id, load));
+            // A face or a file asked for since then keeps its place.
+            if shown.face.as_ref().is_some_and(|(have, _)| *have == asked) {
+                shown.face = Some((asked, load));
                 shown.landed += 1;
                 shown.revision += 1;
             }

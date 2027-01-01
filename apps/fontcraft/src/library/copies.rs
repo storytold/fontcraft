@@ -6,8 +6,8 @@
 //! activating it in a folder's view, is one request to the worker, which changes the font over to
 //! that file and leaves it active from the other one when the file can't be used.
 //!
-//! [`shown_file`] is the file a view shows for a font. Info, Copy CSS, Show in Folder, activation,
-//! printing and export all use it.
+//! [`shown_file`] is the file a view shows for a font. Info, the Glyphs tab, Copy CSS, Show in
+//! Folder, activation, printing and export all use it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

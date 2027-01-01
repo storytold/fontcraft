@@ -1806,7 +1806,7 @@ fn the_glyphs_of_a_named_style_are_drawn_at_its_values() {
         loop {
             let names =
                 CategoryNames { unencoded: String::new(), search: String::new(), no_character: String::new(), script: Box::new(str::to_owned) };
-            let (source, _) = library.glyphs.source(&snapshot, face, moved, names);
+            let (source, _) = library.glyphs.source(face, library.file_shown(&snapshot, face), moved, names);
             if let Some(picture) = source.card_picture(GlyphCell::Char('A'), 64) {
                 return (picture.pixels, source.face_revision());
             }
@@ -10501,6 +10501,128 @@ fn asking_to_delete_a_file_counts_no_copy_that_is_on_its_way_to_the_trash() {
     trash.held.store(false, std::sync::atomic::Ordering::SeqCst);
     settle_until(&mut fx, |_| !one.exists());
     assert!(said, "no copy stays: {:?}", seen(&fx));
+}
+
+/// What the Move to Trash prompt says when a font's last copy goes.
+const LAST_COPY: &str = "This removes fonts that have no other copy in your library. Undo can bring them back.";
+
+#[test]
+fn asking_to_delete_the_sound_file_beside_a_cut_off_copy_says_that_the_font_goes() {
+    let (fonts, ledger) = (temp_folder("delete-beside-cut"), temp_folder("delete-beside-cut-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (sound, cut) = (fonts.0.join("Hack-Regular.ttf"), fonts.0.join("Hack-Cut.ttf"));
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&cut), &HACK_REGULAR[..290_000]);
+    settle_library_until(&mut fx, &shared, |library| {
+        library.snapshot.files.iter().any(|file| file.key.path == cut && file.check.as_ref().is_some_and(craft_font_library::Check::is_damaged))
+    });
+    shared.borrow_mut().as_mut().expect("open").ask(Action::AskTrashFiles(vec![sound]));
+    fx.settle();
+    assert!(on_screen(&fx, LAST_COPY), "a damaged copy doesn't keep the font: {:?}", seen(&fx));
+}
+
+#[test]
+fn confirming_to_delete_a_file_asks_again_when_the_other_copy_has_gone_meanwhile() {
+    let (fonts, ledger, bin) = (temp_folder("delete-vanished"), temp_folder("delete-vanished-ledger"), temp_folder("delete-vanished-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (one, two) = (fonts.0.join("Hack-Regular.ttf"), fonts.0.join("Hack-Copy.ttf"));
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&two), HACK_REGULAR);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+        library.ask(Action::AskTrashFiles(vec![one.clone()]));
+    }
+    fx.settle();
+    assert!(!on_screen(&fx, LAST_COPY), "the copy keeps the font: {:?}", seen(&fx));
+    std::fs::remove_file(&two).expect("another program deletes the copy");
+    let confirm = if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" };
+    let button = fx.by_label(confirm).expect("the prompt's button");
+    fx.click(&button).settle();
+    fx.settle();
+    assert!(on_screen(&fx, LAST_COPY) && one.is_file(), "it asks again before the last copy moves: {:?}", seen(&fx));
+    let button = fx.by_label(confirm).expect("the prompt's button");
+    fx.click(&button).settle();
+    settle_until(&mut fx, |_| !one.exists());
+    assert!(!one.exists(), "once told, the file moves: {:?}", seen(&fx));
+}
+
+#[test]
+fn deleting_the_file_a_font_is_active_from_leaves_it_active_from_another_copy() {
+    let (fonts, ledger, bin) = (temp_folder("delete-active"), temp_folder("delete-active-ledger"), temp_folder("delete-active-bin"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let (one, two) = (fonts.0.join("Hack-Regular.ttf"), fonts.0.join("Hack-Copy.ttf"));
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&two), HACK_REGULAR);
+    activate_hack(&mut fx, &shared);
+    let active: Vec<PathBuf> = registered_files(&fake).into_iter().collect();
+    let [from] = active.as_slice() else { panic!("Hack is active from one file: {active:?}") };
+    let other = if *from == one { two } else { one };
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+        library.ask(Action::AskTrashFiles(vec![from.clone()]));
+    }
+    fx.settle();
+    let button = fx.by_label(if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" }).expect("the prompt's button");
+    fx.click(&button).settle();
+    settle_until(&mut fx, |_| !from.exists() && registered_files(&fake).contains(&other));
+    assert!(!from.exists(), "the file moved: {:?}", seen(&fx));
+    assert_eq!(registered_files(&fake), [other].into(), "the font is on from the copy that stays");
+}
+
+#[test]
+fn a_file_of_two_styles_of_one_family_listed_separately_is_said_to_hold_no_other_family() {
+    let (fonts, ledger) = (temp_folder("delete-styles"), temp_folder("delete-styles-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let styles = fonts.0.join("SliderTest-Variable.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&styles), include_bytes!("testdata/SliderTest-Variable.ttf"));
+    shared.borrow_mut().as_mut().expect("open").set_group_families(false);
+    let apart = |library: &Library| library.snapshot.families.iter().filter(|family| family.name.starts_with("Slider Test")).count() > 1;
+    settle_library_until(&mut fx, &shared, apart);
+    assert!(apart(shared.borrow().as_ref().expect("open")), "the styles are listed on their own");
+    shared.borrow_mut().as_mut().expect("open").ask(Action::AskTrashFiles(vec![styles]));
+    fx.settle();
+    assert!(seen(&fx).iter().any(|text| text.starts_with("Move SliderTest-Variable.ttf ")), "it asks: {:?}", seen(&fx));
+    assert!(!on_screen(&fx, "Some of these files also hold other families' fonts, which go with them."), "{:?}", seen(&fx));
+}
+
+#[test]
+fn the_glyphs_are_read_from_the_file_given_and_again_when_it_is_another() {
+    use super::glyphs::{CategoryNames, Status};
+    use craft::font_manager::glyphs::GlyphCell;
+
+    let (fonts, ledger) = (temp_folder("glyph-file"), temp_folder("glyph-file-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // The same font by its table directory, its glyph outlines blank.
+    let blank = fonts.0.join("Hack-Blank.ttf");
+    let mut bytes = HACK_REGULAR.to_vec();
+    bytes[30_000..200_000].fill(0);
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&blank), &bytes);
+    let held = shared.borrow();
+    let library = held.as_ref().expect("open");
+    let snapshot = Arc::clone(&library.snapshot);
+    let face = first_face(library, "Hack");
+    let drawn = |path: &std::path::Path| {
+        let file = snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy)).find(|(file, _)| file.key.path == path);
+        assert!(file.is_some(), "a copy of the one font");
+        let started = Instant::now();
+        loop {
+            let names =
+                CategoryNames { unencoded: String::new(), search: String::new(), no_character: String::new(), script: Box::new(str::to_owned) };
+            let (source, status) = library.glyphs.source(face, file, &BTreeMap::new(), names);
+            if !matches!(status, Status::Loading) {
+                return ('!'..='~').map(|c| source.card_picture(GlyphCell::Char(c), 64).map(|picture| picture.pixels)).collect::<Vec<_>>();
+            }
+            assert!(started.elapsed() < READ_WAIT, "the face is read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let sound = fonts.0.join("Hack-Regular.ttf");
+    let whole = drawn(&sound);
+    assert!(whole.iter().all(Option::is_some), "the sound file's glyphs show");
+    assert!(drawn(&blank) != whole, "the other file's own glyphs show");
+    assert!(drawn(&sound) == whole, "and the first one's again");
 }
 
 #[test]

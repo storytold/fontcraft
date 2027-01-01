@@ -1,7 +1,8 @@
 //! Moving library fonts to the system's Trash or Recycle Bin, and putting them back. Nothing is
-//! deleted for good: a file the system can't recycle stays where it is and is reported. In a
-//! folder's view only the files in that folder move, in any other view every copy in the library,
-//! hidden ones included.
+//! deleted for good: a file the system can't recycle stays where it is and is reported. Of the
+//! families asked about, in a folder's view only the files in that folder move, in any other view
+//! every copy in the library, hidden ones included. A file asked for by name moves alone, in any
+//! view.
 //!
 //! A file the system may be using never moves ([`Library::file_in_use`]): not one installed in the
 //! system, even in a library folder, nor any while activation can't tell which files are
@@ -14,7 +15,8 @@
 //! The fonts to deactivate are on the [`record`] first. However the move ends, those whose file it
 //! left in place are activated again ([`turn_on`]), in this session or, when the app closed or died
 //! before that, in the next one that can change activation. So are the fonts that a deletion in
-//! Settings › Duplicates turned off.
+//! Settings › Duplicates turned off, and, after a move of a file asked for by name, those another
+//! copy keeps, from that copy ([`hold_by_copies`]).
 //!
 //! Each file is on the [`record`] before it moves and as it has moved, so Undo can move it back to
 //! its folder, in this session or a later one, for as long as the trash holds it.
@@ -38,12 +40,12 @@ use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot, Stamp};
+use craft_font_library::{FaceCopy, FaceId, Family, FamilyKey, FileEntry, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
 use super::copies::active_from;
-use super::duplicates::{place, trail};
+use super::duplicates::{damaged, place, trail, unchanged};
 use super::{Action, Library};
 use crate::words::LibraryWords;
 use record::{Log, Record, Taken};
@@ -324,7 +326,7 @@ impl Plan {
     }
 }
 
-/// What a Move to Trash finds of the families it is asked for.
+/// What a Move to Trash finds of the families or the files it is asked for.
 #[derive(Default)]
 struct Found {
     plan: Plan,
@@ -362,6 +364,8 @@ struct TrashFiles {
     subject: Subject,
     /// The active fonts it says are turned off.
     counted: BTreeSet<FaceId>,
+    /// It says that a font's last copy goes ([`Found::last`]).
+    last: bool,
 }
 
 /// What a move to the trash has to report: each file with the reason it stayed.
@@ -916,18 +920,47 @@ fn find(library: &Library, subject: &Subject) -> Found {
             found.others = plan.files.iter().any(|(_, faces)| faces.iter().any(outside));
         }
         Subject::Files(_) => {
-            found.others = plan.files.iter().any(|(_, faces)| faces.iter().filter_map(family_of).collect::<HashSet<_>>().len() > 1);
-            // An earlier move may still be taking another copy.
-            let leaves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| library.trash.leaving(&entry.key.path));
-            let goes = |face: &FaceRecord| {
-                let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
-                copies.all(|copy| moves(copy.file) || leaves(copy.file))
-            };
-            found.last = plan.files.iter().flat_map(|(_, faces)| faces).filter_map(|id| snapshot.face(*id)).any(goes);
+            // Styles listed on their own have a key each, of one family all the same.
+            let names = |faces: &[FaceId]| faces.iter().filter_map(family_of).map(FamilyKey::folded_family).collect::<HashSet<_>>().len();
+            found.others = plan.files.iter().any(|(_, faces)| names(faces) > 1);
+            found.last = takes_last_copy(library, &plan);
         }
     }
     found.plan = plan;
     found
+}
+
+/// Whether moving the files of `plan` leaves a font of them without a copy, as Settings ›
+/// Duplicates tells it ([`Library::lost_copies`]).
+fn takes_last_copy(library: &Library, plan: &Plan) -> bool {
+    !library.lost_copies(&plan.paths().map(Path::to_path_buf).collect()).is_empty()
+}
+
+/// Adds to `off`, the fonts a move of `plan` turns off by their files, the other copies that keep
+/// one of them, so that [`turn_on`] activates it from one after the move. Such a copy is in the
+/// library's folders, moves neither now nor with an earlier move, is on disk as the library read it
+/// and wasn't found damaged. Hidden copies count while no listed one does.
+fn hold_by_copies(library: &Library, plan: &Plan, off: &mut BTreeMap<PathBuf, BTreeSet<FaceId>>) {
+    let snapshot = &library.snapshot;
+    let keeps = |file: &&FileEntry| {
+        let path = &file.key.path;
+        !plan.moves(path) && !library.trash.leaving(path) && !damaged(file) && unchanged(path, file.key.stamp)
+    };
+    let keeping = |copies: &[FaceCopy]| -> Vec<PathBuf> {
+        let own = copies.iter().filter(|copy| snapshot.file_origin(copy.file).is_none());
+        let files = own.filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file);
+        files.filter(keeps).map(|file| file.key.path.clone()).collect()
+    };
+    let faces: BTreeSet<FaceId> = off.values().flatten().copied().collect();
+    for face in faces.into_iter().filter_map(|face| snapshot.face(face)) {
+        let mut by = keeping(snapshot.copies(face));
+        if by.is_empty() {
+            by = keeping(snapshot.hidden_copies(face));
+        }
+        for path in by {
+            off.entry(path).or_default().insert(face.id);
+        }
+    }
 }
 
 /// A line for each folder that loses files of `plan`, with how many.
@@ -1097,22 +1130,31 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
             .button(PromptChoice::Proceed, title)
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(TrashFiles { plan, subject, counted }),
+            .tag(TrashFiles { plan, subject, counted, last }),
     );
 }
 
 /// Starts the move the Move to Trash prompt asked about, once the user confirmed it: the fonts
 /// active from its files are deactivated, those on their way to one of its files go to a copy that
 /// stays, and [`pump`] moves the files once activation has let go of them. Asks again when that would
-/// turn off a font the prompt did not count, one that became active from its files since.
+/// turn off a font the prompt did not count, one that became active from its files since, or when a
+/// file asked for by name now holds a font's last copy and the prompt did not say so.
 pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(TrashFiles { mut plan, subject, counted }) = answer.take_tag::<TrashFiles>() else { return };
+    let Some(TrashFiles { mut plan, subject, counted, last }) = answer.take_tag::<TrashFiles>() else { return };
     // An earlier move may have been confirmed since the prompt opened.
     plan.files.retain(|(path, _)| !library.trash.leaving(path));
     if plan.files.is_empty() {
+        return;
+    }
+    // Another copy may have gone, or been confirmed to go, since the prompt opened.
+    if let Subject::Files(paths) = &subject
+        && !last
+        && takes_last_copy(library, &plan)
+    {
+        library.ask(Action::AskTrashFiles(paths.clone()));
         return;
     }
     let state = library.activation.state_arc();
@@ -1129,8 +1171,13 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
             });
             return;
         }
+        let mut off = plan.turned_off(&state, &held);
+        // Deleting one file of a font leaves it on from another.
+        if matches!(subject, Subject::Files(_)) {
+            hold_by_copies(library, &plan, &mut off);
+        }
         // On the record before activation hears of them, so none is off without it.
-        log = record(plan.turned_off(&state, &held));
+        log = record(off);
         let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
         // A font installed since it was activated is still registered from its library file.
         if !installed.is_empty() {

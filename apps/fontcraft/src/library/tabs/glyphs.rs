@@ -111,7 +111,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let gw = env.words::<GlyphsWords>();
 
     let styles = library.style_names(&snapshot, &faces, words);
-    let file = library.file_shown(&snapshot, face).map(|(file, _)| file.key.path.display().to_string());
+    // The line under the style names this file, and the glyphs are read from it.
+    let file = library.file_shown(&snapshot, face);
 
     // A search shows its matches, else the whole font; the block choice narrows either.
     let glyphs = &mut library.glyphs;
@@ -124,7 +125,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         no_character: words.glyphs_no_character.as_str().to_owned(),
         script: Box::new(move |code| script_words.script_name(code).as_str().to_owned()),
     };
-    let (source, status) = glyphs.source(&snapshot, face, &preview.coords, names);
+    let (source, status) = glyphs.source(face, file, &preview.coords, names);
 
     // The style.
     let mut picked = face.id;
@@ -132,7 +133,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
         picked = super::style_select(ui, words.glyphs_style.clone(), &faces, &styles, default, preview).id;
     });
-    if let Some(file) = file {
+    if let Some(file) = file.map(|(file, _)| file.key.path.display().to_string()) {
         // Cut where it doesn't fit, it shows whole in its tooltip.
         Row::new().fill_width().label(words.fact_file.clone()).show(ui, |ui, _| {
             Text::new(Label::from(file.clone())).role(TypeRole::Caption).shade(Shade::Muted).elide(Elide::Path).show(ui);

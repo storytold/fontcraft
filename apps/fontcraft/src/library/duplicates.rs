@@ -171,12 +171,12 @@ pub fn duplicates(snapshot: &Snapshot, leaving: &BTreeSet<PathBuf>) -> Vec<Dupli
 }
 
 /// Whether the file at `path` is on disk with the stamp `read`, the one the library read it with.
-fn unchanged(path: &Path, read: Stamp) -> bool {
+pub(super) fn unchanged(path: &Path, read: Stamp) -> bool {
     Stamp::at(path) == Some(read)
 }
 
 /// Whether the library found `file` damaged.
-fn damaged(file: &FileEntry) -> bool {
+pub(super) fn damaged(file: &FileEntry) -> bool {
     file.check.as_ref().is_some_and(Check::is_damaged)
 }
 
