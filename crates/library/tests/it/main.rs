@@ -45,12 +45,17 @@ fn build(roots: &[PathBuf]) -> Snapshot {
 /// `font` with one byte of its `glyf` table changed and that table's checksum updated, as a font
 /// editor saves it.
 fn edited(font: &[u8]) -> Vec<u8> {
+    with_table_changed(font, b"glyf", |glyf| glyf[glyf.len() / 2] ^= 0x01)
+}
+
+/// `font` with its `tag` table changed in place by `change`, and that table's checksum updated.
+fn with_table_changed(font: &[u8], tag: &[u8; 4], change: impl Fn(&mut [u8])) -> Vec<u8> {
     let mut font = font.to_vec();
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"glyf").unwrap();
+    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == tag).unwrap();
     let (offset, len) = (be32(&font, record + 8) as usize, be32(&font, record + 12) as usize);
-    font[offset + len / 2] ^= 0x01;
+    change(&mut font[offset..offset + len]);
     let mut data = font[offset..offset + len].to_vec();
     data.resize(len.next_multiple_of(4), 0);
     let sum = data.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(be32(w, 0)));

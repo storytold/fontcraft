@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use craft::i18n::Folder;
 use craft_font_library::{
-    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, MarksStore, Origin, QueryEngine, Snapshot, View, read_file, scan,
+    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, LibraryService, MarksStore, Options, Origin, QueryEngine, Replaced, Snapshot, View,
+    Wake, WatchMode, cache, read_file, scan,
 };
 use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
 use crate::service::{has_hack, start, wait_for};
-use crate::{TempDir, edited, hack_id};
+use crate::{TempDir, edited, hack_id, with_table_changed};
 
 const TODAY: u32 = 20_000;
 
@@ -150,4 +151,76 @@ fn the_library_service_reads_installed_fonts_beside_its_folders() {
     let (library, wakes) = start(vec![tmp.0.join("library")], Some(&cache));
     let first = wait_for(&library, &wakes, |s| !s.families.is_empty());
     assert!(has_ubuntu(&first), "a start shows the cached installed fonts before the app lists them");
+}
+
+/// `font` with the "Hack" of its names changed to ".ack": a private system family.
+fn private(font: &[u8]) -> Vec<u8> {
+    with_table_changed(font, b"name", |names| {
+        for hack in [&b"Hack"[..], b"\0H\0a\0c\0k"] {
+            let first = hack.len() / 4 - 1;
+            while let Some(at) = names.windows(hack.len()).position(|w| w == hack) {
+                names[at + first] = b'.';
+            }
+        }
+    })
+}
+
+/// Marks stay on a face while the library still lists it. An installed copy keeps it listed,
+/// unless its family is a private one.
+#[test]
+fn a_face_left_only_in_a_private_installed_font_counts_as_replaced() {
+    for is_private in [false, true] {
+        let font = if is_private { private(HACK_REGULAR) } else { HACK_REGULAR.to_vec() };
+        let tmp = TempDir::new();
+        let own = tmp.write("library/font.ttf", &font);
+        let installed = tmp.write("system/font.ttf", &font);
+        let (library, wakes) = start(vec![tmp.0.join("library")], None);
+        library.set_installed(vec![(installed, Origin::System)]);
+        let old = wait_for(&library, &wakes, |s| s.files.len() == 2).faces[0].id;
+
+        std::fs::write(&own, edited(&font)).unwrap();
+        library.rescan();
+        let is_new = |s: &Snapshot| s.faces.iter().find(|f| f.id != old).map(|f| f.id);
+        let after = wait_for(&library, &wakes, |s| is_new(s).is_some() && !library.rescanning());
+        assert_eq!(after.face(old).is_none(), is_private, "private {is_private}: gone from the library");
+        let replaced = Replaced { old, new: is_new(&after).unwrap() };
+        assert_eq!(library.pending_replaced().contains(&replaced), is_private, "private {is_private}: replaced");
+    }
+}
+
+/// A copy of a face can be installed while the library is closed: its file is read only once the
+/// installed fonts are listed, after the library's folders.
+#[test]
+fn a_face_is_not_replaced_before_the_installed_fonts_are_read() {
+    for copy_installed in [true, false] {
+        let tmp = TempDir::new();
+        let own = tmp.write("library/font.ttf", HACK_REGULAR);
+        let cache = tmp.0.join("cache").join(cache::FILE_NAME);
+        let old = {
+            let (library, wakes) = start(vec![tmp.0.join("library")], Some(&cache));
+            hack_id(&wait_for(&library, &wakes, has_hack))
+        };
+        std::fs::write(&own, edited(HACK_REGULAR)).unwrap();
+        let installed = if copy_installed { vec![(tmp.write("system/font.ttf", HACK_REGULAR), Origin::System)] } else { Vec::new() };
+
+        let (send, wakes) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = send.send(());
+        });
+        let options = Options { cache: Some(cache), watch: WatchMode::Poll, awaits_installed: true, ..Options::default() };
+        let library = LibraryService::start(vec![tmp.0.join("library")], options, wake);
+        // A rescan ends after what was sent before it: the start's scan, then the list.
+        let rescanned = || {
+            library.rescan();
+            wait_for(&library, &wakes, |_| !library.rescanning())
+        };
+        rescanned();
+        assert!(library.pending_replaced().is_empty(), "copy installed {copy_installed}: nothing replaced before the list");
+
+        library.set_installed(installed);
+        let after = rescanned();
+        assert_eq!(after.face(old).is_some(), copy_installed, "copy installed {copy_installed}: still listed");
+        let expected = if copy_installed { vec![] } else { vec![Replaced { old, new: hack_id(&after) }] };
+        assert_eq!(library.pending_replaced(), expected, "copy installed {copy_installed}");
+    }
 }

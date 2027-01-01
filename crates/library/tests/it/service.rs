@@ -172,6 +172,55 @@ fn a_face_copied_over_an_emptied_file_replaces_the_old_one() {
     assert!(library.pending_replaced().contains(&Replaced { old, new }));
 }
 
+/// A copy of the font can be in a file that a long scan reads later, also when the app is closed
+/// halfway through the scan.
+#[test]
+fn a_face_counts_as_replaced_only_once_every_file_is_read() {
+    for (copy_stays, closed_halfway) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("copy stays {copy_stays}, closed halfway {closed_halfway}");
+        let tmp = TempDir::new();
+        let changed = tmp.write("fonts/a.ttf", HACK_REGULAR);
+        let copy = tmp.write("fonts/b.ttf", HACK_REGULAR);
+        let cache = tmp.0.join("cache").join(cache::FILE_NAME);
+        // Each batch of files read is published at once, as in a scan that takes long, and the
+        // worker waits `pause` after each.
+        let start = |pause: Duration| {
+            let (send, wakes) = mpsc::channel();
+            let wake: Wake = Arc::new(move || {
+                let _ = send.send(());
+                std::thread::sleep(pause);
+            });
+            let options = Options { cache: Some(cache.clone()), watch: WatchMode::Poll, publish_every: Duration::ZERO, ..Options::default() };
+            (LibraryService::start(vec![tmp.0.join("fonts")], options, wake), wakes)
+        };
+        let old = {
+            let (library, wakes) = start(Duration::ZERO);
+            hack_id(&wait_for(&library, &wakes, |s| s.files.len() == 2))
+        };
+
+        // While the library is closed, one file gets another version and the other moves or goes.
+        std::fs::write(&changed, edited(HACK_REGULAR)).unwrap();
+        if copy_stays { std::fs::rename(&copy, tmp.0.join("fonts/c.ttf")) } else { std::fs::remove_file(&copy) }.unwrap();
+        // Read after the changed file and before the moved copy, in many batches.
+        let between: Vec<PathBuf> = (0..1000).map(|i| tmp.write(&format!("fonts/between-{i:03}.ttf"), b"not a font")).collect();
+        if closed_halfway {
+            let (library, wakes) = start(Duration::from_secs(1));
+            wait_for(&library, &wakes, |s| s.faces.iter().any(|f| f.id != old));
+            drop(library);
+            let read = cache::read(&cache).expect("shutdown writes the cache").files;
+            assert!(!read.iter().any(|f| Some(&f.key.path) == between.last()), "{case}: the scan was cut short");
+        }
+        let (library, wakes) = start(Duration::ZERO);
+        library.rescan();
+        wait_for(&library, &wakes, |_| !library.rescanning());
+
+        let after = library.snapshot();
+        assert_eq!(after.face(old).is_some(), copy_stays, "{case}");
+        let expected = if copy_stays { vec![] } else { vec![Replaced { old, new: hack_id(&after) }] };
+        assert_eq!(library.pending_replaced(), expected, "{case}");
+    }
+}
+
 #[test]
 fn a_rescan_runs_until_a_deleted_font_has_left_the_library() {
     let tmp = TempDir::new();

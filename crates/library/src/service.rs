@@ -40,10 +40,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MAX_HINT_DELAY: Duration = Duration::from_secs(2);
 /// How long a file just read is looked at again on each poll: a copy may still be writing it.
 const SETTLING: Duration = Duration::from_secs(5);
-/// How often a long scan publishes what it has read so far.
-const PARTIAL_PUBLISH: Duration = Duration::from_secs(1);
-/// How often it does while it reads only installed fonts: each publish rebuilds the views over
-/// every family, and the installed fonts only fill in faces already listed.
+/// How often a long scan publishes while only installed fonts are left to analyze: each publish
+/// rebuilds the views over every family, and the installed fonts only fill in faces already listed.
 const PARTIAL_PUBLISH_INSTALLED: Duration = Duration::from_secs(5);
 /// How many times as long as the last publish took passes at least before the next one of a long
 /// scan: publishing takes longer the more fonts there are, and so does what the app does with each.
@@ -82,6 +80,11 @@ pub struct Options {
     pub debounce: Duration,
     /// How long after the last change the cache is written: 5 s. It is also written on shutdown.
     pub save_after: Duration,
+    /// How often a long scan publishes what it has read and analyzed so far: 1 s, or less often
+    /// when a publish takes long. Zero publishes after every batch of files read. While only
+    /// installed fonts are left to analyze, it publishes every 5 s instead (or less often when a
+    /// publish takes long), whatever this says.
+    pub publish_every: Duration,
     /// Categories and main scripts known from elsewhere, applied to every snapshot
     /// ([`Snapshot::apply_hints`]); [`LibraryService::set_class_hints`] replaces them.
     pub hints: Arc<ClassHints>,
@@ -94,6 +97,11 @@ pub struct Options {
     /// How faces are put into families, in every snapshot ([`Snapshot::build_with`]):
     /// [`Grouping::Families`]. [`LibraryService::set_grouping`] changes it.
     pub grouping: Grouping,
+    /// The app lists the installed files after the start ([`LibraryService::set_installed`]): off.
+    /// One of them may hold a face that looks gone from the folders, so replacements are held back
+    /// until the first list is read. A library never sent one notes none; its cache keeps the old
+    /// faces' places for a later start.
+    pub awaits_installed: bool,
 }
 
 impl Default for Options {
@@ -104,10 +112,12 @@ impl Default for Options {
             poll_every: Duration::from_secs(30),
             debounce: Duration::from_millis(300),
             save_after: Duration::from_secs(5),
+            publish_every: Duration::from_secs(1),
             hints: Arc::default(),
             show_hidden: false,
             copies: Arc::default(),
             grouping: Grouping::Families,
+            awaits_installed: false,
         }
     }
 }
@@ -346,6 +356,9 @@ struct Worker {
     /// `files` or `roots` changed since the last publish.
     changed: bool,
     published: bool,
+    /// Files may still be unread: from the start until they are looked at with no installed list
+    /// awaited ([`Options::awaits_installed`]), and while a scan reads, until it is through.
+    reading: bool,
     /// The cache is behind `files` and `first_seen`.
     dirty: bool,
     save_at: Option<Instant>,
@@ -383,6 +396,7 @@ impl Worker {
             publish_took: Duration::ZERO,
             changed: false,
             published: false,
+            reading: true,
             dirty: false,
             save_at: None,
             hinted: HashSet::new(),
@@ -499,7 +513,7 @@ impl Worker {
                 self.cache_behind();
             }
         }
-        let every = if self.to_analyze.is_empty() { PARTIAL_PUBLISH_INSTALLED } else { PARTIAL_PUBLISH };
+        let every = if self.to_analyze.is_empty() { PARTIAL_PUBLISH_INSTALLED } else { self.options.publish_every };
         if !self.analyzing() || self.published_at.elapsed() >= self.publish_pause(every) {
             self.publish();
         }
@@ -602,6 +616,8 @@ impl Worker {
             self.cache_behind();
             self.drop_unkept();
         }
+        // The list is here: the look at its files ends the wait.
+        self.options.awaits_installed = false;
         // The same list still asks for a look: a file may have changed in place.
         let mut paths: Vec<PathBuf> = self.installed.keys().cloned().collect();
         paths.sort();
@@ -753,14 +769,28 @@ impl Worker {
                 }
             }
         }
-        self.read(&to_read);
-        self.publish();
-    }
-
-    fn read(&mut self, paths: &[PathBuf]) {
-        if paths.is_empty() {
+        if !self.read(&to_read) {
             return;
         }
+        // An installed file still to be listed may hold a face that looks gone.
+        let was_reading = std::mem::replace(&mut self.reading, self.options.awaits_installed);
+        // The last publish may show every file already, but not yet what they replaced.
+        if was_reading && !self.reading && self.published && !self.changed {
+            let shown = Arc::clone(&lock(&self.shared.snapshot));
+            if self.note_replaced(&shown) {
+                (self.wake)();
+            }
+        } else {
+            self.publish();
+        }
+    }
+
+    /// Reads `paths`; returns whether it got through them all before the service stopped.
+    fn read(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        self.reading = true;
         let total = paths.len();
         self.set_progress(Some(Progress { done: 0, total }));
         let (mut reported, mut published) = (Instant::now(), Instant::now());
@@ -779,7 +809,7 @@ impl Worker {
                     &stop,
                     |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) },
                 );
-            let Some(read) = read else { return };
+            let Some(read) = read else { return false };
             for (path, read) in some.iter().zip(read) {
                 match read {
                     FileRead::Kept => {
@@ -803,7 +833,7 @@ impl Worker {
                 self.cache_behind();
             }
             done += some.len();
-            if published.elapsed() >= self.publish_pause(PARTIAL_PUBLISH) {
+            if published.elapsed() >= self.publish_pause(self.options.publish_every) {
                 self.publish();
                 published = Instant::now();
             }
@@ -813,12 +843,13 @@ impl Worker {
             }
         }
         self.set_progress(None);
+        true
     }
 
     /// How long a long scan waits after a publish before the next: `least`, or longer when a
-    /// publish takes long itself.
+    /// publish takes long itself; no wait when `least` is zero.
     fn publish_pause(&self, least: Duration) -> Duration {
-        least.max(self.publish_took * PARTIAL_PUBLISH_SHARE)
+        if least.is_zero() { least } else { least.max(self.publish_took * PARTIAL_PUBLISH_SHARE) }
     }
 
     /// Publishes a new snapshot when something changed, or when none was published yet.
@@ -856,17 +887,7 @@ impl Worker {
         for (face, day) in snapshot.faces.iter_mut().zip(days) {
             face.added_day = day;
         }
-        let replaced = self.note_placed(&snapshot);
-        if !replaced.is_empty() {
-            let mut pending = lock(&self.shared.replaced);
-            for r in replaced {
-                if !pending.contains(&r) {
-                    pending.push(r);
-                }
-            }
-            drop(pending);
-            self.cache_behind();
-        }
+        self.note_replaced(&snapshot);
         // The library alone is published again only when its own files or folders changed, so
         // changes to the installed fonts don't reach what reads it.
         let mut own = (0u32..).zip(&snapshot.files).filter(|(i, _)| snapshot.file_origin(*i).is_none()).map(|(_, f)| f);
@@ -907,8 +928,27 @@ impl Worker {
         }
     }
 
+    /// Adds the faces replaced since the last time to those the app has yet to hear of; returns
+    /// whether there were any.
+    fn note_replaced(&mut self, snapshot: &Snapshot) -> bool {
+        let replaced = self.note_placed(snapshot);
+        if replaced.is_empty() {
+            return false;
+        }
+        let mut pending = lock(&self.shared.replaced);
+        for r in replaced {
+            if !pending.contains(&r) {
+                pending.push(r);
+            }
+        }
+        drop(pending);
+        self.cache_behind();
+        true
+    }
+
     /// Records the face at each place in `snapshot`; returns those that took the place of another
-    /// face that is no longer in the library (while another copy holds it, marks stay on it).
+    /// face that is no longer in the library (while another copy holds it, marks stay on it). While
+    /// files are still unread, one may hold the old face: its place is looked at again afterwards.
     fn note_placed(&mut self, snapshot: &Snapshot) -> Vec<Replaced> {
         let mut replaced = Vec::new();
         let mut changed = false;
@@ -924,7 +964,7 @@ impl Worker {
             for face in &entry.faces {
                 let name = face.postscript_name.as_deref();
                 match slots.iter_mut().find(|(index, n, _)| *index == face.index && n.as_deref() == name) {
-                    Some((_, _, id)) if *id == face.id => {}
+                    Some((_, _, id)) if *id == face.id || self.reading => {}
                     Some((_, _, id)) => {
                         let old = std::mem::replace(id, face.id);
                         if snapshot.face(old).is_none() {

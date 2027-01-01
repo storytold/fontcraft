@@ -363,7 +363,8 @@ impl Library {
         let read = settings.lock().get().library.clone();
         let copies = Arc::new(settings.lock().get().copies.choices());
         let grouping = grouping_of(read.group_families);
-        let options = Options { cache, show_hidden: read.show_hidden, copies, grouping, ..Options::default() };
+        // `sync` lists the installed fonts once the catalog has scanned them.
+        let options = Options { cache, show_hidden: read.show_hidden, copies, grouping, awaits_installed: true, ..Options::default() };
         let service = LibraryService::start(roots, options, Arc::new(move || wake.request_repaint()));
         let snapshot = service.snapshot();
         let installed = setup.installed_fonts();
