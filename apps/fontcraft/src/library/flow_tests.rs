@@ -5913,26 +5913,69 @@ fn collection_colour(shared: &Shared, id: craft_font_library::MarkId) -> Option<
     shared.borrow().as_ref().expect("open").marks.data().collections.iter().find(|c| c.id == id).map(|c| c.colour)
 }
 
-/// The inks the activation dot named `name` is painted in.
-fn dot_inks(fx: &mut Fixture, name: &str) -> Vec<craft::egui::Color32> {
+/// What a part of an activation dot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotPart {
+    /// A disc with no ring around it, or half of one.
+    Solid,
+    Ring,
+    /// The disc inside a ring: the part of the dot that isn't on.
+    Faint,
+}
+
+/// The parts the activation dot named `name` is painted in, with their inks.
+fn dot_parts(fx: &mut Fixture, name: &str) -> Vec<(DotPart, craft::egui::Color32)> {
     let dot = fx.by_label(name).unwrap_or_else(|| panic!("the row has its dot: {:?}", seen(fx))).rect.expand(1.0);
-    fx.frame_clipped_shapes()
-        .into_iter()
-        .flat_map(|(_, shape)| match shape {
-            craft::egui::Shape::Rect(drawn) if dot.contains_rect(drawn.rect) && drawn.fill.a() > 0 => vec![drawn.fill],
-            craft::egui::Shape::Mesh(mesh) if dot.contains_rect(mesh.calc_bounds()) => mesh.vertices.iter().map(|v| v.color).collect(),
+    let mut parts: Vec<(DotPart, craft::egui::Color32)> = Vec::new();
+    let mut discs = Vec::new();
+    for (_, shape) in fx.frame_clipped_shapes() {
+        match shape {
+            craft::egui::Shape::Rect(drawn) if dot.contains_rect(drawn.rect) && drawn.fill.a() > 0 => parts.push((DotPart::Solid, drawn.fill)),
+            craft::egui::Shape::Mesh(mesh) if dot.contains_rect(mesh.calc_bounds()) => {
+                // The clear corners of a mesh only soften its edge.
+                parts.extend(mesh.vertices.iter().filter(|v| v.color.a() > 0).map(|v| (DotPart::Solid, v.color)));
+            }
             // A dot drawn as a disc, a ring or a half disc.
             craft::egui::Shape::Circle(circle) if dot.contains(circle.center) => {
                 if circle.fill.a() > 0 {
-                    vec![circle.fill]
+                    discs.push(circle.fill);
                 } else {
-                    vec![circle.stroke.color]
+                    parts.push((DotPart::Ring, circle.stroke.color));
                 }
             }
-            craft::egui::Shape::Path(path) if path.fill.a() > 0 && path.points.iter().all(|p| dot.contains(*p)) => vec![path.fill],
-            _ => Vec::new(),
-        })
-        .collect()
+            craft::egui::Shape::Path(path) if path.fill.a() > 0 && path.points.iter().all(|p| dot.contains(*p)) => {
+                parts.push((DotPart::Solid, path.fill));
+            }
+            _ => {}
+        }
+    }
+    let ringed = parts.iter().any(|(part, _)| *part == DotPart::Ring);
+    parts.extend(discs.into_iter().map(|ink| (if ringed { DotPart::Faint } else { DotPart::Solid }, ink)));
+    parts
+}
+
+/// The inks the activation dot named `name` is painted in.
+fn dot_inks(fx: &mut Fixture, name: &str) -> Vec<craft::egui::Color32> {
+    dot_parts(fx, name).into_iter().map(|(_, ink)| ink).collect()
+}
+
+/// The inks of the dot named `name` that must read on its row: all but the faint fill, which tells nothing alone.
+fn dot_marks(fx: &mut Fixture, name: &str) -> Vec<craft::egui::Color32> {
+    dot_parts(fx, name).into_iter().filter(|(part, _)| *part != DotPart::Faint).map(|(_, ink)| ink).collect()
+}
+
+/// The faint fill of the dot named `name` as it shows on a row filled with `ground`; `None` for a dot without one.
+fn faint_shown(fx: &mut Fixture, name: &str, ground: craft::theme::Rgba) -> Option<craft::theme::Rgba> {
+    let (_, faint) = dot_parts(fx, name).into_iter().find(|(part, _)| *part == DotPart::Faint)?;
+    Some(craft::theme::over(craft::theme::Rgba::from(faint), ground))
+}
+
+/// The least contrast between the faint fill of the dot named `name` on a row filled with `ground` and the rest of the
+/// dot; `None` for a dot without one.
+fn faint_contrast(fx: &mut Fixture, name: &str, ground: craft::theme::Rgba) -> Option<f64> {
+    let faint = faint_shown(fx, name, ground)?;
+    let solid = |ink: craft::egui::Color32| craft::theme::Rgba([ink.r(), ink.g(), ink.b(), 255]);
+    Some(dot_marks(fx, name).into_iter().map(|ink| craft::theme::contrast_ratio(solid(ink), faint)).fold(f64::INFINITY, f64::min))
 }
 
 #[test]
@@ -6047,6 +6090,172 @@ fn a_collection_of_installed_fonts_has_a_filled_dot_in_a_dark_tone_that_says_the
     let (filled, ring) = (dot_inks(&mut fx, "Activate Installed"), dot_inks(&mut fx, "Activate Empty"));
     assert!(!filled.is_empty() && !ring.is_empty(), "both dots are painted");
     assert_ne!(filled, ring, "the installed dot is drawn unlike the empty collection's ring of the same colour");
+}
+
+/// A library with a row in each state an activation dot has, the collections "All", "Some", "None", "Empty" and
+/// "System" in one colour and the tag "Label" in another, and a smart filter "Mono".
+fn library_with_every_dot(fonts: &TempFolder, ledger: &TempFolder, system: &TempFolder) -> (Fixture, Shared) {
+    let (mut fx, shared, icons) = open_over_installed(fonts, ledger, system, &Arc::new(Fake::default()));
+    activate_hack(&mut fx, &shared);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let faces = |name: &str| view::faces_of(&library.snapshot, &[family(library, name)]);
+        let (hack, ubuntu, installed) = (faces("Hack"), faces("Ubuntu"), view::faces_of(&library.snapshot, &[icons]));
+        let both = [hack.clone(), ubuntu.clone()].concat();
+        for (name, faces) in [("All", hack), ("Some", both), ("None", ubuntu.clone()), ("Empty", Vec::new()), ("System", installed)] {
+            let id = library.marks.create_collection(name, 0).expect("the collection is made");
+            library.marks.add_to_collection(id, &faces).expect("it takes the fonts");
+        }
+        let id = library.marks.create_tag("Label", 1).expect("the tag is made");
+        library.marks.add_to_tag(id, &ubuntu).expect("the font is tagged");
+        library.marks.create_filter("Mono", true, Vec::new()).expect("the smart filter is made");
+    }
+    fx.room(vec2(1120.0, 1000.0)).settle();
+    fx.settle();
+    (fx, shared)
+}
+
+#[test]
+fn a_dot_that_is_off_half_on_on_empty_or_of_installed_fonts_is_drawn_unlike_the_others() {
+    let (fonts, ledger, system) = (temp_folder("every-dot"), temp_folder("every-dot-ledger"), temp_folder("every-dot-system"));
+    let (mut fx, _shared) = library_with_every_dot(&fonts, &ledger, &system);
+    let drawn = ["All", "Some", "None", "Empty", "System"].map(|name| (name, dot_parts(&mut fx, &format!("Activate {name}"))));
+    for (at, (name, parts)) in drawn.iter().enumerate() {
+        assert!(!parts.is_empty(), "{name} has its dot: {:?}", seen(&fx));
+        for (other, unlike) in &drawn[at + 1..] {
+            assert_ne!(parts, unlike, "{name} and {other} are told apart");
+        }
+    }
+    let kinds = |name: &str| drawn.iter().find(|(of, _)| *of == name).expect("listed").1.iter().map(|(part, _)| *part).collect::<Vec<_>>();
+    assert!(kinds("None").contains(&DotPart::Faint), "a dot that is off is filled faintly");
+    assert_eq!(kinds("Empty"), [DotPart::Ring], "the dot of a collection without fonts is a bare ring");
+}
+
+/// A collection of a font that activation can't handle is not an empty one, though its dot does nothing.
+#[test]
+fn a_collection_of_a_font_that_cannot_be_activated_is_not_drawn_as_an_empty_one() {
+    let (fonts, ledger) = (temp_folder("odd-dot"), temp_folder("odd-dot-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    fake.fail(fonts.0.join("Hack-Regular.ttf"), OsError::Unsupported("not here".to_owned()));
+    let odd = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        let faces = view::faces_of(&library.snapshot, std::slice::from_ref(&hack));
+        for (name, faces) in [("Odd", faces.clone()), ("Empty", Vec::new())] {
+            let id = library.marks.create_collection(name, 0).expect("the collection is made");
+            library.marks.add_to_collection(id, &faces).expect("it takes the fonts");
+        }
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+        faces[0]
+    };
+    let refused = |library: &Library| matches!(library.activation.state().face(odd), craft_font_activation::FaceState::Unsupported(_));
+    settle_library_until(&mut fx, &shared, refused);
+    assert!(refused(shared.borrow().as_ref().expect("open")), "the system can't activate the font");
+    fx.room(vec2(1120.0, 1000.0)).settle();
+    fx.settle();
+    let mut faint = |name: &str| dot_parts(&mut fx, &format!("Activate {name}")).iter().any(|(part, _)| *part == DotPart::Faint);
+    assert!(faint("Odd"), "the collection has a font");
+    assert!(!faint("Empty"), "the other has none");
+}
+
+#[test]
+fn a_dot_s_faint_fill_takes_on_the_fill_its_row_has_under_the_pointer() {
+    use craft::theme::over;
+    let (fonts, ledger, system) = (temp_folder("faint-hover"), temp_folder("faint-hover-ledger"), temp_folder("faint-hover-system"));
+    let (mut fx, _shared) = library_with_every_dot(&fonts, &ledger, &system);
+    for name in ["Some", "None"] {
+        let row = sidebar_row(&fx, name).unwrap_or_else(|| panic!("{name} has its row: {:?}", seen(&fx))).0.rect;
+        let mut shown = |to: craft::egui::Pos2, hovered: bool| {
+            fx.frame(vec![pointer::moved(to)]);
+            fx.settle();
+            let ground = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| {
+                let colors = &cx.tokens.color;
+                if hovered { over(colors.state.hover, colors.surface.chrome) } else { colors.surface.chrome }
+            });
+            faint_shown(&mut fx, &format!("Activate {name}"), ground).expect("the part that is off is filled faintly")
+        };
+        let (rest, hovered) = (shown(craft::egui::pos2(-10.0, -10.0), false), shown(row.center(), true));
+        assert_ne!(rest, hovered, "{name}: the fill is lit with its row");
+    }
+}
+
+/// The colours of the bars as tall as `name`'s row at the sidebar's start edge.
+fn stripes(fx: &mut Fixture, name: &str, rtl: bool) -> Vec<craft::egui::Color32> {
+    let dot = fx.by_label(&format!("Activate {name}")).or_else(|| sidebar_row(fx, name).map(|(row, _)| row));
+    let middle = dot.unwrap_or_else(|| panic!("{name} has its row: {:?}", seen(fx))).rect.center();
+    let places = fx.by_label("Places").expect("the sidebar").rect;
+    fx.frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            craft::egui::Shape::Rect(bar) if bar.fill.a() > 0 && bar.rect.width() * 2.0 < bar.rect.height() => Some((bar.rect, bar.fill)),
+            _ => None,
+        })
+        .filter(|(bar, _)| bar.y_range().contains(middle.y) && bar.height() < 60.0 && places.expand(1.0).contains_rect(*bar))
+        .filter(|(bar, _)| if rtl { bar.left() > middle.x } else { bar.right() < middle.x })
+        .map(|(_, fill)| fill)
+        .collect()
+}
+
+#[test]
+fn a_collection_s_and_a_tag_s_row_has_a_stripe_in_its_colour_at_its_start_whatever_its_dot_shows() {
+    let (fonts, ledger, system) = (temp_folder("stripes"), temp_folder("stripes-ledger"), temp_folder("stripes-system"));
+    let (mut fx, _shared) = library_with_every_dot(&fonts, &ledger, &system);
+    for direction in [craft::i18n::Direction::Ltr, craft::i18n::Direction::Rtl] {
+        fx.direction(direction).settle();
+        fx.settle();
+        let [ring, tag] = ["Activate None", "Activate Label"]
+            .map(|dot| dot_parts(&mut fx, dot).into_iter().find(|(part, _)| *part == DotPart::Ring).unwrap_or_else(|| panic!("{dot} has a ring")).1);
+        assert_ne!(ring, tag, "the tag has a colour of its own");
+        let rtl = direction == craft::i18n::Direction::Rtl;
+        for (name, striped) in [
+            ("All", true),
+            ("Some", true),
+            ("None", true),
+            ("Empty", true),
+            ("System", true),
+            ("Label", true),
+            ("Mono", false),
+            ("Favourites", false),
+            ("fontcraft-stripes", false),
+        ] {
+            let bars = stripes(&mut fx, name, rtl);
+            assert_eq!(bars.len(), usize::from(striped), "{name}, {direction:?}: {bars:?}");
+            // The five collections have one colour, full in each state.
+            if striped {
+                assert_eq!(bars[0], if name == "Label" { tag } else { ring }, "{name}'s stripe has its colour, {direction:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_s_sections_run_from_collections_and_tags_to_smart_filters_folders_and_online() {
+    let (fonts, ledger) = (temp_folder("section-order"), temp_folder("section-order-ledger"));
+    let (fx, _shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let tops = ["Collections", "Tags", "Smart Filters", "Folders", "Online"]
+        .map(|name| sidebar_row(&fx, name).unwrap_or_else(|| panic!("{name} shows: {:?}", seen(&fx))).0.rect.top());
+    assert!(tops.is_sorted(), "{tops:?}");
+}
+
+#[test]
+fn while_activation_is_refused_a_dot_that_is_off_keeps_its_faint_fill_and_an_empty_one_has_none() {
+    let (fonts, ledger) = (temp_folder("refused-dot"), temp_folder("refused-dot-ledger"));
+    std::fs::write(ledger.0.join(craft_font_activation::ledger::LEDGER), "not a ledger").expect("the ledger is written");
+    let (mut fx, shared, _, _) = library_with_posters(&fonts, &ledger, &[], 0);
+    shared.borrow_mut().as_mut().expect("open").marks.create_collection("Empty", 0).expect("the collection is made");
+    settle_library_until(&mut fx, &shared, |library| library.activation.state().refused.is_some());
+    fx.settle();
+    let ring = |parts: &[(DotPart, craft::egui::Color32)]| parts.iter().find(|(part, _)| *part == DotPart::Ring).map(|(_, ink)| *ink);
+    let (off, empty) = (dot_parts(&mut fx, "Activate Posters"), dot_parts(&mut fx, "Activate Empty"));
+    assert!(off.iter().any(|(part, _)| *part == DotPart::Faint), "Posters has a font that is off: {off:?}");
+    assert!(!empty.iter().any(|(part, _)| *part == DotPart::Faint), "Empty has none: {empty:?}");
+    assert_eq!(ring(&off), ring(&empty), "both are dimmed, as neither can be clicked");
+    // The stripe keeps the collection's colour, which the ring has in full where it can be clicked.
+    let full = stripes(&mut fx, "Posters", false);
+    assert!(full.len() == 1 && ring(&off) != full.first().copied(), "{off:?} is dimmed from {full:?}");
 }
 
 /// Whether `library` lists the file at `path` as it is on disk now.
@@ -9633,7 +9842,7 @@ fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_
 
 /// The least contrast of the inks of the dot named `name` against the fill of the sidebar row it is on.
 fn dot_contrast(fx: &mut Fixture, name: &str, selected: bool) -> f64 {
-    let inks = dot_inks(fx, name);
+    let inks = dot_marks(fx, name);
     assert!(!inks.is_empty(), "the dot is painted");
     let row = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| {
         let colors = &cx.tokens.color;
@@ -9720,6 +9929,12 @@ fn a_dot_in_a_colour_close_to_its_row_s_is_drawn_to_read_on_it_and_the_colour_st
     assert_eq!(prefs.lock().get().mark_colours.edited, swatches_from_first(&picked), "the swatches stay as picked");
 }
 
+/// Whether the dot of "Posters" is half on: it has both a full and a faint part.
+fn is_half_on(fx: &mut Fixture) -> bool {
+    let parts = dot_parts(fx, "Activate Posters");
+    [DotPart::Solid, DotPart::Faint].iter().all(|part| parts.iter().any(|(of, _)| of == part))
+}
+
 #[test]
 fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_theme() {
     use craft::theme::{Contrast, Mode, Rgba, ThemeId, contrast_ratio, non_text_contrast_min, over};
@@ -9727,13 +9942,28 @@ fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_
     let picked = ["#ffffff", "#000000", "#808080"];
     let (mut fx, shared, _, id) = library_with_posters(&fonts, &ledger, &picked, 0);
     let mut low = Vec::new();
-    for theme in ["craft.artcraft", "craft.breeze", "craft.soft", "craft.studio", "craft.adwaita", "craft.pro"] {
+    let themes = ["craft.artcraft", "craft.breeze", "craft.soft", "craft.studio", "craft.adwaita", "craft.pro"];
+    // First with its one font off, then half on.
+    for (half, theme) in [false, true].into_iter().flat_map(|half| themes.map(|theme| (half, theme))) {
+        if half && !is_half_on(&mut fx) {
+            activate_hack(&mut fx, &shared);
+            {
+                let mut held = shared.borrow_mut();
+                let library = held.as_mut().expect("open");
+                let ubuntu = view::faces_of(&library.snapshot, &[family(library, "Ubuntu")]);
+                library.marks.add_to_collection(id, &ubuntu).expect("a font that is off joins");
+            }
+            fx.settle();
+            assert!(is_half_on(&mut fx), "the dot is half on");
+        }
         fx.theme_id(ThemeId::parse(theme).expect("a theme id"));
         for (mode, contrast) in [Mode::Light, Mode::Dark].into_iter().flat_map(|mode| [(mode, Contrast::Standard), (mode, Contrast::High)]) {
             fx.theme(mode, contrast).settle();
-            for (at, hex) in picked.iter().enumerate() {
+            // While half on, the dot is checked in one colour on two of the row's fills, which takes less time.
+            for (at, hex) in picked.iter().enumerate().skip(if half { 2 } else { 0 }) {
                 shared.borrow_mut().as_mut().expect("open").marks.recolour_collection(id, at as u8).expect("recoloured");
-                for (selected, hovered) in [(false, false), (false, true), (true, false), (true, true)] {
+                let fills = [(false, true), (true, false), (false, false), (true, true)];
+                for (selected, hovered) in fills.into_iter().take(if half { 2 } else { 4 }) {
                     shared.borrow_mut().as_mut().expect("open").place = Place::Library(if selected { View::Collection(id) } else { View::All });
                     fx.settle();
                     let row = sidebar_row(&fx, "Posters").expect("the row").0.rect;
@@ -9749,8 +9979,15 @@ fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_
                             (true, true) => over(colors.state.selected_hover, colors.surface.chrome),
                         }
                     });
-                    let inks = dot_inks(&mut fx, "Activate Posters");
+                    let inks = dot_marks(&mut fx, "Activate Posters");
                     assert!(!inks.is_empty(), "the dot is painted");
+                    // A half-filled dot tells its state by its two halves, so they are clearly unlike.
+                    let halves = faint_contrast(&mut fx, "Activate Posters", ground).expect("the part that is off is filled faintly");
+                    if halves < non_text_contrast_min(contrast) * 2.0 / 3.0 - 0.05 {
+                        low.push(format!(
+                            "{theme} {mode:?} {contrast:?} {hex} half on {half} selected {selected} hovered {hovered}: faint fill {halves:.2}"
+                        ));
+                    }
                     let ratio = inks.iter().map(|ink| contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), ground)).fold(f64::INFINITY, f64::min);
                     if ratio < non_text_contrast_min(contrast) - 0.05 {
                         low.push(format!("{theme} {mode:?} {contrast:?} {hex} selected {selected} hovered {hovered}: {ratio:.2}"));
