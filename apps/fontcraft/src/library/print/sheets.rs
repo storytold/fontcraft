@@ -2262,6 +2262,13 @@ mod tests {
                         assert!(near(*start, MARGIN) && end < left, "{text:?} starts right of its size at the left margin");
                     }
                 }
+                let label_sizes = layout.pages.iter().flatten().filter_map(|item| match item {
+                    Item::Text { face, size, text, .. } if *face == layout.label && text.parse::<f32>().is_ok() => Some(*size),
+                    _ => None,
+                });
+                let label_sizes: Vec<f32> = label_sizes.collect();
+                // The small size itself, not `SIZE_LABEL`, so a larger one is noticed.
+                assert!(label_sizes.len() == sizes.len() && label_sizes.iter().all(|size| near(*size, 7.0)), "the labels are small: {label_sizes:?}");
                 let edge = |line: &(String, f32, f32)| if rtl { line.2 } else { line.1 };
                 assert!(lines.iter().all(|line| near(edge(line), edge(&lines[0]))), "the lines share an edge: {lines:?}");
             }
