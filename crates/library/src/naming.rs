@@ -215,11 +215,11 @@ impl<'a> Names<'a> {
     fn table(mut self, kept: usize) -> Option<Vec<u8>> {
         let tags_len = if self.tags.is_empty() { 0 } else { 2 + 4 * self.tags.len() };
         let most = (usize::from(u16::MAX) - 6 - tags_len) / 12;
-        let strings: usize = self.records.iter().map(|record| record.bytes.len()).sum();
+        let mut strings = Strings::default();
+        let in_order = self.records.iter().skip(kept).chain(self.records.iter().take(kept));
+        let all_fit = self.records.len() <= most && in_order.map(|record| strings.place(&record.bytes)).all(|placed| placed.is_some());
         // Names that all fit stay in their order, so a font's copy is the same as an earlier version made.
-        if (self.records.len() > most || strings > usize::from(u16::MAX))
-            && let Some(own) = self.records.get_mut(..kept)
-        {
+        if !all_fit && let Some(own) = self.records.get_mut(..kept) {
             own.sort_by_key(|record| !NEEDED.contains(&record.id));
         }
         self.records.rotate_left(kept);
@@ -562,6 +562,21 @@ mod tests {
             assert!(names.contains(&(FAMILY, "x".to_owned())), "{count} names");
             assert!(!check(&copy).is_damaged(), "{count} names");
         }
+    }
+
+    /// A text that many names share is in the table once, so these fit, though their lengths add up to more.
+    #[test]
+    fn names_that_fit_since_they_share_a_text_stay_in_their_order() {
+        let shared = "n".repeat(1000);
+        let mut own: Vec<(u16, &str)> = (300..340).map(|id| (id, shared.as_str())).collect();
+        own.push((POSTSCRIPT, "Own-Name"));
+        let copy = plain_copy(woff(&hack(Some(&own), &[])), Path::new("x.woff")).unwrap();
+        let (_, tables) = directory(&mut copy.as_slice(), 0).unwrap();
+        let table = tables.iter().find(|table| table.tag == *b"name").and_then(|table| bytes_of(&copy, table)).unwrap();
+        let name = Name::read(FontData::new(table)).unwrap();
+        let at = |id: u16| name.name_record().iter().find(|record| record.name_id().to_u16() == id).unwrap().string_offset().to_u32();
+        assert_eq!(names(&copy, 0).iter().filter(|(id, _)| *id >= 300).count(), 40);
+        assert!(at(300) < at(POSTSCRIPT), "the font's own names stay in their order");
     }
 
     #[test]
