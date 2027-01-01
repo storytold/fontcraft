@@ -1627,6 +1627,8 @@ impl Worker {
         let mut changed = Vec::new();
         // The files to make and check again whose own content stayed the same.
         let mut unnamed: HashSet<PathBuf> = HashSet::new();
+        // The faces refused since a file no intent of its own wants any more lacks their names.
+        let mut waited: Vec<FaceId> = Vec::new();
         let records = active.iter().map(|f| (*f, true)).chain(self.withdrawn.iter().map(|f| (f, false)));
         for (f, registered) in records {
             let needed = |x: &FaceId| wanted.contains(x) && (registered || !provided.contains(x));
@@ -1666,7 +1668,12 @@ impl Worker {
                 Fate::Keep => {}
                 Fate::Restamp(stamp) => restamp.push((path.clone(), stamp)),
                 Fate::Offline => withdrawn.push(f.clone()),
-                Fate::Unwanted | Fate::Gone => {}
+                Fate::Unwanted => {
+                    if let Some(entry) = listed.get(f.path.as_path()).filter(|entry| registered && lacks_made_name(f, entry)) {
+                        waited.extend(entry.faces.iter().map(|face| face.id));
+                    }
+                }
+                Fate::Gone => {}
                 Fate::Lost(new) => {
                     wanted_by.insert(path.clone(), f.faces.iter().copied().filter(|x| wanted.contains(x)).collect());
                     batch.register.push(new);
@@ -1705,6 +1712,10 @@ impl Worker {
             log::warn!("{e}");
         }
         self.write(batch, &wanted_by, &[]);
+        // They are activated below, as the file may have gone now.
+        for face in waited {
+            self.notes.remove(&face);
+        }
 
         let ledger = self.journal.ledger();
         // One the system didn't let go of stays as it is, with its record, which a later sync finds

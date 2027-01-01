@@ -2175,6 +2175,31 @@ fn a_plain_font_the_system_does_not_let_go_of_is_to_be_made_again_until_it_does(
     assert_eq!((os.registered().len(), registrations(&os)), (1, 2), "it is made again with the name");
 }
 
+/// The face the plain font was made for is turned off while the new one waits for it to be made again.
+#[test]
+fn a_face_waiting_for_its_plain_font_to_be_made_again_is_activated_though_the_first_face_was_turned_off() {
+    let setup = Setup::new("svc-woff-later-face-alone");
+    let before = sound(setup.font("Pair.woff", &woff(&without(HACK_REGULAR, b"name"))));
+    let (a, b) = (before.faces[0].id, FaceId(u128::MAX - 1));
+    let after = with_first(&before, b);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![before], &os);
+    run(&service, Request::Activate(vec![a]));
+    let plain = os.registered().iter().next().expect("the plain font is registered").file().to_path_buf();
+    os.fail(&plain, OsError::Failed("in use".into()));
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after.clone()]), setup.status(false)));
+    run(&service, Request::Activate(vec![b]));
+    run(&service, Request::Deactivate(vec![a]));
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after.clone()]), setup.status(false)));
+    assert!(matches!(service.state().face(b), FaceState::Failed(_)), "{:?}", service.state().face(b));
+
+    os.work_again(&plain);
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after]), setup.status(false)));
+    let state = service.state();
+    assert_eq!((state.face(a), state.face(b)), (&FaceState::Implied, &FaceState::Active));
+    assert_eq!((os.registered().len(), registrations(&os)), (1, 2), "it is made again with the name");
+}
+
 /// The system lets go of the plain font once the new face is asked for.
 #[test]
 fn asking_for_a_face_listed_later_makes_the_plain_font_again_when_the_system_lets_go_of_it() {
