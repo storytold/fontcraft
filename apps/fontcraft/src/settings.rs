@@ -382,8 +382,8 @@ struct DuplicatesPage {
     copies: Arc<Vec<Duplicate>>,
     versions: Arc<Vec<Duplicate>>,
     ticked: Ticks,
-    /// Undo can put the files of the last deletion back.
-    undoable: bool,
+    /// The move of the last deletion, while Undo can put a file of it back.
+    undo: Option<String>,
     /// While the confirmation is open: whether a ticked file has a version that no other file
     /// has, and how many such versions are active.
     lost: (bool, u64),
@@ -406,8 +406,8 @@ impl DuplicatesPage {
         let keep_one = library.keep_one(words);
         let (outcome, confirming) = (library.duplicates.outcome.clone(), library.duplicates.confirming);
         let lost = if confirming { library.lost_versions() } else { (false, 0) };
-        let undoable = outcome.as_ref().is_some_and(|outcome| outcome.deleted > 0) && library.can_undo_trash();
-        DuplicatesPage { copies, versions, ticked, undoable, lost, keep_one, outcome, confirming }
+        let undo = library.deletion_to_undo();
+        DuplicatesPage { copies, versions, ticked, undo, lost, keep_one, outcome, confirming }
     }
 
     /// How much is listed, in a line.
@@ -449,6 +449,8 @@ enum LibraryAsk {
     CloseConfirmation,
     /// Move these files to the trash.
     Delete(Vec<PathBuf>),
+    /// The Undo of the Duplicates page was pressed: it is for the move of this name.
+    UndoDeletion(String),
     Reveal(PathBuf),
 }
 
@@ -478,6 +480,7 @@ impl LibraryAsk {
 
             LibraryAsk::CloseConfirmation => library.duplicates.confirming = false,
             LibraryAsk::Delete(paths) => library.ask(Action::DeleteCopies(paths)),
+            LibraryAsk::UndoDeletion(name) => library.ask_to_undo(name),
             LibraryAsk::Reveal(path) => library.ask(Action::Reveal(path)),
         }
     }
@@ -1152,9 +1155,14 @@ impl Pages<'_> {
         };
         let asks = &mut self.asks;
         let intro = if cfg!(windows) { &words.duplicates_intro_windows } else { &words.duplicates_intro };
-        let undo = |ui: &mut Ui| {
-            if page.undoable {
-                Button::command(LibraryCommand::UndoTrash).label(words.trash_undo.clone()).variant(Variant::SECONDARY).show(ui);
+        let undo = |ui: &mut Ui, asks: &mut Vec<LibraryAsk>| {
+            if let Some(name) = &page.undo {
+                let button = Button::command(LibraryCommand::UndoTrash).label(words.trash_undo.clone()).variant(Variant::SECONDARY);
+                // The command takes back the latest move; here it is to take back this deletion's. A command
+                // button's press shows in its clicks.
+                if button.show(ui).clicks > 0 {
+                    asks.push(LibraryAsk::UndoDeletion(name.clone()));
+                }
             }
         };
         let list: Vec<(Group, &Duplicate)> = [(Group::Copies, &page.copies), (Group::Versions, &page.versions)]
@@ -1171,7 +1179,7 @@ impl Pages<'_> {
                         let (tone, line) = outcome_line(outcome, words, format);
                         Notice::new(tone, Label::from(line)).layout(NoticeLayout::Inline).show(ui);
                     }
-                    undo(ui);
+                    undo(ui, asks);
                     left(ui, outcome, words);
                 }
             });
@@ -1193,7 +1201,7 @@ impl Pages<'_> {
             Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
                 let delete = words.duplicates_delete.text(ticked, &format.integer(ticked));
                 Button::command(LibraryCommand::DeleteDuplicateCopies).label(delete).variant(Variant::DANGER).show(ui);
-                undo(ui);
+                undo(ui, asks);
                 // Cut where it doesn't fit, it shows whole in its tooltip.
                 let line = Text::new(Label::from(line.clone())).elide(Elide::End);
                 match tone {

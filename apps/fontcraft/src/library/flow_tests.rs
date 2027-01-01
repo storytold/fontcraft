@@ -3773,13 +3773,21 @@ fn clean_font_caches_moves_the_ticked_caches_to_the_trash_and_leaves_an_open_app
     assert!(on_screen(&fx, "Each app builds its font list again the next time it starts."));
 }
 
-/// A trash that is a folder: files move into it under their own names.
+/// A trash that is a folder: files move into it under their own names, with a number after one
+/// that is taken.
 struct FolderTrash(PathBuf);
 
 impl super::trash::Trasher for FolderTrash {
     fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<super::trash::Trashed>, String>> {
         let one = |from: &PathBuf| {
-            let at = self.0.join(from.file_name().expect("a file name"));
+            let name = std::path::Path::new(from.file_name().expect("a file name"));
+            let numbered = |n: u32| {
+                let stem = name.file_stem().expect("a file name").to_string_lossy();
+                let ending = name.extension().map(|ending| format!(".{}", ending.to_string_lossy())).unwrap_or_default();
+                self.0.join(format!("{stem} {n}{ending}"))
+            };
+            let mut taken = std::iter::once(self.0.join(name)).chain((2..).map(numbered));
+            let at = taken.find(|at| !at.exists()).expect("a name is free");
             std::fs::rename(from, &at).map_err(|e| e.to_string())?;
             Ok(Some(super::trash::Trashed { from: from.clone(), at, info: None }))
         };
@@ -6125,6 +6133,144 @@ fn the_duplicates_page_lists_versions_of_a_style_apart_from_copies_and_undo_brin
     settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
     assert!(!later.exists() && old.is_file() != copy.is_file(), "one file stays");
     assert_eq!(shared.borrow().as_ref().expect("open").duplicates.outcome.as_ref().map(|outcome| outcome.deleted), Some(2));
+
+    // Two of the three files have one name, and each comes back with what it held.
+    fx.settle();
+    let undo = fx.by_label("Undo").unwrap_or_else(|| panic!("the page offers to undo: {:?}", seen(&fx)));
+    fx.click(&undo).settle();
+    run_fired(&mut fx, &shared);
+    settle_library_until(&mut fx, &shared, |library| [&old, &copy, &later].iter().all(|path| read_as_on_disk(library, path)));
+    let read = |path: &PathBuf| std::fs::read(path).expect("the file is back");
+    assert!(read(&old) == HACK_REGULAR && read(&copy) == HACK_REGULAR && read(&later) == hack_version("4.000"));
+}
+
+#[test]
+fn an_upright_and_an_italic_that_share_a_style_name_are_not_versions_of_one_style() {
+    let (fonts, ledger, bin) = (temp_folder("dup-italic"), temp_folder("dup-italic-ledger"), temp_folder("dup-italic-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    // The slant is in `OS/2`'s `fsSelection` alone: bit 0 says italic, bit 6 says regular.
+    let italic = with_table(HACK_REGULAR, b"OS/2", |table| table[63] = (table[63] | 1) & !0x40);
+    let path = fonts.0.join("Italic").join("Hack-Regular.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&path), &italic);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        let snapshot = &library.snapshot;
+        let styles: Vec<&str> = snapshot.faces_of(snapshot.family(&hack).expect("listed")).iter().map(|face| &*face.style).collect();
+        assert!(styles.len() == 2 && styles[0] == styles[1], "two faces of one style name: {styles:?}");
+        let [_, versions] = library.duplicate_lists();
+        assert!(versions.is_empty(), "the italic is not a version of the upright: {versions:?}");
+    }
+    tick_and_delete(&shared, std::slice::from_ref(&path));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says why");
+    assert!(outcome.refused.is_some_and(|why| why.contains("last copy")), "the only italic stays");
+    assert!(path.is_file());
+}
+
+#[test]
+fn an_installed_font_of_another_version_does_not_let_every_library_file_of_a_style_go() {
+    let (fonts, ledger, system) = (temp_folder("dup-installed"), temp_folder("dup-installed-ledger"), temp_folder("dup-installed-system"));
+    let installed = system.0.join("Hack-Regular.ttf");
+    std::fs::write(&installed, hack_version("4.000")).expect("an installed font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![installed.clone()]);
+    let bin = ledger.0.join("bin");
+    std::fs::create_dir_all(&bin).expect("the folder is made");
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin)));
+    let copies = [fonts.0.join("Hack-Regular.ttf"), fonts.0.join("New").join("Hack-Regular.ttf")];
+    add_fonts(&mut fx, &shared, &copies[1..], HACK_REGULAR);
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &installed));
+    tick_and_delete(&shared, &copies);
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says why");
+    assert!(outcome.refused.is_some_and(|why| why.contains("last copy")), "a file in the folders has to stay");
+    assert!(copies.iter().all(|path| path.is_file()));
+}
+
+#[test]
+fn a_ticked_copy_stays_ticked_when_the_copy_that_stays_goes_while_the_move_waits() {
+    let (fonts, ledger, bin) = (temp_folder("dup-waits"), temp_folder("dup-waits-ledger"), temp_folder("dup-waits-bin"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    let trash = Arc::new(HeldTrash { bin: FolderTrash(bin.0.clone()), held: true.into() });
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(trash.clone());
+        let ubuntu = family(library, "Ubuntu");
+        library.ask(Action::AskTrash(vec![ubuntu]));
+    }
+    fx.settle();
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    // The deletion's move waits behind Ubuntu's, which is held.
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.ticked.is_empty());
+    std::fs::remove_file(&old).expect("another program deletes the copy that stays");
+    trash.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    assert!(new.is_file(), "the last copy stays");
+    let held = shared.borrow();
+    let duplicates = &held.as_ref().expect("open").duplicates;
+    let outcome = duplicates.outcome.clone().expect("the page says how it went");
+    assert!(outcome.failed.iter().any(|(path, why)| *path == new && why.contains("last copy")), "{outcome:?}");
+    assert!(duplicates.ticked.contains(&new), "it is ticked for another try");
+}
+
+#[test]
+fn the_duplicates_page_undoes_its_own_deletion_after_a_later_move_to_the_trash() {
+    let (fonts, ledger) = (temp_folder("dup-own-undo"), temp_folder("dup-own-undo-ledger"));
+    let (mut fx, shared, _, new) = library_with_two_copies(&fonts, &ledger);
+    // The Settings window is closed on the Duplicates page, and stays so while both moves end.
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let close = fx.by_label("OK").unwrap_or_else(|| panic!("the window can be closed: {:?}", seen(&fx)));
+    fx.click(&close).settle();
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let ubuntu = family(library, "Ubuntu");
+        library.ask(Action::AskTrash(vec![ubuntu]));
+    }
+    fx.settle();
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    settle_library_until(&mut fx, &shared, |library| !library.snapshot.families.iter().any(|family| &*family.name == "Ubuntu"));
+    // The later move's notice has an Undo of its own.
+    let dismiss = fx.by_label("Dismiss").unwrap_or_else(|| panic!("the notice can be closed: {:?}", seen(&fx)));
+    fx.click(&dismiss).settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Settings, FireSource::Key);
+    fx.settle();
+    fx.settle();
+    let undo = fx.by_label("Undo").unwrap_or_else(|| panic!("the page offers to undo: {:?}", seen(&fx)));
+    fx.click(&undo).settle();
+    run_fired(&mut fx, &shared);
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &new));
+    assert!(new.is_file(), "the deleted copy is back");
+    let held = shared.borrow();
+    let library = held.as_ref().expect("open");
+    assert!(!library.snapshot.families.iter().any(|family| &*family.name == "Ubuntu"), "the later move stays done");
+}
+
+#[test]
+fn ticking_all_but_one_exact_copy_leaves_a_collection_with_the_only_file_of_a_version() {
+    let (fonts, ledger) = (temp_folder("dup-collection-version"), temp_folder("dup-collection-version-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // A newer file with a copy of Ubuntu and another version of Hack.
+    let both = fonts.0.join("Both.ttc");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&both), &collection_file(&[UBUNTU_LIGHT, &hack_version("4.000")]));
+    let day_after = std::time::SystemTime::now() + Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&both).and_then(|file| file.set_modified(day_after)).expect("the file is dated");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &both));
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    let list = library.duplicates();
+    assert!(duplicates::all_but(&list, duplicates::Keep::Oldest).contains(&both), "the collection is the newer copy: {list:?}");
+    library.tick_all_but(duplicates::Group::Copies, duplicates::Keep::Oldest);
+    assert!(library.duplicates.ticked.is_empty(), "the version is in no other file: {:?}", *library.duplicates.ticked);
 }
 
 #[test]

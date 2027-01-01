@@ -1193,8 +1193,8 @@ craft::ui::words! {
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";
         duplicates_confirm_from: count "fontLibrary.duplicatesConfirmFrom" = "From your folders: {n} file" | "From your folders: {n} files";
-        duplicates_confirm_warning: "fontLibrary.duplicatesConfirmWarning" = "These files go to the Trash. Undo can bring them back.";
-        duplicates_confirm_warning_windows: "fontLibrary.duplicatesConfirmWarningWindows" = "These files go to the Recycle Bin. Undo can bring them back.";
+        duplicates_confirm_warning: "fontLibrary.duplicatesConfirmWarning" = "These files go to the Trash. Undo can bring them back while this app can reach them there.";
+        duplicates_confirm_warning_windows: "fontLibrary.duplicatesConfirmWarningWindows" = "These files go to the Recycle Bin. Undo can bring them back while this app can reach them there.";
         /// A ticked file holds a version of which no exact copy stays.
         duplicates_confirm_versions: "fontLibrary.duplicatesConfirmVersions" = "Some of these files hold a version that is in no other file. The version you keep may look different or have fewer characters.";
         duplicates_confirm_active: count "fontLibrary.duplicatesConfirmActive" = "{n} of these versions is active and will be deactivated." | "{n} of these versions are active and will be deactivated.";

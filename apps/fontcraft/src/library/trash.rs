@@ -43,7 +43,7 @@ use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
 use super::copies::active_from;
-use super::duplicates::{place, trail};
+use super::duplicates::{no_longer_kept, place, trail};
 use super::{Action, Library};
 use crate::words::LibraryWords;
 use record::{Log, Record, Taken};
@@ -370,8 +370,9 @@ fn locked(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
 struct Confirmed {
     plan: Plan,
     log: SharedLog,
-    /// It comes from Settings › Duplicates, which says how it went.
-    duplicates: bool,
+    /// It comes from Settings › Duplicates, which says how it went: each of its files with those that
+    /// were read as keeping its fonts.
+    duplicates: Option<Vec<(FileKey, HashSet<FileKey>)>>,
 }
 
 /// The move under way.
@@ -721,7 +722,7 @@ pub(super) struct State {
     read_at: Option<Instant>,
     /// The last move, until its notice is closed.
     done: Option<Done>,
-    /// The move whose notice's Undo was pressed.
+    /// The move the Undo of its notice, or of the Duplicates page, was pressed for.
     asked: Option<String>,
 }
 
@@ -837,6 +838,16 @@ impl State {
     /// Whether Undo has a move to take back.
     pub(super) fn undoable(&self) -> bool {
         self.record.undoable()
+    }
+
+    /// Whether Undo can put a file of the move `name` back.
+    pub(super) fn holds(&self, name: &str) -> bool {
+        self.record.holds(name)
+    }
+
+    /// Has the next Undo take back the move `name`.
+    pub(super) fn ask_for(&mut self, name: String) {
+        self.asked = Some(name);
     }
 }
 
@@ -1103,25 +1114,25 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     } else {
         log = record(BTreeMap::new());
     }
-    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: false });
+    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: None });
     library.trash.tell(&mut library.activation);
 }
 
-/// Starts the move of `files`, which Settings › Duplicates found nothing to keep of. Their fonts are
-/// off already ([`Library::turn_off_for_deletion`]).
-pub(super) fn move_duplicates(library: &mut Library, files: &[FileKey]) {
+/// Queues the move of the files of a deletion in Settings › Duplicates, each with those that were
+/// read as keeping its fonts. Their fonts are off already ([`Library::turn_off_for_deletion`]).
+pub(super) fn move_duplicates(library: &mut Library, kept: Vec<(FileKey, HashSet<FileKey>)>) {
     let snapshot = &library.snapshot;
     let faces = |key: &FileKey| {
         let at = snapshot.files.binary_search_by(|file| file.key.path.cmp(&key.path)).ok();
         at.and_then(|at| snapshot.files.get(at)).map(|file| file.faces.iter().map(|face| face.id).collect()).unwrap_or_default()
     };
     let plan = Plan {
-        files: files.iter().map(|key| (key.path.clone(), faces(key))).collect(),
-        stamps: files.iter().map(|key| (key.path.clone(), key.stamp)).collect(),
+        files: kept.iter().map(|(key, _)| (key.path.clone(), faces(key))).collect(),
+        stamps: kept.iter().map(|(key, _)| (key.path.clone(), key.stamp)).collect(),
     };
-    let paths: Vec<PathBuf> = files.iter().map(|key| key.path.clone()).collect();
+    let paths: Vec<PathBuf> = plan.paths().map(Path::to_path_buf).collect();
     let log = Log::start(library.trash.record.folder(), &paths, BTreeMap::new());
-    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: true });
+    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)), duplicates: Some(kept) });
     library.trash.tell(&mut library.activation);
 }
 
@@ -1180,11 +1191,11 @@ fn report(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords,
     if moved > 0 {
         let done = per_os(&words.trash_done, &words.trash_done_windows).text(moved as u64, &format.integer(moved as u64));
         announce(&library.repaint, done.to_string(), Politeness::Polite);
-        library.trash.done = Some(Done { moved, back: reachable, name: Some(name), unsaved });
+        library.trash.done = Some(Done { moved, back: reachable, name: Some(name.clone()), unsaved });
     }
     turn_on(library);
-    if duplicates {
-        super::duplicates::moved(library, moved, stayed, words);
+    if duplicates.is_some() {
+        super::duplicates::moved(library, moved, stayed, Some(name), words);
     } else if !stayed.is_empty() {
         let count = stayed.len() as u64;
         let prompt = StandardPrompt::custom(words.trash_failed.text(count, &format.integer(count))).title(words.trash_failed_title.clone());
@@ -1371,9 +1382,10 @@ fn file_lines(words: &LibraryWords, files: &[(PathBuf, String)]) -> Vec<Label> {
 }
 
 /// Puts the files of a move back into their folders, where the folder watcher finds them: the move
-/// whose notice asked, else the last one Undo can take back. Says how it went: a polite
-/// announcement of the files put back, and a prompt listing each file that was not and why. Those
-/// stay on the record, so Undo can try them again while the trash holds them.
+/// whose notice or whose line on the Duplicates page asked, else the last one Undo can take back.
+/// Says how it went: a polite announcement of the files put back, and a prompt listing each file
+/// that was not and why. Those stay on the record, so Undo can try them again while the trash holds
+/// them.
 pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
     let State { record, trasher, asked, done, .. } = &mut library.trash;
     let asked = asked.take();
@@ -1389,7 +1401,8 @@ pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         }
     };
     done.take_if(|done| done.name.as_deref() == Some(log.name()));
-    library.duplicates.outcome = None;
+    // What the Duplicates page says of the deletion goes with it, not with another move.
+    library.duplicates.outcome.take_if(|outcome| outcome.undo.as_deref() == Some(log.name()));
     log.set_roots(roots);
     let (back, failed) = log.put_back(&Disk);
     let again = failed.iter().any(|(_, why)| *why != NotBack::Gone);
@@ -1446,13 +1459,15 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
 }
 
 /// Moves the files of a move that the system doesn't use, and that are as the prompt found them, on a
-/// thread of its own; the others stay.
+/// thread of its own; the others stay. So does a file of a deletion in Settings › Duplicates whose
+/// fonts no file keeps any more ([`no_longer_kept`]).
 fn start(library: &mut Library, confirmed: Confirmed, words: &LibraryWords) {
     let cant_tell = unknown(library, words);
+    let mut unkept = confirmed.duplicates.as_ref().map(|kept| no_longer_kept(library, kept, words)).unwrap_or_default();
     let (mut paths, mut stayed): (Vec<PathBuf>, Stayed) = (Vec::new(), Vec::new());
     for path in confirmed.plan.paths() {
         let installed = || library.is_installed(path).then(|| words.trash_is_installed.as_str().to_owned());
-        match cant_tell.clone().or_else(installed) {
+        match cant_tell.clone().or_else(installed).or_else(|| unkept.remove(path)) {
             Some(why) => {
                 locked(&confirmed.log).stayed(path);
                 stayed.push((path.to_path_buf(), why));
