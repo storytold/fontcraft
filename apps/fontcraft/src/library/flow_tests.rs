@@ -5932,7 +5932,8 @@ fn dot_parts(fx: &mut Fixture, name: &str) -> Vec<(DotPart, craft::egui::Color32
         match shape {
             craft::egui::Shape::Rect(drawn) if dot.contains_rect(drawn.rect) && drawn.fill.a() > 0 => parts.push((DotPart::Solid, drawn.fill)),
             craft::egui::Shape::Mesh(mesh) if dot.contains_rect(mesh.calc_bounds()) => {
-                parts.extend(mesh.vertices.iter().map(|v| (DotPart::Solid, v.color)));
+                // The clear corners of a mesh only soften its edge.
+                parts.extend(mesh.vertices.iter().filter(|v| v.color.a() > 0).map(|v| (DotPart::Solid, v.color)));
             }
             // A dot drawn as a disc, a ring or a half disc.
             craft::egui::Shape::Circle(circle) if dot.contains(circle.center) => {
@@ -9920,6 +9921,12 @@ fn a_dot_in_a_colour_close_to_its_row_s_is_drawn_to_read_on_it_and_the_colour_st
     assert_eq!(prefs.lock().get().mark_colours.edited, swatches_from_first(&picked), "the swatches stay as picked");
 }
 
+/// Whether the dot of "Posters" is half on: it has both a full and a faint part.
+fn is_half_on(fx: &mut Fixture) -> bool {
+    let parts = dot_parts(fx, "Activate Posters");
+    [DotPart::Solid, DotPart::Faint].iter().all(|part| parts.iter().any(|(of, _)| of == part))
+}
+
 #[test]
 fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_theme() {
     use craft::theme::{Contrast, Mode, Rgba, ThemeId, contrast_ratio, non_text_contrast_min, over};
@@ -9927,13 +9934,28 @@ fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_
     let picked = ["#ffffff", "#000000", "#808080"];
     let (mut fx, shared, _, id) = library_with_posters(&fonts, &ledger, &picked, 0);
     let mut low = Vec::new();
-    for theme in ["craft.artcraft", "craft.breeze", "craft.soft", "craft.studio", "craft.adwaita", "craft.pro"] {
+    let themes = ["craft.artcraft", "craft.breeze", "craft.soft", "craft.studio", "craft.adwaita", "craft.pro"];
+    // First with its one font off, then half on.
+    for (half, theme) in [false, true].into_iter().flat_map(|half| themes.map(|theme| (half, theme))) {
+        if half && !is_half_on(&mut fx) {
+            activate_hack(&mut fx, &shared);
+            {
+                let mut held = shared.borrow_mut();
+                let library = held.as_mut().expect("open");
+                let ubuntu = view::faces_of(&library.snapshot, &[family(library, "Ubuntu")]);
+                library.marks.add_to_collection(id, &ubuntu).expect("a font that is off joins");
+            }
+            fx.settle();
+            assert!(is_half_on(&mut fx), "the dot is half on");
+        }
         fx.theme_id(ThemeId::parse(theme).expect("a theme id"));
         for (mode, contrast) in [Mode::Light, Mode::Dark].into_iter().flat_map(|mode| [(mode, Contrast::Standard), (mode, Contrast::High)]) {
             fx.theme(mode, contrast).settle();
-            for (at, hex) in picked.iter().enumerate() {
+            // While half on, the dot is checked in one colour on two of the row's fills, which takes less time.
+            for (at, hex) in picked.iter().enumerate().skip(if half { 2 } else { 0 }) {
                 shared.borrow_mut().as_mut().expect("open").marks.recolour_collection(id, at as u8).expect("recoloured");
-                for (selected, hovered) in [(false, false), (false, true), (true, false), (true, true)] {
+                let fills = [(false, true), (true, false), (false, false), (true, true)];
+                for (selected, hovered) in fills.into_iter().take(if half { 2 } else { 4 }) {
                     shared.borrow_mut().as_mut().expect("open").place = Place::Library(if selected { View::Collection(id) } else { View::All });
                     fx.settle();
                     let row = sidebar_row(&fx, "Posters").expect("the row").0.rect;
@@ -9952,9 +9974,11 @@ fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_
                     let inks = dot_marks(&mut fx, "Activate Posters");
                     assert!(!inks.is_empty(), "the dot is painted");
                     // A half-filled dot tells its state by its two halves, so they are clearly unlike.
-                    let halves = faint_contrast(&mut fx, "Activate Posters", ground).expect("a dot that is off is filled faintly");
-                    if halves < non_text_contrast_min(contrast) / 2.0 {
-                        low.push(format!("{theme} {mode:?} {contrast:?} {hex} selected {selected} hovered {hovered}: faint fill {halves:.2}"));
+                    let halves = faint_contrast(&mut fx, "Activate Posters", ground).expect("the part that is off is filled faintly");
+                    if halves < non_text_contrast_min(contrast) * 2.0 / 3.0 - 0.05 {
+                        low.push(format!(
+                            "{theme} {mode:?} {contrast:?} {hex} half on {half} selected {selected} hovered {hovered}: faint fill {halves:.2}"
+                        ));
                     }
                     let ratio = inks.iter().map(|ink| contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), ground)).fold(f64::INFINITY, f64::min);
                     if ratio < non_text_contrast_min(contrast) - 0.05 {
