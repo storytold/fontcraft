@@ -18,7 +18,7 @@ use crate::face::full_name;
 use crate::id::{FaceId, Sfnt, Table, directory};
 use crate::scan::plain_faces;
 use crate::unnamed::{blank, face_count, file_name, is_unnamed, name_by_file};
-use crate::webfont::{WebFont, settle_adjustment, unpack};
+use crate::webfont::{WebFont, font_bytes, settle_adjustment, unpack};
 
 const FAMILY: u16 = 1;
 const STYLE: u16 = 2;
@@ -28,6 +28,8 @@ const TYPOGRAPHIC_FAMILY: u16 = 16;
 const TYPOGRAPHIC_STYLE: u16 = 17;
 /// What the PostScript names of a variable font's instances start with.
 const POSTSCRIPT_PREFIX: u16 = 25;
+/// The names a system registers and lists a font by, which are kept first.
+const NEEDED: [u16; 7] = [FAMILY, STYLE, FULL_NAME, POSTSCRIPT, TYPOGRAPHIC_FAMILY, TYPOGRAPHIC_STYLE, POSTSCRIPT_PREFIX];
 /// Name IDs from here on are the font's own to give, to its named instances for one.
 const FIRST_OWN: u16 = 256;
 
@@ -209,11 +211,19 @@ impl<'a> Names<'a> {
 
     /// The table of these names, whose first `kept` records are the font's own. The added ones are
     /// laid out first, so when the format's 16-bit offsets leave no room for all, some of the
-    /// font's own are left out.
+    /// font's own are left out, those it isn't registered by ([`NEEDED`]) before the others.
     fn table(mut self, kept: usize) -> Option<Vec<u8>> {
-        self.records.rotate_left(kept);
         let tags_len = if self.tags.is_empty() { 0 } else { 2 + 4 * self.tags.len() };
-        self.records.truncate((usize::from(u16::MAX) - 6 - tags_len) / 12);
+        let most = (usize::from(u16::MAX) - 6 - tags_len) / 12;
+        let mut strings = Strings::default();
+        let in_order = self.records.iter().skip(kept).chain(self.records.iter().take(kept));
+        let all_fit = self.records.len() <= most && in_order.map(|record| strings.place(&record.bytes)).all(|placed| placed.is_some());
+        // Names that all fit stay in their order, so a font's copy is the same as an earlier version made.
+        if !all_fit && let Some(own) = self.records.get_mut(..kept) {
+            own.sort_by_key(|record| !NEEDED.contains(&record.id));
+        }
+        self.records.rotate_left(kept);
+        self.records.truncate(most);
         let mut strings = Strings::default();
         let mut records: Vec<[u16; 6]> = Vec::with_capacity(self.records.len());
         for record in &self.records {
@@ -260,6 +270,23 @@ impl<'a> Strings<'a> {
     }
 }
 
+/// The legacy style (ID 2) of the copy of a font with `names` and the style `style`: the font's own,
+/// else `style` when a legacy family can have it.
+fn legacy_style(names: &Names<'_>, style: &str) -> String {
+    let legacy = LEGACY_STYLES.iter().any(|name| name.eq_ignore_ascii_case(style));
+    names.text(STYLE).map_or_else(|| if legacy { style.to_owned() } else { "Regular".to_owned() }, str::to_owned)
+}
+
+/// The full name of its own that the plain copy ([`plain_copy`]) of the web font at `path` keeps, for
+/// its face `index`, one that has no family name. `None` when the copy gets a name made from its family
+/// and `style`, as the full name or the legacy family, and when the file can't be read.
+pub fn kept_full_name(path: &Path, index: u32, style: &str) -> Option<String> {
+    let font = font_bytes(path).ok()?;
+    let (_, tables) = directory(&mut font.as_slice(), index)?;
+    let names = Names::read(tables.iter().find(|table| table.tag == *b"name").and_then(|table| bytes_of(&font, table)));
+    names.text(FULL_NAME).filter(|_| legacy_style(&names, style) == style).map(str::to_owned)
+}
+
 /// The names of a font that has the `name` table `table`, with those it lacks added.
 fn name_table(table: Option<&[u8]>, identity: &Identity, instances: &[Instance]) -> Option<Vec<u8>> {
     let mut names = Names::read(table);
@@ -270,8 +297,7 @@ fn name_table(table: Option<&[u8]>, identity: &Identity, instances: &[Instance])
 
     // A legacy family has four styles at most: with any other, the style goes into its name, and the
     // typographic names say what the family and the style are.
-    let legacy = LEGACY_STYLES.iter().any(|name| name.eq_ignore_ascii_case(style));
-    let legacy_style = own(STYLE).unwrap_or_else(|| if legacy { style.to_owned() } else { "Regular".to_owned() });
+    let legacy_style = legacy_style(&names, style);
     let legacy_family = own(FAMILY).unwrap_or_else(|| if legacy_style == style { family.to_owned() } else { full_name(family, style) });
     let full = own(FULL_NAME).unwrap_or_else(|| full_name(family, style));
     let prefix = postscript_prefix(family, identity.id);
@@ -517,5 +543,61 @@ mod tests {
         let copy = plain_copy(woff(&hack(Some(&own), &[])), Path::new("x.woff")).unwrap();
         assert!(names(&copy, 0).contains(&(1, "x".to_owned())));
         assert!(!check(&copy).is_damaged());
+    }
+
+    /// The font's own name comes after more records, or longer strings, than there is room for.
+    #[test]
+    fn a_name_table_too_full_for_more_keeps_the_names_the_font_is_registered_by() {
+        // As many records, then as many bytes of strings, as an offset can reach past. The texts of the
+        // long ones differ, since the same text is there once.
+        let many = vec!["n".to_owned(); 5459];
+        let long = (0..109).map(|i| format!("{i:0300}")).chain(["n".repeat(56)]).collect();
+        for texts in [many, long] {
+            let count = texts.len();
+            let mut own: Vec<(u16, &str)> = (300..).zip(texts.iter().map(String::as_str)).collect();
+            own.push((POSTSCRIPT, "Own-Name"));
+            let copy = plain_copy(woff(&hack(Some(&own), &[])), Path::new("x.woff")).unwrap();
+            let names = names(&copy, 0);
+            assert!(names.contains(&(POSTSCRIPT, "Own-Name".to_owned())), "{count} names");
+            assert!(names.contains(&(FAMILY, "x".to_owned())), "{count} names");
+            assert!(!check(&copy).is_damaged(), "{count} names");
+        }
+    }
+
+    /// A text that many names share is in the table once, so these fit, though their lengths add up to more.
+    #[test]
+    fn names_that_fit_since_they_share_a_text_stay_in_their_order() {
+        let shared = "n".repeat(1000);
+        let mut own: Vec<(u16, &str)> = (300..340).map(|id| (id, shared.as_str())).collect();
+        own.push((POSTSCRIPT, "Own-Name"));
+        let copy = plain_copy(woff(&hack(Some(&own), &[])), Path::new("x.woff")).unwrap();
+        let (_, tables) = directory(&mut copy.as_slice(), 0).unwrap();
+        let table = tables.iter().find(|table| table.tag == *b"name").and_then(|table| bytes_of(&copy, table)).unwrap();
+        let name = Name::read(FontData::new(table)).unwrap();
+        let at = |id: u16| name.name_record().iter().find(|record| record.name_id().to_u16() == id).unwrap().string_offset().to_u32();
+        assert_eq!(names(&copy, 0).iter().filter(|(id, _)| *id >= 300).count(), 40);
+        assert!(at(300) < at(POSTSCRIPT), "the font's own names stay in their order");
+    }
+
+    #[test]
+    fn a_copy_takes_the_full_name_made_from_the_file_name_exactly_when_the_font_has_none_to_keep() {
+        let dir = std::env::temp_dir().join(format!("craft-library-full-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.woff");
+        for (own, taken) in [
+            (&[(2, "Bold")][..], true),
+            (&[(2, "Bold"), (4, "Its Own")], false),
+            (&[(2, "Bold"), (4, " ")], true),
+            // The style is no legacy one, so the name is the legacy family.
+            (&[(4, "Its Own"), (17, "Light")], true),
+        ] {
+            let web = woff(&hack(Some(own), &[]));
+            std::fs::write(&path, &web).unwrap();
+            let face = plain_faces(&unpack(web.clone()).unwrap()).remove(0);
+            assert_eq!(kept_full_name(&path, 0, &face.style).as_deref(), (!taken).then_some("Its Own"), "{own:?}");
+            let made = full_name("x", &face.style);
+            assert_eq!(names(&plain_copy(web, &path).unwrap(), 0).iter().any(|(_, name)| *name == made), taken, "{own:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

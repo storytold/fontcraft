@@ -14,7 +14,6 @@
 //! out, and changes only when the library's own files do.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +31,7 @@ use crate::parallel;
 use crate::scan::{self, FileEntry};
 use crate::snapshot::{ClassHints, CopyChoices, Grouping, Installed, Replaced, Snapshot};
 use crate::watch::{FolderTimes, Hint, Hints, WatchMode};
+use crate::webfont::open_regular;
 
 /// Called from the worker thread when there is something new to read: the app asks for a frame.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -683,12 +683,14 @@ impl Worker {
         let (unavailable, installed) = (&self.unavailable, &self.installed);
         let look = |p: &&PathBuf| !stale.iter().chain(unavailable).any(|r| p.starts_with(r));
         // Installed files are looked at again when the app lists them again.
-        let again: Vec<PathBuf> = if restamp {
+        let mut again: HashSet<PathBuf> = if restamp {
             self.files.keys().filter(|p| !installed.contains_key(*p)).filter(look).cloned().collect()
         } else {
             self.settling.keys().filter(look).cloned().collect()
         };
-        self.recheck(again);
+        // A file that couldn't be read is read once it can be: no folder's time tells of that.
+        again.extend(self.unread.iter().filter(|p| self.files.contains_key(*p)).filter(look).filter(|p| readable(p)).cloned());
+        self.recheck(again.into_iter().collect());
     }
 
     /// Walks `which` of the roots and reads every file there that is new or changed; drops the
@@ -766,20 +768,26 @@ impl Worker {
         let (mut reported, mut published) = (Instant::now(), Instant::now());
         let (mut done, stop) = (0, self.stop_check());
         for some in paths.chunks(parallel::threads() * READ_EACH) {
-            // An entry marked outdated whose file didn't change: while that can't be opened, or its
-            // first byte can't be read, the entry stays, and the next look at the file tries again.
+            // An entry marked outdated whose file has the contents last read: while that can't be
+            // opened, or its first byte can't be read, the entry stays, and a later look at the file
+            // tries again. A file that stopped being readable as it was read gave no fonts.
             let files = &self.files;
-            let keeps = |path: &Path| {
-                let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| now.outdated() == entry.key.stamp);
-                files.get(path).is_some_and(marked) && !readable(path)
+            let marked = |path: &Path| {
+                let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| entry.key.stamp.is_outdated_for(&now));
+                files.get(path).is_some_and(marked)
             };
-            let read =
-                parallel::map(
-                    some,
-                    &stop,
-                    |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) },
-                );
+            let read = parallel::map(some, &stop, |path| {
+                let marked = marked(path);
+                if marked && !readable(path) {
+                    return FileRead::Kept;
+                }
+                match scan::read_file(path) {
+                    Some(entry) if marked && entry.faces.is_empty() && !readable(path) => FileRead::Kept,
+                    entry => entry.map_or(FileRead::Gone, FileRead::Fonts),
+                }
+            });
             let Some(read) = read else { return };
+
             for (path, read) in some.iter().zip(read) {
                 match read {
                     FileRead::Kept => {
@@ -789,6 +797,7 @@ impl Worker {
                         continue;
                     }
                     FileRead::Fonts(entry) => {
+                        self.unread.remove(path);
                         if !entry.analyzed {
                             self.queue_analysis(path.clone());
                         }
@@ -996,10 +1005,16 @@ enum FileRead {
 }
 
 /// Whether the file at `path` can be opened now and its first byte read, or is empty or gone.
+/// What took its place and is no regular file counts as readable, and the look at it that follows
+/// drops it. A pipe put there meanwhile is not waited for ([`open_regular`]).
 fn readable(path: &Path) -> bool {
-    match File::open(path).and_then(|mut file| file.read(&mut [0])) {
+    // Windows can't open a folder as a file.
+    if std::fs::metadata(path).is_ok_and(|now| !now.is_file()) {
+        return true;
+    }
+    match open_regular(path).and_then(|(mut file, _)| file.read(&mut [0])) {
         Ok(_) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound,
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData),
     }
 }
 
@@ -1012,4 +1027,15 @@ fn first_root<'a>(path: &Path, which: &'a [PathBuf]) -> Option<&'a PathBuf> {
 pub(crate) fn day_of(time: SystemTime) -> Option<u32> {
     let date = DateTime::<Utc>::from(time).date_naive();
     u32::try_from(date.signed_duration_since(DateTime::UNIX_EPOCH.date_naive()).num_days()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, readable};
+
+    /// Opening a pipe would wait for a writer, and a folder can't be opened as a file everywhere.
+    #[test]
+    fn what_is_no_regular_file_is_not_kept_as_a_file_that_cannot_be_read() {
+        assert!(readable(Path::new(env!("CARGO_MANIFEST_DIR"))), "a folder is dropped by the look that follows");
+    }
 }

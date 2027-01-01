@@ -829,6 +829,9 @@ struct Worker {
     supported: Option<Result<(), String>>,
     /// What the last attempt for a face found, shown while it is not registered.
     notes: HashMap<FaceId, FaceState>,
+    /// The faces noted as failed because the system didn't let go of the plain font of their file,
+    /// with that file ([`Worker::let_go_of_unnamed`]): they are tried again once it has.
+    still_in_use: HashMap<FaceId, PathBuf>,
     /// Files waiting for the open decision.
     held: Vec<Candidate>,
     decision: Option<Arc<Decision>>,
@@ -882,6 +885,7 @@ impl Worker {
             status: Status::default(),
             supported: None,
             notes: HashMap::new(),
+            still_in_use: HashMap::new(),
             held: Vec::new(),
             decision: None,
             damaged: Vec::new(),
@@ -1155,6 +1159,7 @@ impl Worker {
                 continue;
             }
             self.notes.remove(&face);
+            self.still_in_use.remove(&face);
             self.file_gone.remove(&face);
             let active = registered.contains(&face);
             if file.is_some() {
@@ -1541,6 +1546,7 @@ impl Worker {
     fn deactivate(&mut self, faces: &[FaceId]) {
         let faces: HashSet<FaceId> = faces.iter().copied().collect();
         self.notes.retain(|face, state| !faces.contains(face) || *state == FaceState::Installed);
+        self.still_in_use.retain(|face, _| !faces.contains(face));
         let mut held_changed = false;
         for c in &mut self.held {
             let before = c.wanted.len();
@@ -1575,6 +1581,7 @@ impl Worker {
 
     fn deactivate_all(&mut self) {
         self.notes.retain(|_, state| *state == FaceState::Installed);
+        self.still_in_use.clear();
         self.withdrawn.clear();
         self.open_decision(Vec::new(), Conflicts::default(), Vec::new());
         let ledger = self.journal.ledger();
@@ -1605,7 +1612,8 @@ impl Worker {
     /// faces' intents move to the faces it holds now, which are checked and registered again.
     /// A remembered file whose folder is back is registered again when its content is unchanged.
     /// The record of an unchanged file takes the faces the library lists in it that it lacks: the
-    /// system has the whole file. Then every wanted face that isn't registered is activated, except
+    /// system has the whole file. A web font with such a face without a name of its own is registered
+    /// again instead, since the system has it without the name it gets. Then every wanted face that isn't registered is activated, except
     /// those that wait for the user or that a check or the system refused.
     ///
     /// `thorough` (at start, and on [`Request::Reconcile`]): every file's stamp is read, and
@@ -1624,10 +1632,15 @@ impl Worker {
         let mut relist: Vec<NewFile> = Vec::new();
         let mut withdrawn = Vec::new();
         let mut changed = Vec::new();
+        // The files to make and check again whose own content stayed the same.
+        let mut unnamed: HashSet<PathBuf> = HashSet::new();
+        // The faces refused since a file no intent of its own wants any more lacks their names, and
+        // that file's own, which the system refused to let go of.
+        let mut waited: Vec<FaceId> = Vec::new();
         let records = active.iter().map(|f| (*f, true)).chain(self.withdrawn.iter().map(|f| (f, false)));
         for (f, registered) in records {
             let needed = |x: &FaceId| wanted.contains(x) && (registered || !provided.contains(x));
-            let fate = if !f.faces.iter().any(needed) {
+            let mut fate = if !f.faces.iter().any(needed) {
                 Fate::Unwanted
             } else if self.offline(&f.path) {
                 Fate::Offline
@@ -1647,7 +1660,13 @@ impl Worker {
             {
                 let now = new_file(entry, f.sha256.clone());
                 if f.lacks(&now.faces) {
-                    relist.push(now);
+                    // The plain font is made and checked again.
+                    if registered && lacks_made_name(f, entry) {
+                        fate = Fate::Changed(Arc::clone(entry));
+                        unnamed.insert(path.clone());
+                    } else {
+                        relist.push(now);
+                    }
                 }
             }
             if registered && !matches!(fate, Fate::Keep | Fate::Restamp(_)) {
@@ -1657,7 +1676,12 @@ impl Worker {
                 Fate::Keep => {}
                 Fate::Restamp(stamp) => restamp.push((path.clone(), stamp)),
                 Fate::Offline => withdrawn.push(f.clone()),
-                Fate::Unwanted | Fate::Gone => {}
+                Fate::Unwanted => {
+                    if let Some(entry) = listed.get(f.path.as_path()).filter(|entry| registered && lacks_made_name(f, entry)) {
+                        waited.extend(entry.faces.iter().map(|face| face.id));
+                    }
+                }
+                Fate::Gone => {}
                 Fate::Lost(new) => {
                     wanted_by.insert(path.clone(), f.faces.iter().copied().filter(|x| wanted.contains(x)).collect());
                     batch.register.push(new);
@@ -1696,8 +1720,27 @@ impl Worker {
             log::warn!("{e}");
         }
         self.write(batch, &wanted_by, &[]);
+        // They are activated below, as the file may have gone now.
+        for face in waited {
+            self.notes.remove(&face);
+        }
 
         let ledger = self.journal.ledger();
+        // So are those whose file went before, with a deactivation.
+        let notes = &mut self.notes;
+        self.still_in_use.retain(|face, path| {
+            let in_use = ledger.file(path).is_some_and(|f| f.state == FileState::Active);
+            if !in_use {
+                notes.remove(face);
+            }
+            in_use
+        });
+        // One the system didn't let go of stays as it is, with its record, which a later sync finds
+        // to lack the new faces again.
+        changed.retain(|c: &Candidate| {
+            let path = &c.entry.key.path;
+            !(unnamed.contains(path) && ledger.file(path).is_some_and(|f| f.state == FileState::Active))
+        });
         let registered = registered_faces(ledger);
         self.notes.retain(|face, state| !matches!(state, FaceState::Waiting(_)) || (ledger.wants(*face) && !registered.contains(face)));
         let snapshot = &self.snapshot;
@@ -2016,7 +2059,7 @@ impl Worker {
         let mut replacing: HashSet<PathBuf> = HashSet::new();
         let mut over: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         let mut changed = Vec::new();
-        for c in go {
+        for c in self.let_go_of_unnamed(go, &mut want) {
             let path = &c.entry.key.path;
             if self.leaving.contains(path) {
                 continue;
@@ -2149,6 +2192,42 @@ impl Worker {
             }
         }
         self.activate(lost.into_iter().map(|face| (face, None)).collect(), fresh);
+    }
+
+    /// Unregisters the files of `go` whose plain font lacks the names of faces listed since
+    /// ([`lacks_made_name`]), so that it is made again with them. One the system doesn't let go of
+    /// leaves `go` and stays registered with its record, which a later [`Worker::sync`] finds to lack
+    /// the faces again; those asked for stay wanted.
+    fn let_go_of_unnamed(&mut self, mut go: Vec<Candidate>, want: &mut Vec<FaceId>) -> Vec<Candidate> {
+        let ledger = self.journal.ledger();
+        let mut unregister = Vec::new();
+        for c in &mut go {
+            let path = &c.entry.key.path;
+            let Some(f) = ledger.file(path).filter(|f| f.state == FileState::Active && lacks_made_name(f, &c.entry)) else { continue };
+            // Its active faces are registered again with the new ones.
+            let active: Vec<FaceId> = f.faces.iter().copied().filter(|face| ledger.wants(*face) && !c.wanted.contains(face)).collect();
+            c.wanted.extend(active);
+            unregister.push(path.clone());
+        }
+        if unregister.is_empty() {
+            return go;
+        }
+        self.write(Batch { unregister: unregister.clone(), ..Batch::default() }, &HashMap::new(), &[]);
+        let ledger = self.journal.ledger();
+        let registered = registered_faces(ledger);
+        let (held, go): (Vec<Candidate>, Vec<Candidate>) = go.into_iter().partition(|c| {
+            let path = &c.entry.key.path;
+            unregister.contains(path) && ledger.file(path).is_some_and(|f| f.state == FileState::Active)
+        });
+        for c in held {
+            let why = || OsError::Failed("the font registered before is still in use".into());
+            for face in c.wanted.iter().filter(|face| !registered.contains(face)) {
+                self.notes.insert(*face, FaceState::Failed(why()));
+                self.still_in_use.insert(*face, c.entry.key.path.clone());
+            }
+            want.extend(c.wanted);
+        }
+        go
     }
 
     /// Writes `batch`; `wanted_by` names the wanted faces of each file it registers.
@@ -2531,6 +2610,13 @@ fn integrity(ledger: &Ledger, c: &mut Candidate, checked: &mut Vec<(String, Chec
     };
     c.sha256 = Some(sha256);
     Ok(if web { check.for_web_font() } else { check })
+}
+
+/// Whether the library lists faces in the web font `f` names that it didn't when that was registered, one
+/// of them without a name of its own: the plain font made for it lacks the name such a face gets now.
+fn lacks_made_name(f: &LedgerFile, entry: &FileEntry) -> bool {
+    let faces: Vec<FaceId> = entry.faces.iter().map(|face| face.id).collect();
+    f.lacks(&faces) && entry.faces.iter().any(|face| face.flags.contains(FaceFlags::FILE_NAMED) && !f.faces.contains(&face.id))
 }
 
 /// What the journal records about a file to register.
