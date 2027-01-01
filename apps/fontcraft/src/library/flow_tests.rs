@@ -6182,6 +6182,23 @@ fn a_dot_s_faint_fill_takes_on_the_fill_its_row_has_under_the_pointer() {
     }
 }
 
+/// The colours of the bars as tall as `name`'s row at the sidebar's start edge.
+fn stripes(fx: &mut Fixture, name: &str, rtl: bool) -> Vec<craft::egui::Color32> {
+    let dot = fx.by_label(&format!("Activate {name}")).or_else(|| sidebar_row(fx, name).map(|(row, _)| row));
+    let middle = dot.unwrap_or_else(|| panic!("{name} has its row: {:?}", seen(fx))).rect.center();
+    let places = fx.by_label("Places").expect("the sidebar").rect;
+    fx.frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            craft::egui::Shape::Rect(bar) if bar.fill.a() > 0 && bar.rect.width() * 2.0 < bar.rect.height() => Some((bar.rect, bar.fill)),
+            _ => None,
+        })
+        .filter(|(bar, _)| bar.y_range().contains(middle.y) && bar.height() < 60.0 && places.expand(1.0).contains_rect(*bar))
+        .filter(|(bar, _)| if rtl { bar.left() > middle.x } else { bar.right() < middle.x })
+        .map(|(_, fill)| fill)
+        .collect()
+}
+
 #[test]
 fn a_collection_s_and_a_tag_s_row_has_a_stripe_in_its_colour_at_its_start_whatever_its_dot_shows() {
     let (fonts, ledger, system) = (temp_folder("stripes"), temp_folder("stripes-ledger"), temp_folder("stripes-system"));
@@ -6189,7 +6206,9 @@ fn a_collection_s_and_a_tag_s_row_has_a_stripe_in_its_colour_at_its_start_whatev
     for direction in [craft::i18n::Direction::Ltr, craft::i18n::Direction::Rtl] {
         fx.direction(direction).settle();
         fx.settle();
-        let ring = dot_parts(&mut fx, "Activate None").into_iter().find(|(part, _)| *part == DotPart::Ring).expect("a ring").1;
+        let [ring, tag] = ["Activate None", "Activate Label"]
+            .map(|dot| dot_parts(&mut fx, dot).into_iter().find(|(part, _)| *part == DotPart::Ring).unwrap_or_else(|| panic!("{dot} has a ring")).1);
+        assert_ne!(ring, tag, "the tag has a colour of its own");
         let rtl = direction == craft::i18n::Direction::Rtl;
         for (name, striped) in [
             ("All", true),
@@ -6202,25 +6221,11 @@ fn a_collection_s_and_a_tag_s_row_has_a_stripe_in_its_colour_at_its_start_whatev
             ("Favourites", false),
             ("fontcraft-stripes", false),
         ] {
-            let dot = fx.by_label(&format!("Activate {name}")).or_else(|| sidebar_row(&fx, name).map(|(row, _)| row));
-            let middle = dot.unwrap_or_else(|| panic!("{name} has its row: {:?}", seen(&fx))).rect.center();
-            let places = fx.by_label("Places").expect("the sidebar").rect;
-            // A bar as tall as the row, at the sidebar's start edge.
-            let bars: Vec<craft::egui::Color32> = fx
-                .frame_shapes()
-                .into_iter()
-                .filter_map(|shape| match shape {
-                    craft::egui::Shape::Rect(bar) if bar.fill.a() > 0 && bar.rect.width() * 2.0 < bar.rect.height() => Some((bar.rect, bar.fill)),
-                    _ => None,
-                })
-                .filter(|(bar, _)| bar.y_range().contains(middle.y) && bar.height() < 60.0 && places.expand(1.0).contains_rect(*bar))
-                .filter(|(bar, _)| if rtl { bar.left() > middle.x } else { bar.right() < middle.x })
-                .map(|(_, fill)| fill)
-                .collect();
+            let bars = stripes(&mut fx, name, rtl);
             assert_eq!(bars.len(), usize::from(striped), "{name}, {direction:?}: {bars:?}");
             // The five collections have one colour, full in each state.
-            if striped && name != "Label" {
-                assert_eq!(bars[0], ring, "{name}'s stripe has its colour, {direction:?}");
+            if striped {
+                assert_eq!(bars[0], if name == "Label" { tag } else { ring }, "{name}'s stripe has its colour, {direction:?}");
             }
         }
     }
@@ -6248,6 +6253,9 @@ fn while_activation_is_refused_a_dot_that_is_off_keeps_its_faint_fill_and_an_emp
     assert!(off.iter().any(|(part, _)| *part == DotPart::Faint), "Posters has a font that is off: {off:?}");
     assert!(!empty.iter().any(|(part, _)| *part == DotPart::Faint), "Empty has none: {empty:?}");
     assert_eq!(ring(&off), ring(&empty), "both are dimmed, as neither can be clicked");
+    // The stripe keeps the collection's colour, which the ring has in full where it can be clicked.
+    let full = stripes(&mut fx, "Posters", false);
+    assert!(full.len() == 1 && ring(&off) != full.first().copied(), "{off:?} is dimmed from {full:?}");
 }
 
 /// Whether `library` lists the file at `path` as it is on disk now.
