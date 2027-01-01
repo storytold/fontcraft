@@ -1649,11 +1649,9 @@ impl Worker {
                 && entry.faces.len() > f.faces.len()
             {
                 let now = new_file(entry, f.sha256.clone());
-                let made_name = |face: &ScannedFace| face.flags.contains(FaceFlags::FILE_NAMED) && !f.faces.contains(&face.id);
                 if f.lacks(&now.faces) {
-                    // The plain font registered for a web font was made without the names such a face
-                    // gets now, so it is made and checked again.
-                    if registered && entry.faces.iter().any(made_name) {
+                    // The plain font is made and checked again.
+                    if registered && lacks_made_name(f, entry) {
                         fate = Fate::Changed(Arc::clone(entry));
                         unnamed.insert(path.clone());
                     } else {
@@ -2033,7 +2031,7 @@ impl Worker {
         let mut replacing: HashSet<PathBuf> = HashSet::new();
         let mut over: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         let mut changed = Vec::new();
-        for c in go {
+        for c in self.let_go_of_unnamed(go, &mut want) {
             let path = &c.entry.key.path;
             if self.leaving.contains(path) {
                 continue;
@@ -2166,6 +2164,41 @@ impl Worker {
             }
         }
         self.activate(lost.into_iter().map(|face| (face, None)).collect(), fresh);
+    }
+
+    /// Unregisters the files of `go` whose plain font lacks the names of faces listed since
+    /// ([`lacks_made_name`]), so that it is made again with them. One the system doesn't let go of
+    /// leaves `go` and stays registered with its record, which a later [`Worker::sync`] finds to lack
+    /// the faces again; those asked for stay wanted.
+    fn let_go_of_unnamed(&mut self, mut go: Vec<Candidate>, want: &mut Vec<FaceId>) -> Vec<Candidate> {
+        let ledger = self.journal.ledger();
+        let mut unregister = Vec::new();
+        for c in &mut go {
+            let path = &c.entry.key.path;
+            let Some(f) = ledger.file(path).filter(|f| f.state == FileState::Active && lacks_made_name(f, &c.entry)) else { continue };
+            // Its active faces are registered again with the new ones.
+            let active: Vec<FaceId> = f.faces.iter().copied().filter(|face| ledger.wants(*face) && !c.wanted.contains(face)).collect();
+            c.wanted.extend(active);
+            unregister.push(path.clone());
+        }
+        if unregister.is_empty() {
+            return go;
+        }
+        self.write(Batch { unregister: unregister.clone(), ..Batch::default() }, &HashMap::new(), &[]);
+        let ledger = self.journal.ledger();
+        let registered = registered_faces(ledger);
+        let (held, go): (Vec<Candidate>, Vec<Candidate>) = go.into_iter().partition(|c| {
+            let path = &c.entry.key.path;
+            unregister.contains(path) && ledger.file(path).is_some_and(|f| f.state == FileState::Active)
+        });
+        for c in held {
+            let why = || OsError::Failed("the font registered before is still in use".into());
+            for face in c.wanted.iter().filter(|face| !registered.contains(face)) {
+                self.notes.insert(*face, FaceState::Failed(why()));
+            }
+            want.extend(c.wanted);
+        }
+        go
     }
 
     /// Writes `batch`; `wanted_by` names the wanted faces of each file it registers.
@@ -2548,6 +2581,13 @@ fn integrity(ledger: &Ledger, c: &mut Candidate, checked: &mut Vec<(String, Chec
     };
     c.sha256 = Some(sha256);
     Ok(if web { check.for_web_font() } else { check })
+}
+
+/// Whether the library lists faces in the web font `f` names that it didn't when that was registered, one
+/// of them without a name of its own: the plain font made for it lacks the name such a face gets now.
+fn lacks_made_name(f: &LedgerFile, entry: &FileEntry) -> bool {
+    let faces: Vec<FaceId> = entry.faces.iter().map(|face| face.id).collect();
+    f.lacks(&faces) && entry.faces.iter().any(|face| face.flags.contains(FaceFlags::FILE_NAMED) && !f.faces.contains(&face.id))
 }
 
 /// What the journal records about a file to register.

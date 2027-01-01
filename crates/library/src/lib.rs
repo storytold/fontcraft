@@ -32,7 +32,7 @@ pub use face::{FaceCopy, FaceFlags, FaceRecord, FamilyKey, Origin, Origins, Scan
 pub use facts::{ColourFacts, FaceFacts, Feature, Heights};
 pub use id::{FaceId, FileKey, Stamp};
 pub use marks::{MarkId, MarksError, MarksIndex, MarksStore};
-pub use naming::{plain_copy, takes_full_name};
+pub use naming::{kept_full_name, plain_copy};
 pub use query::{
     ACTIVATION, Counts, FacetCounts, LookCounts, LookRange, Problem, Property, QueryEngine, RECENT_DAYS, Request, Results, SearchProblem,
     SidebarItem, Sort, Source, Standing, View, Warning,

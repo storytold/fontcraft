@@ -132,7 +132,7 @@ const NONBLOCK: Option<i32> = None;
 /// a writer, so the kind is checked on the handle; where the flag is not known the path is
 /// checked before the open instead. Anything but a regular file is an
 /// [`io::ErrorKind::InvalidData`] error.
-fn open_regular(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
     let mut options = std::fs::OpenOptions::new();
     options.read(true);

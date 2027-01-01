@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use craft::font_catalog::{Catalog, FontEnv, Os, Source};
-use craft_font_library::{FaceFlags, FaceId, FamilyKey, FileEntry, ScannedFace, Stamp, full_name, read_file, takes_full_name};
+use craft_font_library::{FaceFlags, FaceId, FamilyKey, FileEntry, ScannedFace, Stamp, full_name, kept_full_name, read_file};
 use serde_json::Map;
 use skrifa::raw::TableProvider;
 use unicode_normalization::UnicodeNormalization as _;
@@ -230,7 +230,7 @@ impl InstalledIndex {
     }
 
     /// The names the plain copy of `face` gets from its file's name: its family, and for a font's own
-    /// face its full name, which can be its legacy family ([`takes_full_name`] tells whether it gets that).
+    /// face its full name, which can be its legacy family ([`kept_full_name`] tells when it keeps its own instead).
     fn names_from_file(face: &ScannedFace) -> Vec<String> {
         if !face.flags.contains(FaceFlags::FILE_NAMED) {
             return Vec::new();
@@ -466,7 +466,8 @@ pub fn classify<'a>(
                 let kind = installed.generic(&name);
                 // The file is read only when the answer matters.
                 let taken = other.is_some() || kind.is_some();
-                if taken && name != family && !takes_full_name(path, face.index, &face.style) {
+                // A full name of its own that the copy keeps counts when it is the same name.
+                if taken && name != family && kept_full_name(path, face.index, &face.style).is_some_and(|own| InstalledIndex::name_key(&own) != key) {
                     continue;
                 }
                 looked_up.insert(key);

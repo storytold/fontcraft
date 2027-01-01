@@ -249,6 +249,10 @@ fn a_full_name_the_plain_copy_doesn_t_get_is_not_asked_about() {
         let found = classify([&mine], &mut index, &Ledger::default(), None);
         assert_eq!(found.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), if full { vec![] } else { vec!["Ubuntu Light"] });
     }
+    // Its own full name is the installed font's too.
+    let web = entry(&tmp.write("library/web.ttf", &light(&edited(UBUNTU_LIGHT), true)));
+    let found = classify([&file_named(&web, "Ubuntu", "Light")], &mut index, &Ledger::default(), None);
+    assert_eq!(found.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Ubuntu Light"]);
 }
 
 /// The system ships one font. Ubuntu Light has the family Ubuntu, and Ubuntu Light for older

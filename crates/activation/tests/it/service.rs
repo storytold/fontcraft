@@ -2162,6 +2162,38 @@ fn a_plain_font_the_system_does_not_let_go_of_is_to_be_made_again_until_it_does(
         assert_ne!(service.state().face(b), &FaceState::Implied, "the registered font has no name for the new face");
     }
     assert_eq!((os.registered().len(), registrations(&os)), (1, 1), "the font registered first stays");
+
+    // Asking for the new face doesn't make it one of the font registered first.
+    run(&service, Request::Activate(vec![b]));
+    let state = service.state();
+    assert!(matches!(state.face(b), FaceState::Failed(_)), "{:?}", state.face(b));
+    assert_eq!((state.face(a), registrations(&os)), (&FaceState::Active, 1));
+    os.work_again(&plain);
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after]), setup.status(false)));
+    let state = service.state();
+    assert_eq!((state.face(a), state.face(b)), (&FaceState::Active, &FaceState::Active));
+    assert_eq!((os.registered().len(), registrations(&os)), (1, 2), "it is made again with the name");
+}
+
+/// The system lets go of the plain font once the new face is asked for.
+#[test]
+fn asking_for_a_face_listed_later_makes_the_plain_font_again_when_the_system_lets_go_of_it() {
+    let setup = Setup::new("svc-woff-later-face-asked");
+    let before = sound(setup.font("Pair.woff", &woff(&without(HACK_REGULAR, b"name"))));
+    let (a, b) = (before.faces[0].id, FaceId(u128::MAX - 1));
+    let after = with_first(&before, b);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![before], &os);
+    run(&service, Request::Activate(vec![a]));
+    let plain = os.registered().iter().next().expect("the plain font is registered").file().to_path_buf();
+    os.fail(&plain, OsError::Failed("in use".into()));
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![after]), setup.status(false)));
+    os.work_again(&plain);
+
+    run(&service, Request::Activate(vec![b]));
+    let state = service.state();
+    assert_eq!((state.face(a), state.face(b)), (&FaceState::Active, &FaceState::Active));
+    assert_eq!((os.registered().len(), registrations(&os)), (1, 2), "it is made again with the name");
 }
 
 /// A web font collection activated before the library listed its face without a name: the plain font

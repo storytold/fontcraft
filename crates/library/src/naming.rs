@@ -277,14 +277,14 @@ fn legacy_style(names: &Names<'_>, style: &str) -> String {
     names.text(STYLE).map_or_else(|| if legacy { style.to_owned() } else { "Regular".to_owned() }, str::to_owned)
 }
 
-/// Whether the plain copy ([`plain_copy`]) of the web font at `path` gets a name made from its family
-/// and `style`: for its face `index`, one that has no family name, the full name or the legacy family.
-/// A font with a full name of its own keeps that. `true` when the file can't be read.
-pub fn takes_full_name(path: &Path, index: u32, style: &str) -> bool {
-    let Ok(font) = font_bytes(path) else { return true };
-    let Some((_, tables)) = directory(&mut font.as_slice(), index) else { return true };
+/// The full name of its own that the plain copy ([`plain_copy`]) of the web font at `path` keeps, for
+/// its face `index`, one that has no family name. `None` when the copy gets a name made from its family
+/// and `style`, as the full name or the legacy family, and when the file can't be read.
+pub fn kept_full_name(path: &Path, index: u32, style: &str) -> Option<String> {
+    let font = font_bytes(path).ok()?;
+    let (_, tables) = directory(&mut font.as_slice(), index)?;
     let names = Names::read(tables.iter().find(|table| table.tag == *b"name").and_then(|table| bytes_of(&font, table)));
-    names.text(FULL_NAME).is_none() || legacy_style(&names, style) != style
+    names.text(FULL_NAME).filter(|_| legacy_style(&names, style) == style).map(str::to_owned)
 }
 
 /// The names of a font that has the `name` table `table`, with those it lacks added.
@@ -594,7 +594,7 @@ mod tests {
             let web = woff(&hack(Some(own), &[]));
             std::fs::write(&path, &web).unwrap();
             let face = plain_faces(&unpack(web.clone()).unwrap()).remove(0);
-            assert_eq!(takes_full_name(&path, 0, &face.style), taken, "{own:?}");
+            assert_eq!(kept_full_name(&path, 0, &face.style).as_deref(), (!taken).then_some("Its Own"), "{own:?}");
             let made = full_name("x", &face.style);
             assert_eq!(names(&plain_copy(web, &path).unwrap(), 0).iter().any(|(_, name)| *name == made), taken, "{own:?}");
         }

@@ -79,6 +79,11 @@ impl Fake {
         self.state().failing.insert(path.into(), error);
     }
 
+    /// Lets registering or unregistering the file at `path` work again after [`Fake::fail`].
+    pub fn work_again(&self, path: &Path) {
+        self.state().failing.remove(path);
+    }
+
     /// Simulates a crash once `changes` more files have been registered or unregistered (`0`: at
     /// the next register or unregister call). At that point `hook` gets the registered set, which is
     /// what the system holds after the crash; from then on the fake changes nothing and fails

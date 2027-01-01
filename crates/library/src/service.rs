@@ -14,7 +14,6 @@
 //! out, and changes only when the library's own files do.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +31,7 @@ use crate::parallel;
 use crate::scan::{self, FileEntry};
 use crate::snapshot::{ClassHints, CopyChoices, Grouping, Installed, Replaced, Snapshot};
 use crate::watch::{FolderTimes, Hint, Hints, WatchMode};
+use crate::webfont::open_regular;
 
 /// Called from the worker thread when there is something new to read: the app asks for a frame.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -1005,15 +1005,16 @@ enum FileRead {
 }
 
 /// Whether the file at `path` can be opened now and its first byte read, or is empty or gone.
-/// What took its place and is no regular file isn't opened, as that could wait for ever (a pipe):
-/// it counts as readable, and the look at it that follows drops it.
+/// What took its place and is no regular file counts as readable, and the look at it that follows
+/// drops it. A pipe put there meanwhile is not waited for ([`open_regular`]).
 fn readable(path: &Path) -> bool {
+    // Windows can't open a folder as a file.
     if std::fs::metadata(path).is_ok_and(|now| !now.is_file()) {
         return true;
     }
-    match File::open(path).and_then(|mut file| file.read(&mut [0])) {
+    match open_regular(path).and_then(|(mut file, _)| file.read(&mut [0])) {
         Ok(_) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound,
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData),
     }
 }
 
