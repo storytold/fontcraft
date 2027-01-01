@@ -829,6 +829,9 @@ struct Worker {
     supported: Option<Result<(), String>>,
     /// What the last attempt for a face found, shown while it is not registered.
     notes: HashMap<FaceId, FaceState>,
+    /// The faces noted as failed because the system didn't let go of the plain font of their file,
+    /// with that file ([`Worker::let_go_of_unnamed`]): they are tried again once it has.
+    still_in_use: HashMap<FaceId, PathBuf>,
     /// Files waiting for the open decision.
     held: Vec<Candidate>,
     decision: Option<Arc<Decision>>,
@@ -882,6 +885,7 @@ impl Worker {
             status: Status::default(),
             supported: None,
             notes: HashMap::new(),
+            still_in_use: HashMap::new(),
             held: Vec::new(),
             decision: None,
             damaged: Vec::new(),
@@ -1155,6 +1159,7 @@ impl Worker {
                 continue;
             }
             self.notes.remove(&face);
+            self.still_in_use.remove(&face);
             self.file_gone.remove(&face);
             let active = registered.contains(&face);
             if file.is_some() {
@@ -1541,6 +1546,7 @@ impl Worker {
     fn deactivate(&mut self, faces: &[FaceId]) {
         let faces: HashSet<FaceId> = faces.iter().copied().collect();
         self.notes.retain(|face, state| !faces.contains(face) || *state == FaceState::Installed);
+        self.still_in_use.retain(|face, _| !faces.contains(face));
         let mut held_changed = false;
         for c in &mut self.held {
             let before = c.wanted.len();
@@ -1575,6 +1581,7 @@ impl Worker {
 
     fn deactivate_all(&mut self) {
         self.notes.retain(|_, state| *state == FaceState::Installed);
+        self.still_in_use.clear();
         self.withdrawn.clear();
         self.open_decision(Vec::new(), Conflicts::default(), Vec::new());
         let ledger = self.journal.ledger();
@@ -1627,7 +1634,8 @@ impl Worker {
         let mut changed = Vec::new();
         // The files to make and check again whose own content stayed the same.
         let mut unnamed: HashSet<PathBuf> = HashSet::new();
-        // The faces refused since a file no intent of its own wants any more lacks their names.
+        // The faces refused since a file no intent of its own wants any more lacks their names, and
+        // that file's own, which the system refused to let go of.
         let mut waited: Vec<FaceId> = Vec::new();
         let records = active.iter().map(|f| (*f, true)).chain(self.withdrawn.iter().map(|f| (f, false)));
         for (f, registered) in records {
@@ -1718,6 +1726,15 @@ impl Worker {
         }
 
         let ledger = self.journal.ledger();
+        // So are those whose file went before, with a deactivation.
+        let notes = &mut self.notes;
+        self.still_in_use.retain(|face, path| {
+            let in_use = ledger.file(path).is_some_and(|f| f.state == FileState::Active);
+            if !in_use {
+                notes.remove(face);
+            }
+            in_use
+        });
         // One the system didn't let go of stays as it is, with its record, which a later sync finds
         // to lack the new faces again.
         changed.retain(|c: &Candidate| {
@@ -2206,6 +2223,7 @@ impl Worker {
             let why = || OsError::Failed("the font registered before is still in use".into());
             for face in c.wanted.iter().filter(|face| !registered.contains(face)) {
                 self.notes.insert(*face, FaceState::Failed(why()));
+                self.still_in_use.insert(*face, c.entry.key.path.clone());
             }
             want.extend(c.wanted);
         }
