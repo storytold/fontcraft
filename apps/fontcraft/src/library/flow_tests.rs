@@ -3531,9 +3531,24 @@ fn an_imported_font_is_activated_also_in_a_folder_the_system_reports_no_changes_
     settle_library_until(&mut fx, &shared, scanned);
     let fresh = incoming.0.join("egui-icons.ttf");
     std::fs::write(&fresh, EGUI_ICONS).expect("a font is written");
-    shared.borrow_mut().as_mut().expect("open").ask(Action::Import { paths: vec![fresh], mark: None });
+    shared.borrow_mut().as_mut().expect("open").ask(Action::Import { paths: vec![fresh.clone()], mark: None });
     settle_until(&mut fx, |_| !fake.registered().is_empty());
     assert!(!fake.registered().is_empty(), "the imported font is active: {:?}", seen(&fx));
+
+    // The font in the library is used and nothing is copied, so the folders aren't read again.
+    settle_library_until(&mut fx, &shared, |library| library.service.status().progress.is_none());
+    let listed = |shared: &Shared| shared.borrow().as_ref().expect("open").service.library_snapshot().files.len();
+    let before = listed(&shared);
+    std::fs::write(fonts.0.join("Unseen.ttf"), HACK_REGULAR).expect("a font is written");
+    shared.borrow_mut().as_mut().expect("open").ask(Action::Import { paths: vec![fresh], mark: None });
+    answer_import(&mut fx, None);
+    wait_for_text(&mut fx, "1 font was already in the library.");
+    assert!(on_screen(&fx, "1 font was already in the library."), "the font in the library is used: {:?}", seen(&fx));
+    let asked = Instant::now();
+    while listed(&shared) == before && asked.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(listed(&shared), before, "no folder is read again");
 }
 
 #[test]

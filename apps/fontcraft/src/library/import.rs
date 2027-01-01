@@ -567,7 +567,7 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     let prefs = library.settings.lock().get().import.clone();
     // Where the system reports no changes, the library would see the fonts to activate only at its next
     // look at the folders, maybe after an update closed the app.
-    if report.replaced || report.reread || (prefs.activate && !report.faces.is_empty()) {
+    if report.replaced || report.reread || (prefs.activate && report.copied > 0) {
         library.service.rescan();
     }
     if let Some(mark) = report.mark
