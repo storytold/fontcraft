@@ -242,7 +242,7 @@ fn in_trash(id: &Path) -> (PathBuf, Option<PathBuf>) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Plan {
     files: Vec<(PathBuf, Vec<FaceId>)>,
-    /// The files as they were then.
+    /// The files as they were then, or as the library had read them when they were asked for by name.
     stamps: BTreeMap<PathBuf, Stamp>,
 }
 
@@ -906,7 +906,14 @@ fn find(library: &Library, subject: &Subject) -> Found {
     let stuck: HashSet<PathBuf> = plan.stuck(library.activation.state()).into_iter().map(Path::to_path_buf).collect();
     found.stuck = stuck.len();
     plan.files.retain(|(path, _)| !stuck.contains(path));
-    plan.stamps = plan.paths().filter_map(|path| Some((path.to_path_buf(), Stamp::at(path)?))).collect();
+    plan.stamps = match subject {
+        Subject::Families(_) => plan.paths().filter_map(|path| Some((path.to_path_buf(), Stamp::at(path)?))).collect(),
+        // The user picked the file by what the library read in it, so one put in its place since stays.
+        Subject::Files(_) => {
+            let entries = files.iter().filter_map(|&file| snapshot.files.get(file as usize));
+            entries.filter(|entry| plan.moves(&entry.key.path)).map(|entry| (entry.key.path.clone(), entry.key.stamp)).collect()
+        }
+    };
 
     let moving: HashSet<&Path> = plan.paths().collect();
     let moves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| moving.contains(entry.key.path.as_path()));

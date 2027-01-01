@@ -10547,6 +10547,36 @@ fn confirming_to_delete_a_file_asks_again_when_the_other_copy_has_gone_meanwhile
 }
 
 #[test]
+fn a_file_put_in_place_of_the_one_asked_for_by_name_before_the_library_noticed_stays() {
+    let (fonts, ledger, bin) = (temp_folder("delete-replaced"), temp_folder("delete-replaced-ledger"), temp_folder("delete-replaced-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let copy = fonts.0.join("Hack-Copy.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&copy), HACK_REGULAR);
+    {
+        // A service that hears of no change and polls no folder while the test runs.
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let options = craft_font_library::service::Options {
+            watch: craft_font_library::watch::WatchMode::Poll,
+            poll_every: Duration::from_secs(3600),
+            ..craft_font_library::service::Options::default()
+        };
+        library.service = craft_font_library::service::LibraryService::start(super::roots_of(&library.marks), options, Arc::new(|| {}));
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    }
+    let own = |library: &Library| library.service.library_snapshot().files.iter().any(|file| file.key.path == copy);
+    settle_library_until(&mut fx, &shared, |library| own(library) && library.service.status().progress.is_none() && read_as_on_disk(library, &copy));
+    std::fs::write(&copy, EGUI_ICONS).expect("another program puts another font there");
+    shared.borrow_mut().as_mut().expect("open").ask(Action::AskTrashFiles(vec![copy.clone()]));
+    fx.settle();
+    let button = fx.by_label(if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" }).expect("the prompt's button");
+    fx.click(&button).settle();
+    wait_for_text(&mut fx, "Some Files Were Not Moved");
+    assert!(on_screen(&fx, "Some Files Were Not Moved"), "it says that the file stayed: {:?}", seen(&fx));
+    assert!(std::fs::read(&copy).is_ok_and(|bytes| bytes == EGUI_ICONS), "the other font is still there");
+}
+
+#[test]
 fn deleting_the_file_a_font_is_active_from_leaves_it_active_from_another_copy() {
     let (fonts, ledger, bin) = (temp_folder("delete-active"), temp_folder("delete-active-ledger"), temp_folder("delete-active-bin"));
     let fake = Arc::new(Fake::default());
@@ -10612,6 +10642,7 @@ fn the_glyphs_are_read_from_the_file_given_and_again_when_it_is_another() {
                 CategoryNames { unencoded: String::new(), search: String::new(), no_character: String::new(), script: Box::new(str::to_owned) };
             let (source, status) = library.glyphs.source(face, file, &BTreeMap::new(), names);
             if !matches!(status, Status::Loading) {
+                assert!(matches!(status, Status::Ready), "the glyphs of {} are read", path.display());
                 return ('!'..='~').map(|c| source.card_picture(GlyphCell::Char(c), 64).map(|picture| picture.pixels)).collect::<Vec<_>>();
             }
             assert!(started.elapsed() < READ_WAIT, "the face is read");
