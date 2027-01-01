@@ -62,6 +62,8 @@ pub struct State {
     activate: Vec<FaceId>,
     /// When the last import that asked for an activation ended.
     ended: Option<Instant>,
+    /// The library's fonts as the app has them may lack what the last rescan found.
+    behind: bool,
 }
 
 /// How long an import counts as under way for the fonts it is to activate while the library reads
@@ -70,10 +72,29 @@ const ACTIVATES_WITHIN: Duration = Duration::from_secs(10);
 
 impl State {
     /// Whether an import is not over: its files, or the fonts it is to activate, are still waited
-    /// for. `reading` is whether the library reads files.
+    /// for. `reading` is whether the library reads files. What it read last counts as being read until
+    /// the app has it, as the fonts are activated only then.
     pub(super) fn busy(&self, reading: bool) -> bool {
-        let activates = !self.activate.is_empty() && (reading || self.ended.is_some_and(|ended| ended.elapsed() < ACTIVATES_WITHIN));
+        let activates = !self.activate.is_empty() && (reading || self.behind || self.ended.is_some_and(|ended| ended.elapsed() < ACTIVATES_WITHIN));
         !self.idle() || !self.queued.is_empty() || activates
+    }
+
+    /// Queues `faces` to be activated once the library has read them.
+    pub(super) fn activate_once_read(&mut self, faces: impl IntoIterator<Item = FaceId>) {
+        self.activate.extend(faces);
+        self.ended = Some(Instant::now());
+        self.behind = true;
+    }
+
+    /// Notes whether a rescan ran (`rescanning`) just before the app took the library's fonts.
+    pub(super) fn took_fonts(&mut self, rescanning: bool) {
+        self.behind = rescanning;
+    }
+
+    /// As if [`ACTIVATES_WITHIN`] had passed since the last import.
+    #[cfg(test)]
+    pub(super) fn end_long_ago(&mut self) {
+        self.ended = None;
     }
 
     /// Whether nothing is under way or waiting for an answer.
@@ -583,8 +604,7 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
         }
     }
     if prefs.activate {
-        library.import.activate.extend(report.faces.iter().copied());
-        library.import.ended = Some(Instant::now());
+        library.import.activate_once_read(report.faces.iter().copied());
         // An update that waits for this import asks again then, also when nothing else wakes the app.
         library.repaint.request_repaint_after(ACTIVATES_WITHIN);
     }

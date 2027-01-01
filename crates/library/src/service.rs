@@ -244,9 +244,10 @@ impl LibraryService {
     }
 
     /// Whether a [`LibraryService::rescan`] asked for is still looking through the folders, or
-    /// reading the files that changed. The worker wakes the app when the last one ends.
+    /// reading the files that changed. The worker wakes the app when the last one ends. Once this is
+    /// false, [`LibraryService::snapshot`] has what it found.
     pub fn rescanning(&self) -> bool {
-        self.shared.rescans_done.load(Ordering::Relaxed) < self.shared.rescans_asked.load(Ordering::Relaxed)
+        self.shared.rescans_done.load(Ordering::Acquire) < self.shared.rescans_asked.load(Ordering::Relaxed)
     }
 
     /// The library as last published, with the installed fonts.
@@ -407,7 +408,7 @@ impl Worker {
                     if self.shared.rescans_done.load(Ordering::Relaxed) < asked {
                         let all = self.roots.clone();
                         self.refresh(&all);
-                        self.shared.rescans_done.store(asked, Ordering::Relaxed);
+                        self.shared.rescans_done.store(asked, Ordering::Release);
                         (self.wake)();
                     }
                 }

@@ -578,6 +578,8 @@ impl Library {
             let wait = if self.installed.since().elapsed() < INSTALLED_QUICK { INSTALLED_WAIT.0 } else { INSTALLED_WAIT.1 };
             self.repaint.request_repaint_after(wait);
         }
+        // Asked before the fonts are taken: a rescan that ends in between isn't taken for one they show.
+        self.import.took_fonts(self.service.rescanning());
         let library = self.service.library_snapshot();
         let before = Arc::clone(&self.snapshot);
         self.snapshot = self.service.snapshot();

@@ -3551,6 +3551,45 @@ fn an_imported_font_is_activated_also_in_a_folder_the_system_reports_no_changes_
     assert_eq!(listed(&shared), before, "no folder is read again");
 }
 
+/// An update that closes the app between the end of a long scan and the app's next look at the
+/// library's fonts would leave an imported font off.
+#[test]
+fn an_import_is_under_way_until_the_app_has_the_fonts_a_long_scan_found() {
+    let (fonts, ledger) = (temp_folder("import-long-scan"), temp_folder("import-long-scan-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    settle_library_until(&mut fx, &shared, |library| !library.working());
+    let fresh = fonts.0.join("egui-icons.ttf");
+    std::fs::write(&fresh, EGUI_ICONS).expect("a font is written");
+    let face = craft_font_library::read_file(&fresh).expect("the font is read").faces[0].id;
+    {
+        // No frame runs here, so the app keeps the fonts it had before the scan.
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.service.rescan();
+        library.import.activate_once_read([face]);
+        library.import.end_long_ago();
+        let started = Instant::now();
+        let scanning = |library: &Library| library.service.rescanning() || library.service.status().progress.is_some();
+        while scanning(library) && started.elapsed() < READ_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!scanning(library) && library.service.snapshot().face(face).is_some(), "the scan is over and found the font");
+        assert!(library.working(), "the font is still to be activated");
+    }
+    settle_library_until(&mut fx, &shared, |library| !fake.registered().is_empty() && !library.working());
+    assert!(!fake.registered().is_empty(), "the font is active: {:?}", seen(&fx));
+
+    // A font that is gone by the end of the scan is not waited for.
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.import.activate_once_read([craft_font_library::FaceId(1)]);
+    library.import.end_long_ago();
+    assert!(library.working(), "the app has not looked yet");
+    library.sync(true);
+    assert!(!library.working(), "it has now, and the font isn't there");
+}
+
 #[test]
 fn a_font_the_library_reads_from_that_very_file_asks_and_read_again_says_so_while_a_font_from_another_library_folder_can_be_copied() {
     let (fonts, ledger) = (temp_folder("import-same"), temp_folder("import-same-ledger"));
