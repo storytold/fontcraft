@@ -3507,6 +3507,36 @@ fn with_the_question_off_importing_a_known_font_makes_a_numbered_copy_that_is_ac
 }
 
 #[test]
+fn an_imported_font_is_activated_also_in_a_folder_the_system_reports_no_changes_of() {
+    let (fonts, ledger, incoming) = (temp_folder("import-unwatched"), temp_folder("import-unwatched-ledger"), temp_folder("import-unwatched-from"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.library.standard_folder = Some(fonts.0.clone());
+        prefs.import.activate = true;
+    });
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &fake, Vec::new(), prefs);
+    {
+        // A service that hears of no change and polls no folder while the test runs.
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let options = craft_font_library::service::Options {
+            watch: craft_font_library::watch::WatchMode::Poll,
+            poll_every: Duration::from_secs(3600),
+            ..craft_font_library::service::Options::default()
+        };
+        library.service = craft_font_library::service::LibraryService::start(super::roots_of(&library.marks), options, Arc::new(|| {}));
+    }
+    let scanned = |library: &Library| library.service.library_snapshot().files.len() == 2 && library.service.status().progress.is_none();
+    settle_library_until(&mut fx, &shared, scanned);
+    let fresh = incoming.0.join("egui-icons.ttf");
+    std::fs::write(&fresh, EGUI_ICONS).expect("a font is written");
+    shared.borrow_mut().as_mut().expect("open").ask(Action::Import { paths: vec![fresh], mark: None });
+    settle_until(&mut fx, |_| !fake.registered().is_empty());
+    assert!(!fake.registered().is_empty(), "the imported font is active: {:?}", seen(&fx));
+}
+
+#[test]
 fn a_font_the_library_reads_from_that_very_file_asks_and_read_again_says_so_while_a_font_from_another_library_folder_can_be_copied() {
     let (fonts, ledger) = (temp_folder("import-same"), temp_folder("import-same-ledger"));
     let prefs = settings();

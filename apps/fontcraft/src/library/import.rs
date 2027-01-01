@@ -564,10 +564,12 @@ fn day_stamp(at: DateTime) -> String {
 /// settings say so, the fonts the user chose to use from the library are selected, and the note
 /// says what happened.
 fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: Report) {
-    if report.replaced || report.reread {
+    let prefs = library.settings.lock().get().import.clone();
+    // Where the system reports no changes, the library would see the fonts to activate only at its next
+    // look at the folders, maybe after an update closed the app.
+    if report.replaced || report.reread || (prefs.activate && !report.faces.is_empty()) {
         library.service.rescan();
     }
-    let prefs = library.settings.lock().get().import.clone();
     if let Some(mark) = report.mark
         && !report.faces.is_empty()
     {
